@@ -168,11 +168,20 @@ function ecKeygen(curve: CurveAll, allowZeroKey: boolean = false) {
   }
   return {
     lengths: { secretKey: lengths.secretKey, publicKey: lengths.publicKey, seed: lengths.seed },
-    keygen: (seed?: TArg<Uint8Array>) =>
-      keygen(seed) as TRet<{
+    keygen: (seed?: TArg<Uint8Array>) => {
+      const keys = keygen(seed);
+      // Edwards/Montgomery curve.keygen(seed) hand back the caller's seed storage as secretKey.
+      // Detach it so the exported secretKey never aliases caller-owned seed bytes (same rule as
+      // combineKeys): later caller mutation of the seed must not silently change the secret key.
+      const aliasesSeed = seed !== undefined && keys.secretKey.buffer === seed.buffer;
+      return {
+        secretKey: aliasesSeed ? copyBytes(keys.secretKey) : keys.secretKey,
+        publicKey: keys.publicKey,
+      } as TRet<{
         secretKey: Uint8Array;
         publicKey: Uint8Array;
-      }>,
+      }>;
+    },
     getPublicKey: (secretKey: TArg<Uint8Array>) =>
       curve.getPublicKey(secretKey) as TRet<Uint8Array>,
   };
@@ -210,10 +219,15 @@ function ecKeygen(curve: CurveAll, allowZeroKey: boolean = false) {
 export function _ecdhKem(curve: CurveECDH, allowZeroKey: boolean = false): TRet<KEM> {
   const kg = ecKeygen(curve, allowZeroKey);
   if (!curve.getSharedSecret) throw new Error('wrong curve'); // ed25519 doesn't have one!
+  // Resolve once, from an own field: Montgomery `lengths` has no such key, and a value inherited
+  // from a polluted Object.prototype must not change the shared-secret layout.
+  const hasPrefix =
+    Object.prototype.hasOwnProperty.call(curve.lengths, 'publicKeyHasPrefix') &&
+    curve.lengths.publicKeyHasPrefix === true;
   // Standalone (not `this.decapsulate`) so encapsulate works even when methods are destructured.
   const decapsulate = (cipherText: TArg<Uint8Array>, secretKey: TArg<Uint8Array>) => {
     const res = curve.getSharedSecret(secretKey, cipherText);
-    return (curve.lengths.publicKeyHasPrefix ? res.subarray(1) : res) as TRet<Uint8Array>;
+    return (hasPrefix ? res.subarray(1) : res) as TRet<Uint8Array>;
   };
   return {
     lengths: { ...kg.lengths, msg: kg.lengths.seed, cipherText: kg.lengths.publicKey },
@@ -285,14 +299,14 @@ export function ecSigner(curve: CurveSign, allowZeroKey: boolean = false): TRet<
       return curve.sign(message, secretKey) as TRet<Uint8Array>;
     },
     /** Verify one wrapped curve signature.
-     * Returns the wrapped curve's `verify()` result for well-formed inputs. Throws on unsupported
-     * generic opts and lets wrapped-curve malformed-input errors escape unchanged.
+     * Requires a synchronous boolean verdict from the curve. Throws on unsupported generic opts
+     * and propagates wrapped-curve errors.
      */
     verify: (signature, message, publicKey, opts = {}) => {
       opts = validateVerOpts(opts);
       if (opts.context !== undefined)
         throw new Error('ecSigner does not support context; use the underlying curve directly');
-      return curve.verify(signature, message, publicKey);
+      return abool(curve.verify(signature, message, publicKey), 'curve.verify()');
     },
   };
 }
@@ -342,7 +356,9 @@ export function expandSeedXof(xof: TArg<XOF>): TRet<ExpandSeed> {
   // Forward the caller seed directly: XOFs are expected to treat inputs as read-only, and this
   // adapter only translates the requested byte length into the hash API's `dkLen` option.
   return ((seed: TArg<Uint8Array>, seedLen: number): TRet<Uint8Array> =>
-    (xof as XOF)(seed, { dkLen: seedLen }) as TRet<Uint8Array>) as TRet<ExpandSeed>;
+    (xof as XOF)(seed, {
+      dkLen: anumber(seedLen, 'seedLen'),
+    }) as TRet<Uint8Array>) as TRet<ExpandSeed>;
 }
 
 /** Combines public keys, ciphertexts, and shared secrets into one shared secret. */
@@ -432,6 +448,8 @@ function combineKeys(
     // Composite secret keys are root seeds, so public-key derivation reruns key expansion from
     // that seed instead of decoding a packed child-secret-key structure.
     getPublicKey: (secretKey: TArg<Uint8Array>) => {
+      // keygen() treats a missing seed as "generate one"; a missing secret key must throw instead.
+      abytes(secretKey, rootSeedLen, 'secretKey');
       const keys = keygen(secretKey);
       // keygen detaches its exported root; getPublicKey discards that half of the result.
       cleanBytes(keys.secretKey);
@@ -655,8 +673,9 @@ export function combineSigners(
       }
     },
     /** Verify one combined signature.
-     * Wrong-length aggregate signatures return `false` (matching ml-dsa / slh-dsa behavior), as
-     * does any failing child verify. Throws on unsupported generic opts or malformed publicKey.
+     * A failing child verify returns `false`. Throws on unsupported generic opts, wrong-length
+     * aggregate signature or publicKey (matching ml-dsa / slh-dsa behavior), or a non-boolean
+     * child verdict.
      */
     verify: (signature, message, publicKey, opts = {}) => {
       opts = validateVerOpts(opts);
@@ -664,16 +683,15 @@ export function combineSigners(
         throw new Error(
           'combineSigners does not support context; use the underlying signer directly'
         );
-      // Malformed signature *length* is a verification failure, not a thrown type error —
-      // consistent with ml-dsa / slh-dsa. Must run before sigCoder.decode, which throws.
-      // Preserve TypeError for non-byte API arguments before treating byte lengths as invalid.
+      // Wrong aggregate lengths are API misuse and throw, consistent with ml-dsa / slh-dsa:
+      // TypeError for non-byte arguments, RangeError for a wrong length.
       abytes(signature, undefined, 'signature');
-      // A signature failure must not hide malformed aggregate public-key bytes.
       const pks = pkCoder.decode(publicKey);
-      if (signature.length !== sigCoder.bytesLen) return false;
+      abytes(signature, sigCoder.bytesLen, 'signature');
       const sigs = sigCoder.decode(signature);
       for (let i = 0; i < rawSigners.length; i++) {
-        if (!rawSigners[i].verify(sigs[i], message, pks[i])) return false;
+        const valid = rawSigners[i].verify(sigs[i], message, pks[i]);
+        if (!abool(valid, `signers[${i}].verify()`)) return false;
       }
       return true;
     },

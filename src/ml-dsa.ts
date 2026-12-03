@@ -17,6 +17,7 @@ import {
   type BytesCoderLen,
   checkHash,
   cleanBytes,
+  copyBytes,
   type CryptoKeys,
   equalBytes,
   getMessage,
@@ -706,10 +707,15 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
       const [rho, t1] = publicCoder.decode(publicKey); // (ρ, t1) ← pkDecode(pk)
       const tr = shake256(publicKey, { dkLen: TR_BYTES }); // 6: tr ← H(BytesToBits(pk), 512)
 
-      if (sig.length !== sigCoder.bytesLen) return false; // return false instead of exception
+      // Wrong-length signatures are API misuse and throw; correctly-sized but malformed ones
+      // (e.g. a non-canonical hint encoding) are verification failures and return false below.
+      abytes(sig, sigCoder.bytesLen, 'signature');
       // (c˜, z, h) ← sigDecode(σ)
       // ▷ Signer’s commitment hash c ˜, response z and hint
-      const [cTilde, z, h] = sigCoder.decode(sig);
+      // Decode an owned snapshot, as falcon attached.open() does: c˜ is read again for the final
+      // comparison, and `sig` may be backed by SharedArrayBuffer or have subclass-overridden
+      // view methods. Every step must observe the same bytes.
+      const [cTilde, z, h] = sigCoder.decode(copyBytes(sig));
       if (h === false) return false; // if h = ⊥ then return false
       for (let i = 0; i < L; i++) if (polyChknorm(z[i], GAMMA1 - BETA)) return false;
       const mu = externalMu

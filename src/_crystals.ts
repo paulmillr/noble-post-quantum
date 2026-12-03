@@ -5,7 +5,7 @@
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
 import { FFTCore, reverseBits } from '@noble/curves/abstract/fft.js';
 import { shake128, shake256 } from '@noble/hashes/sha3.js';
-import type { TypedArray } from '@noble/hashes/utils.js';
+import { anumber, type TypedArray } from '@noble/hashes/utils.js';
 import {
   type BytesCoderLen,
   cleanBytes,
@@ -243,7 +243,10 @@ export const genCrystals = <T extends TypedArray>(opts: CrystalOpts<T>): TRet<Cr
 const createXofShake =
   (shake: typeof shake128): TRet<XOF> =>
   (seed: TArg<Uint8Array>, blockLen?: number) => {
-    if (!blockLen) blockLen = shake.blockLen;
+    if (blockLen === undefined) blockLen = shake.blockLen;
+    // A zero-length block would make the rejection samplers that read from this XOF loop forever.
+    else if (anumber(blockLen, 'blockLen') === 0)
+      throw new RangeError('"blockLen" expected integer > 0, got 0');
     // Optimizations that won't mater:
     // - cached seed update (two .update(), on start and on the end)
     // - another cache which cloned into working copy
