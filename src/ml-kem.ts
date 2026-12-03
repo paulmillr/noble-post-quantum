@@ -184,7 +184,8 @@ type PRF = (l: number, key: Uint8Array, nonce: number) => Uint8Array;
  * Caches only public data: packed ek, the expanded matrix Â, decoded t̂ and H(ek). No secret
  * material is retained between calls; secret keys passed to `decapsulate` are decoded and wiped
  * per call, exactly like the one-shot API. `clean()` wipes the expanded Â/t̂ cache; the packed
- * public key and H(ek) are public and are not wiped. The object must not be used afterwards.
+ * public key and H(ek) are public and are not wiped. The object must not be used afterwards:
+ * `encapsulate` and `decapsulate` throw once `clean()` has been called.
  */
 export type KEMPrepared = {
   /**
@@ -418,9 +419,8 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
  * reproduce a known-answer vector, and only as 32 uniformly random bytes, since a low-entropy or
  * reused value makes the shared secret predictable. The same holds for `keygen`'s optional `seed`.
  * decapsulate() tries to follow the Algorithms 18/21 implicit-reject structure as closely as
- * practical here by re-encrypting, comparing ciphertexts, returning `Khat` on match or `Kbar` on
- * mismatch, and zeroizing the non-returned shared-secret candidate; JS/JIT still provides no
- * constant-time guarantees for that path.
+ * practical here by re-encrypting and comparing ciphertexts. It copies the selected key into an
+ * owned 32-byte buffer and wipes both candidates. JS/JIT provides no constant-time guarantees.
  */
 function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
   const rawOpts = opts as KyberOpts;
@@ -489,7 +489,8 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
       const m = ownMsg ? randomBytes(msgLen) : (msg as TArg<Uint8Array>);
       let kr: Uint8Array | undefined;
       try {
-        abytes(publicKey, lengths.publicKey, 'publicKey');
+        // Validate, hash and encrypt with the same public key bytes.
+        publicKey = copyBytes(abytes(publicKey, lengths.publicKey, 'publicKey'));
         abytes(m, msgLen, 'message');
         validateModulus(publicKey, 'encapsulate');
         // derive randomness
@@ -497,16 +498,17 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
         const cipherText = KPKE.encrypt(publicKey, m, kr.subarray(32, 64));
         return {
           cipherText: cipherText as TRet<Uint8Array>,
-          sharedSecret: kr.subarray(0, 32) as TRet<Uint8Array>,
+          sharedSecret: copyBytes(kr.subarray(0, 32)),
         };
       } finally {
-        if (kr !== undefined) cleanBytes(kr.subarray(32));
+        if (kr !== undefined) cleanBytes(kr);
         if (ownMsg) cleanBytes(m);
       }
     },
     decapsulate: (cipherText: TArg<Uint8Array>, secretKey: TArg<Uint8Array>): TRet<Uint8Array> => {
       abytes(secretKey, secretCoder.bytesLen, 'secretKey'); // 768*k + 96
-      abytes(cipherText, lengths.cipherText, 'cipherText'); // 32(du*k + dv)
+      // Decrypt, compare and derive the implicit-rejection key from one snapshot.
+      cipherText = copyBytes(abytes(cipherText, lengths.cipherText, 'cipherText'));
       // test ← H(dk[384𝑘 ∶ 768𝑘 + 32])) .
       const k768 = secretCoder.bytesLen - 96;
       const start = k768 + 32;
@@ -524,9 +526,12 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
       // if ciphertexts do not match, “implicitly reject”
       const isValid = equalBytes(cipherText, cipherText2);
       const Kbar = KDF.create({ dkLen: 32 }).update(z).update(cipherText).digest();
-      // kr[32:64] is the derived K-PKE encryption randomness: wipe it like encapsulate() does.
-      cleanBytes(msg, cipherText2, kr.subarray(32), !isValid ? Khat : Kbar);
-      return (isValid ? Khat : Kbar) as TRet<Uint8Array>;
+      // Both outcomes return an owned 32-byte buffer. The full G output stays private.
+      try {
+        return copyBytes(isValid ? Khat : Kbar);
+      } finally {
+        cleanBytes(msg, cipherText2, kr, Kbar);
+      }
     },
     /**
      * Experimental prototype: pre-expand a public key so repeated encapsulate/decapsulate
@@ -535,13 +540,14 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
      */
     prepare: (publicKey: TArg<Uint8Array>): TRet<KEMPrepared> => {
       abytes(publicKey, lengths.publicKey, 'publicKey');
-      validateModulus(publicKey, 'prepare');
       const ek = copyBytes(publicKey); // detach from the caller before caching
+      validateModulus(ek, 'prepare');
       const publicKeyHash = HASH256(ek);
-      const cached = KPKE.prepare(ek);
+      let cached: ReturnType<typeof KPKE.prepare> | undefined = KPKE.prepare(ek);
       return Object.freeze({
         publicKey: ek as TRet<Uint8Array>,
         encapsulate: (msg?: TArg<Uint8Array>) => {
+          if (!cached) throw new Error('ML-KEM.encapsulate: prepared key used after clean()');
           // As in the non-prepared encapsulate: a generated message is the shared-secret
           // preimage and is wiped; a caller-supplied one is left untouched.
           const ownMsg = msg === undefined;
@@ -553,10 +559,10 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
             const cipherText = cached.encrypt(m, kr.subarray(32, 64));
             return {
               cipherText: cipherText as TRet<Uint8Array>,
-              sharedSecret: kr.subarray(0, 32) as TRet<Uint8Array>,
+              sharedSecret: copyBytes(kr.subarray(0, 32)),
             };
           } finally {
-            if (kr !== undefined) cleanBytes(kr.subarray(32));
+            if (kr !== undefined) cleanBytes(kr);
             if (ownMsg) cleanBytes(m);
           }
         },
@@ -564,8 +570,9 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
           cipherText: TArg<Uint8Array>,
           secretKey: TArg<Uint8Array>
         ): TRet<Uint8Array> => {
+          if (!cached) throw new Error('ML-KEM.decapsulate: prepared key used after clean()');
           abytes(secretKey, secretCoder.bytesLen, 'secretKey');
-          abytes(cipherText, lengths.cipherText, 'cipherText');
+          cipherText = copyBytes(abytes(cipherText, lengths.cipherText, 'cipherText'));
           const [sk, ekEmbedded, storedHash, z] = secretCoder.decode(secretKey);
           // Under KEMPrepared's read-only publicKey contract, bind dk to the prepared key.
           // Together with publicKeyHash = H(ek) computed in prepare(), this is equivalent to (and
@@ -581,10 +588,16 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
           // if ciphertexts do not match, “implicitly reject”
           const isValid = equalBytes(cipherText, cipherText2);
           const Kbar = KDF.create({ dkLen: 32 }).update(z).update(cipherText).digest();
-          cleanBytes(msg, cipherText2, kr.subarray(32), !isValid ? Khat : Kbar);
-          return (isValid ? Khat : Kbar) as TRet<Uint8Array>;
+          try {
+            return copyBytes(isValid ? Khat : Kbar);
+          } finally {
+            cleanBytes(msg, cipherText2, kr, Kbar);
+          }
         },
-        clean: cached.clean,
+        clean: () => {
+          cached?.clean();
+          cached = undefined;
+        },
       }) as TRet<KEMPrepared>;
     },
   });

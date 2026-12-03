@@ -80,7 +80,8 @@ export type WebCryptoKEM = {
   lengths: KEMLengths;
   /**
    * Checks whether the runtime implements the complete WebCrypto surface used by this wrapper.
-   * Probes with a real key generation and encapsulation round-trip, and memoizes the result.
+   * Concurrent calls share one key generation and encapsulation round-trip per wrapper.
+   * The wrapper caches both successful and unsuccessful results.
    * @returns Whether key generation, serialization, encapsulation, and decapsulation are supported.
    */
   isSupported(): Promise<boolean>;
@@ -137,9 +138,13 @@ const rawCodec: KeyCodec = {
   importPublic: (subtle, algorithm, publicKey) =>
     subtle.importKey('raw-public', publicKey, algorithm, false, PUBLIC_USAGES),
   exportPublic: async (subtle, key, length) =>
-    abytes(new Uint8Array(await subtle.exportKey('raw-public', key)), length, 'publicKey'),
+    abytes(
+      providerBytes(await subtle.exportKey('raw-public', key), 'raw-public'),
+      length,
+      'publicKey'
+    ),
   exportPrivate: async (subtle, key, length) =>
-    abytes(new Uint8Array(await subtle.exportKey('raw-seed', key)), length, 'secretKey'),
+    abytes(providerBytes(await subtle.exportKey('raw-seed', key), 'raw-seed'), length, 'secretKey'),
 };
 
 /** Keys serialized through the JWK `pub` / `priv` members, for algorithms without raw export. */
@@ -175,7 +180,6 @@ function createWebCryptoKEM(
 ): TRet<WebCryptoKEM> {
   const algorithm = Object.freeze({ name: webCryptoName });
   const frozen = Object.freeze(lengths);
-  let supported: boolean | undefined;
 
   // Imports a raw seed, wiping the detached copy as soon as WebCrypto has consumed it.
   const importSecret = async (subtle: any, secretKey: TArg<Uint8Array>) => {
@@ -261,37 +265,40 @@ function createWebCryptoKEM(
     }
   };
 
+  const probeSupport = async (): Promise<boolean> => {
+    let secretKey: Uint8Array | undefined;
+    let encapsulatedSecret: Uint8Array | undefined;
+    let decapsulatedSecret: Uint8Array | undefined;
+    try {
+      const subtle = _subtle();
+      for (const method of PROBED_METHODS) if (typeof subtle[method] !== 'function') return false;
+      const generated = await keygen();
+      secretKey = generated.secretKey;
+      const { publicKey } = generated;
+      const encapsulated = await encapsulate(publicKey);
+      encapsulatedSecret = encapsulated.sharedSecret;
+      decapsulatedSecret = await decapsulate(encapsulated.cipherText, secretKey);
+      return (
+        equalBytes(await getPublicKey(secretKey), publicKey) &&
+        equalBytes(encapsulatedSecret, decapsulatedSecret)
+      );
+    } catch {
+      return false;
+    } finally {
+      // A failed provider can throw at any point after producing secret material. Never let the
+      // support probe retain a generated seed or shared-secret output that it received.
+      if (secretKey !== undefined) cleanBytes(secretKey);
+      if (encapsulatedSecret !== undefined) cleanBytes(encapsulatedSecret);
+      if (decapsulatedSecret !== undefined) cleanBytes(decapsulatedSecret);
+    }
+  };
+  let supportProbe: Promise<boolean> | undefined;
   return Object.freeze({
     webCryptoName,
     lengths: frozen,
-    async isSupported(): Promise<boolean> {
-      if (supported !== undefined) return supported;
-      let secretKey: Uint8Array | undefined;
-      let encapsulatedSecret: Uint8Array | undefined;
-      let decapsulatedSecret: Uint8Array | undefined;
-      try {
-        const subtle = _subtle();
-        for (const method of PROBED_METHODS)
-          if (typeof subtle[method] !== 'function') return (supported = false);
-        const generated = await keygen();
-        secretKey = generated.secretKey;
-        const { publicKey } = generated;
-        const encapsulated = await encapsulate(publicKey);
-        encapsulatedSecret = encapsulated.sharedSecret;
-        decapsulatedSecret = await decapsulate(encapsulated.cipherText, secretKey);
-        const ok =
-          equalBytes(await getPublicKey(secretKey), publicKey) &&
-          equalBytes(encapsulatedSecret, decapsulatedSecret);
-        return (supported = ok);
-      } catch {
-        return (supported = false);
-      } finally {
-        // A failed provider can throw at any point after producing secret material. Never let the
-        // support probe retain a generated seed or shared-secret output that it received.
-        if (secretKey !== undefined) cleanBytes(secretKey);
-        if (encapsulatedSecret !== undefined) cleanBytes(encapsulatedSecret);
-        if (decapsulatedSecret !== undefined) cleanBytes(decapsulatedSecret);
-      }
+    // Publish the pending promise before invoking provider code, which can reenter this wrapper.
+    async isSupported() {
+      return (supportProbe ??= Promise.resolve().then(probeSupport));
     },
     keygen,
     getPublicKey,

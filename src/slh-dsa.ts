@@ -53,6 +53,8 @@ import {
   type VerOpts,
 } from './utils.ts';
 
+const hasOwn = (object: object, key: string) => Object.prototype.hasOwnProperty.call(object, key);
+
 // Keys the internal SLH-DSA surface accepts. `context` is deliberately absent: the public
 // wrappers consume it when they format M' and must not forward it, because a key that is
 // accepted and then never read is the same silent downgrade this validation exists to prevent.
@@ -128,9 +130,9 @@ const AddressType = {
 export type ADRS = Uint8Array;
 
 /** Hash and tweakable-hash callbacks bound to one SLH-DSA keypair context.
- * Buffer-aliasing contract: `PRFaddr`, `thash1` and `thashN` return views into per-context
- * scratch buffers (one per lane), so callers must consume or copy a result before the next
- * call on the same lane. `clean()` wipes the scratch buffers along with the hash states.
+ * `PRFaddr` reuses its own output buffer. With SHAKE, `thash1` and `thashN` share a second
+ * output buffer. With SHA-2, each has its own. Copy a result before another call overwrites
+ * its buffer. `clean()` wipes these buffers along with the hash states.
  */
 export type Context = {
   /**
@@ -281,16 +283,16 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
   ) => {
     // These objects are created in hot internal loops, so avoid cloning them. Read only own fields:
     // absent address words must stay absent even if Object.prototype was polluted.
-    const type = Object.hasOwn(opts, 'type') ? opts.type : undefined;
-    const height = Object.hasOwn(opts, 'height') ? opts.height : undefined;
-    const tree = Object.hasOwn(opts, 'tree') ? opts.tree : undefined;
-    const layer = Object.hasOwn(opts, 'layer') ? opts.layer : undefined;
-    const index = Object.hasOwn(opts, 'index') ? opts.index : undefined;
-    const chain = Object.hasOwn(opts, 'chain') ? opts.chain : undefined;
-    const hash = Object.hasOwn(opts, 'hash') ? opts.hash : undefined;
-    const keypair = Object.hasOwn(opts, 'keypair') ? opts.keypair : undefined;
-    const subtreeAddr = Object.hasOwn(opts, 'subtreeAddr') ? opts.subtreeAddr : undefined;
-    const keypairAddr = Object.hasOwn(opts, 'keypairAddr') ? opts.keypairAddr : undefined;
+    const type = hasOwn(opts, 'type') ? opts.type : undefined;
+    const height = hasOwn(opts, 'height') ? opts.height : undefined;
+    const tree = hasOwn(opts, 'tree') ? opts.tree : undefined;
+    const layer = hasOwn(opts, 'layer') ? opts.layer : undefined;
+    const index = hasOwn(opts, 'index') ? opts.index : undefined;
+    const chain = hasOwn(opts, 'chain') ? opts.chain : undefined;
+    const hash = hasOwn(opts, 'hash') ? opts.hash : undefined;
+    const keypair = hasOwn(opts, 'keypair') ? opts.keypair : undefined;
+    const subtreeAddr = hasOwn(opts, 'subtreeAddr') ? opts.subtreeAddr : undefined;
+    const keypairAddr = hasOwn(opts, 'keypairAddr') ? opts.keypairAddr : undefined;
 
     if (height !== undefined) addr[OFFSET_CHAIN_ADDR] = height;
     if (layer !== undefined) addr[OFFSET_LAYER] = layer;
@@ -654,11 +656,10 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
       validateVerOpts(opts, INTERNAL_VER_OPT_KEYS);
       const [pkSeed, pubRoot] = publicCoder.decode(publicKey);
       const pk = publicKey;
-      // FIPS 205 Algorithm 20 step 1: wrong-length signatures return false instead of throwing
-      // (same as ml-dsa). Must run before sigCoder.decode, which throws on length mismatch.
-      // Preserve TypeError for non-byte API arguments before treating byte lengths as invalid.
-      abytes(sig, undefined, 'signature');
-      if (sig.length !== sigCoder.bytesLen) return false;
+      // FIPS 205 Algorithm 20 step 1 rejects wrong-length signatures. Like ml-dsa, treat that as
+      // API misuse and throw (TypeError for non-bytes, RangeError for a wrong length); only
+      // correctly-sized signatures that fail verification return false.
+      abytes(sig, sigCoder.bytesLen, 'signature');
       const [random, forsVec, wotsVec] = sigCoder.decode(sig);
       const context = getContext(pkSeed);
       let { tree, leafIdx, md } = hashMessage(random, pk, msg, context);
@@ -787,8 +788,7 @@ const genShake =
     // for each address-bound call instead of reabsorbing the same seed every time.
     const h0 = shake256.create({}).update(pubSeed);
     const h0tmp = h0.clone();
-    // Per-context output scratch: thash1/thashN/PRFaddr return these buffers directly, so
-    // callers must consume or copy a result before the next call on the same lane.
+    // Both thash methods return thashOut. Only PRFaddr has a separate output buffer.
     const thashOut = new Uint8Array(N);
     const prfOut = new Uint8Array(N);
     const thash = (blocks: number, input: TArg<Uint8Array>, addr: TArg<ADRS>): TRet<Uint8Array> => {

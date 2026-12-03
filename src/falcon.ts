@@ -5,7 +5,6 @@
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
 import { rngAesCtrDrbg256 } from '@noble/ciphers/aes.js';
-import { chacha20 } from '@noble/ciphers/chacha.js';
 import { FFTCore } from '@noble/curves/abstract/fft.js';
 import type { IField } from '@noble/curves/abstract/modular.js';
 import { invert } from '@noble/curves/abstract/modular.js';
@@ -17,10 +16,10 @@ import {
   createView,
   hexToBytes,
   randomBytes,
+  rotl,
   swap32IfBE,
   type TypedArray,
   u32,
-  u8,
 } from '@noble/hashes/utils.js';
 import { genCrystals, type TypedCons } from './_crystals.ts';
 import {
@@ -439,11 +438,45 @@ type FPoly = Float64Array;
 type SPoly = Int8Array; // Small poly (f/g/F/G)
 type IPoly = Uint16Array; // Integer poly mod Q
 
+// Falcon's PRNG uses the RFC 8439 §2.3 block function with all 32 bits of state word 12
+// drawn from SHAKE256. Its own 64-bit counter is mixed into words 14 and 15.
+function chacha20Block(state: TArg<Uint32Array>, out: TArg<Uint32Array>): void {
+  out.set(state);
+  const quarterRound = (a: number, b: number, c: number, d: number) => {
+    out[a] += out[b];
+    out[d] = rotl(out[d] ^ out[a], 16);
+    out[c] += out[d];
+    out[b] = rotl(out[b] ^ out[c], 12);
+    out[a] += out[b];
+    out[d] = rotl(out[d] ^ out[a], 8);
+    out[c] += out[d];
+    out[b] = rotl(out[b] ^ out[c], 7);
+  };
+  for (let i = 0; i < 10; i++) {
+    quarterRound(0, 4, 8, 12);
+    quarterRound(1, 5, 9, 13);
+    quarterRound(2, 6, 10, 14);
+    quarterRound(3, 7, 11, 15);
+    quarterRound(0, 5, 10, 15);
+    quarterRound(1, 6, 11, 12);
+    quarterRound(2, 7, 8, 13);
+    quarterRound(3, 4, 9, 14);
+  }
+  for (let i = 0; i < 16; i++) out[i] += state[i];
+}
+
 // Constants
-const EMPTY_CHACHA20_BLOCK = /** @__PURE__ */ new Uint8Array(64);
+// ChaCha20 state words 0..3, "expand 32-byte k" (RFC 8439 §2.3).
+const CHACHA20_SIGMA = /* @__PURE__ */ Uint32Array.of(
+  0x61707865,
+  0x3320646e,
+  0x79622d32,
+  0x6b206574
+);
 // Falcon's randomized hashing salt r is always 320 bits / 40 bytes, and the same width
 // also drives the detached and attached signature wire formats.
 const NONCELEN = 40;
+const MAX_SIGN_ATTEMPTS = 1024;
 
 // Falcon's public modulus q = 12289 is also the NTT parameter chosen in round 3.
 const Q: number = 12289; // 12 * 1024 + 1
@@ -1796,7 +1829,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
   const invertF = (f: TArg<SPoly>) => {
     const tt = intPoly.ntt(signedCoder.decode(f));
     for (let u = 0; u < N; u++)
-      if (tt[u] === 0) throw new Error('invalid secretKey: non-invertible f');
+      if (tt[u] === 0) throw new RangeError('invalid secretKey: non-invertible f');
     return tt;
   };
   function computePublic(f: TArg<SPoly>, g: TArg<SPoly>) {
@@ -1808,8 +1841,46 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     cleanBytes(tt);
     return res;
   }
+  const checkModulus = 18433; // prime, 9 * 2048 + 1; 19 has order 2048, so x^N + 1 splits mod it
+  // Dedicated negacyclic NTT for the NTRU basis check. Deliberately not a second genCrystals()
+  // instance: closures from the same source share V8 type feedback, and running a second
+  // instance makes the hot signing/verification NTTs measurably slower.
+  const checkZetas = (() => {
+    const powMod = (b: number, e: number) => {
+      let r = 1;
+      for (; e > 0; e >>>= 1, b = (b * b) % checkModulus) if (e & 1) r = (r * b) % checkModulus;
+      return r;
+    };
+    const psi = powMod(19, 2048 / (2 * N)); // primitive 2N-th root of unity
+    const bits = Math.log2(N);
+    const zetas = new Int32Array(N);
+    for (let k = 0; k < N; k++) {
+      let rev = 0;
+      for (let i = 0; i < bits; i++) rev |= ((k >>> i) & 1) << (bits - 1 - i);
+      zetas[k] = powMod(psi, rev);
+    }
+    return zetas;
+  })();
+  // Evaluates a small signed polynomial at every root of x^N + 1 modulo checkModulus.
+  const checkNTT = (poly: TArg<SPoly>): Int32Array => {
+    const a = new Int32Array(N);
+    // Map coefficients into [0, checkModulus) without branching on secret values.
+    for (let i = 0; i < N; i++) a[i] = poly[i] + (checkModulus & (poly[i] >> 31));
+    for (let len = N >> 1, k = 1; len >= 1; len >>= 1) {
+      for (let start = 0; start < N; start += 2 * len) {
+        const zeta = checkZetas[k++];
+        for (let j = start; j < start + len; j++) {
+          const t = (zeta * a[j + len]) % checkModulus;
+          a[j + len] = (a[j] - t + checkModulus) % checkModulus;
+          a[j] = (a[j] + t) % checkModulus;
+        }
+      }
+    }
+    return a;
+  };
+
   // Reconstruct the omitted secret-key limb G as g*F/f mod q, then mirror round-3 Falcon's centered
-  // reduction and small-coefficient check before using the completed basis for signing.
+  // reduction and small-coefficient check. Validate the exact basis before using it for signing.
   function completePrivate(f: TArg<SPoly>, g: TArg<SPoly>, F: TArg<SPoly>) {
     let t1 = intPoly.toMontgomery(intPoly.ntt(signedCoder.decode(g)));
     const t2 = intPoly.ntt(signedCoder.decode(F));
@@ -1830,6 +1901,20 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
       G[u] = gi;
     }
     cleanBytes(t1, t2, tt);
+    // In Z[x]/(x^N + 1), f*G - g*F - q vanishes modulo q by construction. Each
+    // coefficient has magnitude at most 2 * N * 127^2 + q, below q * checkModulus.
+    // Vanishing modulo the second prime therefore proves exact equality.
+    const nf = checkNTT(f);
+    const ng = checkNTT(g);
+    const nF = checkNTT(F);
+    const nG = checkNTT(G);
+    let mismatch = 0;
+    for (let i = 0; i < N; i++) mismatch |= (nf[i] * nG[i] - ng[i] * nF[i] - Q) % checkModulus;
+    cleanBytes(nf, ng, nF, nG);
+    if (mismatch !== 0) {
+      cleanBytes(G);
+      throw new RangeError('invalid secretKey: invalid NTRU basis');
+    }
     return G;
   }
   function HashToPoint(nonce: TArg<Uint8Array>, msg: TArg<Uint8Array>): TRet<IPoly> {
@@ -1872,10 +1957,9 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     private buf: Uint8Array;
     private buf32: Uint32Array;
     private pos: number;
-    private key: Uint8Array;
-    private nonce32: Uint32Array;
-    private curBlock: Uint8Array;
-    private curBlock32: Uint32Array;
+    private seedWords: Uint32Array;
+    private chachaState: Uint32Array;
+    private curBlock: Uint32Array;
     private view: DataView;
     // Sampler
     private b01: CPoly;
@@ -1889,14 +1973,13 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
       // Shake
       this.shake = shake256.create().update(seed);
       this.shakeBuf = new Uint8Array(56);
-      this.key = this.shakeBuf.subarray(0, 32);
-      this.nonce32 = u32(this.shakeBuf.subarray(32, 48)); // 4 u32s
+      this.seedWords = u32(this.shakeBuf.subarray(0, 48)); // 8 key words and 4 nonce words
       this.ctrView = createView(this.shakeBuf.subarray(48, 56));
-      // Signle chacha20 instance buffer
-      this.curBlock = new Uint8Array(64);
-      this.curBlock32 = u32(this.curBlock);
+      this.chachaState = new Uint32Array(16);
+      this.chachaState.set(CHACHA20_SIGMA);
+      this.curBlock = new Uint32Array(16);
       // whole rng buffer
-      this.buf = new Uint8Array(8 * this.curBlock.length);
+      this.buf = new Uint8Array(8 * this.curBlock.byteLength);
       this.buf32 = u32(this.buf);
       this.pos = this.buf.length; // not filled yet!
       this.view = createView(this.buf);
@@ -1910,23 +1993,20 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     }
     destroy() {
       this.shake.destroy();
-      cleanBytes(this.shakeBuf, this.curBlock, this.buf);
+      cleanBytes(this.shakeBuf, this.chachaState, this.curBlock, this.buf);
       cleanCPoly(this.b01, this.b11, this.g00, this.g01, this.g11);
     }
     private refill(minBytes: number): void {
       if (this.buf.length - this.pos >= minBytes) return;
-      const out32 = swap32IfBE(this.buf32);
+      const state = this.chachaState;
+      const out32 = this.buf32;
+      const block32 = this.curBlock;
       for (let i = 0; i < 8; i++, this.ctr++) {
-        const n = swap32IfBE(this.nonce32.slice()); // [n0, n1, n2, n3]
-        n[2] ^= Number(this.ctr & MASK_32n);
-        n[3] ^= Number(this.ctr >> _32n);
-        // chacha20() takes raw nonce bytes; on BE the word-normalized temp must be swapped back.
-        swap32IfBE(n.subarray(1));
-        chacha20(this.key, u8(n.subarray(1)), EMPTY_CHACHA20_BLOCK, this.curBlock, n[0]);
+        state[14] = this.seedWords[10] ^ Number(this.ctr & MASK_32n);
+        state[15] = this.seedWords[11] ^ Number(this.ctr >> _32n);
+        chacha20Block(state, block32);
         // Interleave like Falcon's AVX2 layout (by u32 chunks from 8 parallel chacha20)
-        const block32 = swap32IfBE(this.curBlock32);
         for (let j = 0; j < 16; j++) out32[i + j * 8] = block32[j];
-        swap32IfBE(block32);
       }
       swap32IfBE(out32);
       this.pos = 0;
@@ -2151,7 +2231,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
         const leaf = Math.sqrt(g00i[0].re) * INV_SIGMA[this.logn];
         const sigmaPrime = 1 / leaf;
         if (!(sigmaPrime >= SIGMA_MIN[this.logn] && sigmaPrime <= SIGMA_MAX))
-          throw new Error('invalid secretKey: sampler sigma out of range');
+          throw new RangeError('invalid secretKey: sampler sigma out of range');
         // 3:     z₀ ← SamplerZ(t₀, σ')
         //        ▷ Since n=1, tᵢ = invFFT(tᵢ) ∈ Q and zᵢ = invFFT(zᵢ) ∈ Z
         const t0re = this.samplerZ(t0[0].re, leaf);
@@ -2197,7 +2277,10 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
       const t1f = floatPoly.mulConst(floatPoly.mul(t0t, this.b01), F_MINUS_INV_Q);
       // Set seed
       this.shake.xofInto(this.shakeBuf);
+      this.chachaState.set(swap32IfBE(this.seedWords), 4);
       this.ctr = this.ctrView.getBigUint64(0, true);
+      // prng_init starts every attempt on the new stream. Refill on the first read.
+      this.pos = this.buf.length;
       // Actual sampling
       return this.ffsampRec(this.logn, t0f, t1f, this.g00, this.g01, this.g11);
     }
@@ -2251,7 +2334,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
         const sampler = new FFSampler(logn, seed, b00, b01, b10, b11);
         const s2 = new Int16Array(N);
         try {
-          while (true) {
+          for (let attempt = 0; attempt < MAX_SIGN_ATTEMPTS; attempt++) {
             const { t0, t1 } = sampler.sample(hm);
             // t2 = b00*t0 + b10*t1
             const t2 = floatPoly.add(floatPoly.mul(t0, b00), floatPoly.mul(t1, b10));
@@ -2283,6 +2366,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
             }
             return { s2: s2comp, nonce, msg } as TRet<SignatureRaw>;
           }
+          throw new Error('Falcon signing retry limit exceeded');
         } finally {
           cleanBytes(s2);
           sampler.destroy();
@@ -2403,8 +2487,9 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     return SignatureCoderDetached(logn).encode({ nonce, s2 });
   };
   /** Verify one detached Falcon signature.
-   * Returns `false` for malformed detached signature encodings, non-canonical detached signatures,
-   * and well-formed signatures that do not validate. Throws on malformed API argument types or
+   * Returns `false` for malformed detached signature encodings, non-canonical detached signatures
+   * or public keys, and well-formed signatures that do not validate. Throws on malformed API
+   * argument types, wrong-length fixed-size inputs (public key; signature in padded mode), or
    * unsupported verification options.
    */
   const verify = (
@@ -2414,10 +2499,12 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     verOpts: TArg<VerOpts> = {}
   ) => {
     checkVerOpts(verOpts);
-    abytes(sig, undefined, 'signature');
+    // Fixed-size inputs with a wrong length are misuse and throw. Unpadded signatures are
+    // variable-length, so their length is checked by the decoder below and folds into `false`.
+    abytes(sig, opts.padded ? opts.sigLen : undefined, 'signature');
     abytes(msg, undefined, 'msg');
-    // Length/canonical public-key failures are decoded below and return false; only type is fatal.
-    abytes(pk, undefined, 'publicKey');
+    // Non-canonical public-key encodings are decoded below and return false.
+    abytes(pk, publicKeyCoder.bytesLen, 'publicKey');
     try {
       const { s2, nonce } = SignatureCoderDetached(logn).decode(sig);
       return verifyRaw(pk, s2, nonce, msg);
@@ -2436,13 +2523,13 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     },
     open(sig: TArg<Uint8Array>, pk: TArg<Uint8Array>, verOpts: TArg<VerOpts> = {}) {
       checkVerOpts(verOpts);
-      // Wrong argument types are caller bugs and must stay TypeErrors; only what happens
-      // after this is untrusted input. Detached verify() type-checks the public key the same
-      // way, so open() does too: a wrong type is fatal, and a malformed (wrong-length or
-      // non-canonical) key folds into the single rejection below rather than leaking a raw
-      // codec error, exactly as detached verify() folds it into `false`.
+      // Wrong argument types and wrong-length public keys are caller bugs and throw
+      // (TypeError / RangeError); only what happens after this is untrusted input. Detached
+      // verify() checks the public key the same way, so open() does too: a non-canonical key
+      // folds into the single rejection below rather than leaking a raw codec error, exactly
+      // as detached verify() folds it into `false`.
       abytes(sig, undefined, 'signature');
-      abytes(pk, undefined, 'publicKey');
+      abytes(pk, publicKeyCoder.bytesLen, 'publicKey');
       // Decode and verify owned snapshots. Apart from keeping the authenticated result stable
       // after open() returns, this ensures every verification step observes the same bytes when
       // an input is backed by SharedArrayBuffer or has subclass-overridden view methods.
