@@ -105,30 +105,28 @@ import {
   type CryptoKeys,
   type KEM,
   type Signer,
-  type TArg,
-  type TRet,
 } from './utils.ts';
 
 type CurveAll = ECDSA | EdDSA | MontgomeryECDH;
 type CurveECDH = ECDSA | MontgomeryECDH;
 type CurveSign = ECDSA | EdDSA;
-const validateKEM = (kem: TArg<KEM>, title: string): TRet<KEM> => {
+const validateKEM = (kem: KEM, title: string): KEM => {
   const k = aobject<KEM>(kem, title);
   aobject(k.lengths, `${title}.lengths`);
   afunction(k.keygen, `${title}.keygen`);
   afunction(k.getPublicKey, `${title}.getPublicKey`);
   afunction(k.encapsulate, `${title}.encapsulate`);
   afunction(k.decapsulate, `${title}.decapsulate`);
-  return k as TRet<KEM>;
+  return k;
 };
-const validateSigner = (signer: TArg<Signer>, title: string): TRet<Signer> => {
+const validateSigner = (signer: Signer, title: string): Signer => {
   const s = aobject<Signer>(signer, title);
   aobject(s.lengths, `${title}.lengths`);
   afunction(s.keygen, `${title}.keygen`);
   afunction(s.getPublicKey, `${title}.getPublicKey`);
   afunction(s.sign, `${title}.sign`);
   afunction(s.verify, `${title}.verify`);
-  return s as TRet<Signer>;
+  return s;
 };
 
 // Can re-use if decide to signatures support, on other hand getSecretKey is specific and ugly
@@ -155,20 +153,20 @@ function ecKeygen(curve: CurveAll, allowZeroKey: boolean = false) {
     // Unlike noble-curves' seeded Weierstrass keygen, this path removes the post-reduction +1.
     // That is enough to match exact reduced-vector bytes, but an all-zero seed still reduces to
     // scalar 0 here and getPublicKey(secretKey) throws instead of "allowing zero".
-    keygen = (seed: TArg<Uint8Array> = randomBytes(lengths.seed)) => {
+    keygen = (seed: Uint8Array = randomBytes(lengths.seed)) => {
       abytes(seed, lengths.seed!, 'seed');
       const seedScalar = Fn.isLE ? bytesToNumberLE(seed) : bytesToNumberBE(seed);
       // Reduce directly into [0, ORDER); scalar 0 still stays invalid.
       const secretKey = Fn.toBytes(Fn.create(seedScalar));
       return {
-        secretKey: secretKey as TRet<Uint8Array>,
-        publicKey: curve.getPublicKey(secretKey) as TRet<Uint8Array>,
+        secretKey: secretKey as Uint8Array<ArrayBuffer>,
+        publicKey: curve.getPublicKey(secretKey),
       };
     };
   }
   return {
     lengths: { secretKey: lengths.secretKey, publicKey: lengths.publicKey, seed: lengths.seed },
-    keygen: (seed?: TArg<Uint8Array>) => {
+    keygen: (seed?: Uint8Array) => {
       const keys = keygen(seed);
       // Edwards/Montgomery curve.keygen(seed) hand back the caller's seed storage as secretKey.
       // Detach it so the exported secretKey never aliases caller-owned seed bytes (same rule as
@@ -177,13 +175,13 @@ function ecKeygen(curve: CurveAll, allowZeroKey: boolean = false) {
       return {
         secretKey: aliasesSeed ? copyBytes(keys.secretKey) : keys.secretKey,
         publicKey: keys.publicKey,
-      } as TRet<{
-        secretKey: Uint8Array;
-        publicKey: Uint8Array;
-      }>;
+      } as {
+        secretKey: Uint8Array<ArrayBuffer>;
+        publicKey: Uint8Array<ArrayBuffer>;
+      };
     },
-    getPublicKey: (secretKey: TArg<Uint8Array>) =>
-      curve.getPublicKey(secretKey) as TRet<Uint8Array>,
+    getPublicKey: (secretKey: Uint8Array) =>
+      curve.getPublicKey(secretKey) as Uint8Array<ArrayBuffer>,
   };
 }
 
@@ -216,7 +214,7 @@ function ecKeygen(curve: CurveAll, allowZeroKey: boolean = false) {
  * const publicKeyLen = kem.lengths.publicKey;
  * ```
  */
-export function _ecdhKem(curve: CurveECDH, allowZeroKey: boolean = false): TRet<KEM> {
+export function _ecdhKem(curve: CurveECDH, allowZeroKey: boolean = false): KEM {
   const kg = ecKeygen(curve, allowZeroKey);
   if (!curve.getSharedSecret) throw new Error('wrong curve'); // ed25519 doesn't have one!
   // Resolve once, from an own field: Montgomery `lengths` has no such key, and a value inherited
@@ -225,18 +223,15 @@ export function _ecdhKem(curve: CurveECDH, allowZeroKey: boolean = false): TRet<
     Object.prototype.hasOwnProperty.call(curve.lengths, 'publicKeyHasPrefix') &&
     curve.lengths.publicKeyHasPrefix === true;
   // Standalone (not `this.decapsulate`) so encapsulate works even when methods are destructured.
-  const decapsulate = (cipherText: TArg<Uint8Array>, secretKey: TArg<Uint8Array>) => {
+  const decapsulate = (cipherText: Uint8Array, secretKey: Uint8Array) => {
     const res = curve.getSharedSecret(secretKey, cipherText);
-    return (hasPrefix ? res.subarray(1) : res) as TRet<Uint8Array>;
+    return (hasPrefix ? res.subarray(1) : res) as Uint8Array<ArrayBuffer>;
   };
   return {
     lengths: { ...kg.lengths, msg: kg.lengths.seed, cipherText: kg.lengths.publicKey },
     keygen: kg.keygen,
     getPublicKey: kg.getPublicKey,
-    encapsulate(
-      publicKey: TArg<Uint8Array>,
-      rand: TArg<Uint8Array> = randomBytes(curve.lengths.seed)
-    ) {
+    encapsulate(publicKey: Uint8Array, rand: Uint8Array = randomBytes(curve.lengths.seed)) {
       // Some curve.keygen(seed) paths reuse the provided seed buffer as secretKey; detach caller
       // randomness first so cleanBytes() only wipes wrapper-owned material.
       const seed = copyBytes(rand);
@@ -244,7 +239,7 @@ export function _ecdhKem(curve: CurveECDH, allowZeroKey: boolean = false): TRet<
       try {
         ek = kg.keygen(seed).secretKey;
         const sharedSecret = decapsulate(publicKey, ek);
-        const cipherText = curve.getPublicKey(ek) as TRet<Uint8Array>;
+        const cipherText = curve.getPublicKey(ek) as Uint8Array<ArrayBuffer>;
         return { sharedSecret, cipherText };
       } finally {
         // Invalid peer public keys can make decapsulation throw; wipe both the detached seed and
@@ -278,7 +273,7 @@ export function _ecdhKem(curve: CurveECDH, allowZeroKey: boolean = false): TRet<
  * const sigLen = signer.lengths.signature;
  * ```
  */
-export function ecSigner(curve: CurveSign, allowZeroKey: boolean = false): TRet<Signer> {
+export function ecSigner(curve: CurveSign, allowZeroKey: boolean = false): Signer {
   const kg = ecKeygen(curve, allowZeroKey);
   if (!curve.sign || !curve.verify) throw new Error('wrong curve'); // ed25519 doesn't have one!
   return {
@@ -296,7 +291,7 @@ export function ecSigner(curve: CurveSign, allowZeroKey: boolean = false): TRet<
         );
       if (opts.context !== undefined)
         throw new Error('ecSigner does not support context; use the underlying curve directly');
-      return curve.sign(message, secretKey) as TRet<Uint8Array>;
+      return curve.sign(message, secretKey);
     },
     /** Verify one wrapped curve signature.
      * Requires a synchronous boolean verdict from the curve. Throws on unsupported generic opts
@@ -334,7 +329,7 @@ function splitLengths<K extends string, T extends { lengths: Partial<Record<K, n
 }
 
 /** Seed-expansion callback used by the hybrid combiners. */
-export type ExpandSeed = (seed: TArg<Uint8Array>, len: number) => TRet<Uint8Array>;
+export type ExpandSeed = (seed: Uint8Array, len: number) => Uint8Array<ArrayBuffer>;
 type XOF = CHashXOF<any, { dkLen: number }>;
 
 // It is XOF for most cases, but can be more complex!
@@ -352,26 +347,26 @@ type XOF = CHashXOF<any, { dkLen: number }>;
  * const seed = expandSeed(new Uint8Array([1]), 4);
  * ```
  */
-export function expandSeedXof(xof: TArg<XOF>): TRet<ExpandSeed> {
+export function expandSeedXof(xof: XOF): ExpandSeed {
   // Forward the caller seed directly: XOFs are expected to treat inputs as read-only, and this
   // adapter only translates the requested byte length into the hash API's `dkLen` option.
-  return ((seed: TArg<Uint8Array>, seedLen: number): TRet<Uint8Array> =>
+  return (seed: Uint8Array, seedLen: number): Uint8Array<ArrayBuffer> =>
     (xof as XOF)(seed, {
       dkLen: anumber(seedLen, 'seedLen'),
-    }) as TRet<Uint8Array>) as TRet<ExpandSeed>;
+    });
 }
 
 /** Combines public keys, ciphertexts, and shared secrets into one shared secret. */
 export type Combiner = (
-  publicKeys: TArg<Uint8Array[]>,
-  cipherTexts: TArg<Uint8Array[]>,
-  sharedSecrets: TArg<Uint8Array[]>
-) => TRet<Uint8Array>;
+  publicKeys: Uint8Array[],
+  cipherTexts: Uint8Array[],
+  sharedSecrets: Uint8Array[]
+) => Uint8Array<ArrayBuffer>;
 
 function combineKeys(
   realSeedLen: number | undefined, // how much bytes expandSeed expects
-  expandSeed_: TArg<ExpandSeed>,
-  ...ck_: TArg<CryptoKeys[]>
+  expandSeed_: ExpandSeed,
+  ...ck_: CryptoKeys[]
 ) {
   const expandSeed = expandSeed_ as ExpandSeed;
   const ck = ck_ as CryptoKeys[];
@@ -382,10 +377,10 @@ function combineKeys(
     realSeedLen === undefined ? seedCoder.bytesLen : realSeedLen,
     'realSeedLen'
   );
-  function expandDecapsulationKey(seed: TArg<Uint8Array>): TRet<{
-    secretKey: Uint8Array[];
-    publicKey: Uint8Array[];
-  }> {
+  function expandDecapsulationKey(seed: Uint8Array): {
+    secretKey: Uint8Array<ArrayBuffer>[];
+    publicKey: Uint8Array<ArrayBuffer>[];
+  } {
     abytes(seed, rootSeedLen);
     const expandedRaw = expandSeed(seed, seedCoder.bytesLen);
     // Identity/subarray expanders can hand back caller-owned seed storage. Detach those outputs so
@@ -408,10 +403,10 @@ function combineKeys(
         publicKey.push(keys.publicKey);
       }
       ok = true;
-      return { secretKey, publicKey } as TRet<{
-        secretKey: Uint8Array[];
-        publicKey: Uint8Array[];
-      }>;
+      return { secretKey, publicKey } as {
+        secretKey: Uint8Array<ArrayBuffer>[];
+        publicKey: Uint8Array<ArrayBuffer>[];
+      };
     } finally {
       // Child keygen() can throw after deriving only a prefix of the composite key schedule. Keep
       // the exported copies on success, but wipe all temporary and partially built secret material
@@ -421,7 +416,7 @@ function combineKeys(
     }
   }
   // Standalone (not a method) so getPublicKey / destructured usage never depends on `this`.
-  const keygen = (seed?: TArg<Uint8Array>) => {
+  const keygen = (seed?: Uint8Array) => {
     // Detach the root: the exported secretKey must not alias caller-owned seed bytes, so later
     // caller mutation of the seed cannot silently change the secret key (and vice versa).
     const root = seed === undefined ? randomBytes(rootSeedLen) : copyBytes(seed);
@@ -430,8 +425,8 @@ function combineKeys(
       const { publicKey: pk, secretKey } = expandDecapsulationKey(root);
       try {
         res = {
-          secretKey: root as TRet<Uint8Array>,
-          publicKey: pkCoder.encode(pk) as TRet<Uint8Array>,
+          secretKey: root,
+          publicKey: pkCoder.encode(pk),
         };
       } finally {
         // The exported secretKey is the (detached) root seed; child secret keys are internal
@@ -447,13 +442,13 @@ function combineKeys(
     info: { lengths: { seed: rootSeedLen, publicKey: pkCoder.bytesLen, secretKey: rootSeedLen } },
     // Composite secret keys are root seeds, so public-key derivation reruns key expansion from
     // that seed instead of decoding a packed child-secret-key structure.
-    getPublicKey: (secretKey: TArg<Uint8Array>) => {
+    getPublicKey: (secretKey: Uint8Array) => {
       // keygen() treats a missing seed as "generate one"; a missing secret key must throw instead.
       abytes(secretKey, rootSeedLen, 'secretKey');
       const keys = keygen(secretKey);
       // keygen detaches its exported root; getPublicKey discards that half of the result.
       cleanBytes(keys.secretKey);
-      return keys.publicKey as TRet<Uint8Array>;
+      return keys.publicKey;
     },
     keygen,
     expandDecapsulationKey,
@@ -496,10 +491,10 @@ function combineKeys(
 export function combineKEMS(
   realSeedLen: number | undefined, // how much bytes expandSeed expects
   realMsgLen: number | undefined, // how much bytes combiner returns
-  expandSeed: TArg<ExpandSeed>,
-  combiner: TArg<Combiner>,
-  ...kems: TArg<KEM[]>
-): TRet<KEM> {
+  expandSeed: ExpandSeed,
+  combiner: Combiner,
+  ...kems: KEM[]
+): KEM {
   if (realSeedLen !== undefined) positiveLength(realSeedLen, 'realSeedLen');
   if (realMsgLen !== undefined) positiveLength(realMsgLen, 'realMsgLen');
   if (typeof expandSeed !== 'function')
@@ -525,10 +520,10 @@ export function combineKEMS(
     cipherText: ctCoder.bytesLen,
   });
   const combine = (
-    publicKeys: TArg<Uint8Array[]>,
-    cipherTexts: TArg<Uint8Array[]>,
-    sharedSecrets: TArg<Uint8Array[]>
-  ): TRet<Uint8Array> => {
+    publicKeys: Uint8Array[],
+    cipherTexts: Uint8Array[],
+    sharedSecrets: Uint8Array[]
+  ): Uint8Array<ArrayBuffer> => {
     const combined = rawCombiner(publicKeys, cipherTexts, sharedSecrets);
     try {
       return copyBytes(abytes(combined, sharedSecretLen, 'sharedSecret'));
@@ -538,7 +533,7 @@ export function combineKEMS(
         // ciphertexts during decapsulation are views into caller-owned inputs, so wipe an invalid
         // byte result only when its range does not overlap either public argument vector. Child
         // shared-secret aliases are already wiped by the operation's outer finally block.
-        const overlaps = (value: TArg<Uint8Array>) =>
+        const overlaps = (value: Uint8Array) =>
           combined.buffer === value.buffer &&
           combined.byteOffset < value.byteOffset + value.byteLength &&
           value.byteOffset < combined.byteOffset + combined.byteLength;
@@ -554,10 +549,7 @@ export function combineKEMS(
     lengths,
     getPublicKey: keys.getPublicKey,
     keygen: keys.keygen,
-    encapsulate(
-      pk: TArg<Uint8Array>,
-      randomness: TArg<Uint8Array> = randomBytes(msgCoder.bytesLen)
-    ) {
+    encapsulate(pk: Uint8Array, randomness: Uint8Array = randomBytes(msgCoder.bytesLen)) {
       const pks = pkCoder.decode(pk);
       const rand = msgCoder.decode(randomness);
       const sharedSecret: Uint8Array[] = [];
@@ -570,7 +562,7 @@ export function combineKEMS(
         }
         // Validate and detach public ciphertexts before deriving a final secret from them. This
         // also ensures a malformed child cannot make us allocate and then strand a combined key.
-        const encodedCipherText = ctCoder.encode(cipherText) as TRet<Uint8Array>;
+        const encodedCipherText = ctCoder.encode(cipherText);
         return {
           // Detach the combiner result before cleanup: a caller-provided combiner may alias one of
           // the child sharedSecret buffers, and those child buffers are zeroized immediately below.
@@ -583,7 +575,7 @@ export function combineKEMS(
         cleanBytes(sharedSecret, cipherText);
       }
     },
-    decapsulate(ct: TArg<Uint8Array>, seed: TArg<Uint8Array>) {
+    decapsulate(ct: Uint8Array, seed: Uint8Array) {
       const cts = ctCoder.decode(ct);
       const { publicKey, secretKey } = keys.expandDecapsulationKey(seed);
       const sharedSecret: Uint8Array[] = [];
@@ -633,9 +625,9 @@ export function combineKEMS(
  */
 export function combineSigners(
   realSeedLen: number | undefined,
-  expandSeed: TArg<ExpandSeed>,
-  ...signers: TArg<Signer[]>
-): TRet<Signer> {
+  expandSeed: ExpandSeed,
+  ...signers: Signer[]
+): Signer {
   if (realSeedLen !== undefined) positiveLength(realSeedLen, 'realSeedLen');
   if (typeof expandSeed !== 'function')
     throw new TypeError('"expandSeed" expected function, got type=' + typeof expandSeed);
@@ -665,7 +657,7 @@ export function combineSigners(
       const { secretKey } = keys.expandDecapsulationKey(seed);
       try {
         const sigs = rawSigners.map((i, j) => i.sign(message, secretKey[j]));
-        return sigCoder.encode(sigs) as TRet<Uint8Array>;
+        return sigCoder.encode(sigs);
       } finally {
         // Composite secret keys are root seeds; the per-signer child secret keys are temporary
         // expansion outputs and must not stay live after the combined signature is produced.
@@ -724,13 +716,7 @@ export function combineSigners(
  * const publicKeyLen = kem.lengths.publicKey;
  * ```
  */
-export function QSF(
-  label: string,
-  pqc: TArg<KEM>,
-  curveKEM: TArg<KEM>,
-  xof: TArg<XOF>,
-  kdf: CHash
-): TRet<KEM> {
+export function QSF(label: string, pqc: KEM, curveKEM: KEM, xof: XOF, kdf: CHash): KEM {
   astring(label, 'label');
   validateKEM(pqc, 'pqc');
   validateKEM(curveKEM, 'curveKEM');
@@ -744,7 +730,7 @@ export function QSF(
     32,
     kdf.outputLen,
     expandSeedXof(xof),
-    (pk: TArg<Uint8Array[]>, ct: TArg<Uint8Array[]>, ss: TArg<Uint8Array[]>) =>
+    (pk: Uint8Array[], ct: Uint8Array[], ss: Uint8Array[]) =>
       kdf(concatBytes(ss[0], ss[1], ct[1], pk[1], asciiToBytes(label))),
     pqc,
     curveKEM
@@ -752,7 +738,7 @@ export function QSF(
 }
 
 /** QSF preset combining ML-KEM-768 with P-256. */
-export const QSF_ml_kem768_p256: TRet<KEM> = /* @__PURE__ */ (() =>
+export const QSF_ml_kem768_p256: KEM = /* @__PURE__ */ (() =>
   QSF(
     'QSF-KEM(ML-KEM-768,P-256)-XOF(SHAKE256)-KDF(SHA3-256)',
     ml_kem768,
@@ -761,7 +747,7 @@ export const QSF_ml_kem768_p256: TRet<KEM> = /* @__PURE__ */ (() =>
     sha3_256
   ))();
 /** QSF preset combining ML-KEM-1024 with P-384. */
-export const QSF_ml_kem1024_p384: TRet<KEM> = /* @__PURE__ */ (() =>
+export const QSF_ml_kem1024_p384: KEM = /* @__PURE__ */ (() =>
   QSF(
     'QSF-KEM(ML-KEM-1024,P-384)-XOF(SHAKE256)-KDF(SHA3-256)',
     ml_kem1024,
@@ -800,11 +786,11 @@ export const QSF_ml_kem1024_p384: TRet<KEM> = /* @__PURE__ */ (() =>
  */
 export function createKitchenSink(
   label: string,
-  pqc: TArg<KEM>,
-  curveKEM: TArg<KEM>,
-  xof: TArg<XOF>,
+  pqc: KEM,
+  curveKEM: KEM,
+  xof: XOF,
   hash: CHash
-): TRet<KEM> {
+): KEM {
   astring(label, 'label');
   validateKEM(pqc, 'pqc');
   validateKEM(curveKEM, 'curveKEM');
@@ -818,7 +804,7 @@ export function createKitchenSink(
     32,
     32,
     expandSeedXof(xof),
-    (pk: TArg<Uint8Array[]>, ct: TArg<Uint8Array[]>, ss: TArg<Uint8Array[]>) => {
+    (pk: Uint8Array[], ct: Uint8Array[], ss: Uint8Array[]) => {
       const preimage = concatBytes(ss[0], ss[1], ct[0], pk[0], ct[1], pk[1], asciiToBytes(label));
       const len = 32;
       const ikm = concatBytes(asciiToBytes('hybrid_prk'), preimage);
@@ -843,7 +829,7 @@ const x25519kem = /* @__PURE__ */ _ecdhKem(x25519);
 /** KitchenSink preset combining ML-KEM-768 with X25519.
  * Caller randomness splits into 32 ML-KEM coins plus a 32-byte X25519 ephemeral-secret seed.
  */
-export const KitchenSink_ml_kem768_x25519: TRet<KEM> = /* @__PURE__ */ (() =>
+export const KitchenSink_ml_kem768_x25519: KEM = /* @__PURE__ */ (() =>
   createKitchenSink(
     'KitchenSink-KEM(ML-KEM-768,X25519)-XOF(SHAKE256)-KDF(HKDF-SHA-256)',
     ml_kem768,
@@ -857,13 +843,13 @@ export const KitchenSink_ml_kem768_x25519: TRet<KEM> = /* @__PURE__ */ (() =>
  * Uses the hard-coded domain-separation label `\\.//^\\` and hashes only `ct1 || pk1`
  * from the X25519 side in addition to the two component shared secrets.
  */
-export const ml_kem768_x25519: TRet<KEM> = /* @__PURE__ */ (() =>
+export const ml_kem768_x25519: KEM = /* @__PURE__ */ (() =>
   combineKEMS(
     32,
     32,
     expandSeedXof(shake256),
     // Awesome label, so much escaping hell in a single line.
-    (pk: TArg<Uint8Array[]>, ct: TArg<Uint8Array[]>, ss: TArg<Uint8Array[]>) =>
+    (pk: Uint8Array[], ct: Uint8Array[], ss: Uint8Array[]) =>
       sha3_256(concatBytes(ss[0], ss[1], ct[1], pk[1], asciiToBytes('\\.//^\\'))),
     ml_kem768,
     x25519kem
@@ -877,15 +863,15 @@ export const ml_kem768_x25519: TRet<KEM> = /* @__PURE__ */ (() =>
  * prefix, not the SEC 1 `x_P`-only primitive output, because current hybrid combiners hash
  * both coordinates.
  */
-function nistCurveKem(curve: ECDSA, scalarLen: number, elemLen: number, nseed: number): TRet<KEM> {
+function nistCurveKem(curve: ECDSA, scalarLen: number, elemLen: number, nseed: number): KEM {
   const Fn = curve.Point.Fn;
   if (!Fn) throw new Error('no Point.Fn');
   // Scan scalar-sized windows until one decodes to a nonzero scalar in `[1, n-1]`; if every
   // window is zero or out of range, fail instead of silently reducing modulo `n`.
-  function rejectionSampling(seed: TArg<Uint8Array>): TRet<{
-    secretKey: Uint8Array;
-    publicKey: Uint8Array;
-  }> {
+  function rejectionSampling(seed: Uint8Array): {
+    secretKey: Uint8Array<ArrayBuffer>;
+    publicKey: Uint8Array<ArrayBuffer>;
+  } {
     let sk: bigint;
     for (let start = 0, end = scalarLen; ; start = end, end += scalarLen) {
       if (end > seed.length) throw new Error('rejection sampling failed');
@@ -894,16 +880,16 @@ function nistCurveKem(curve: ECDSA, scalarLen: number, elemLen: number, nseed: n
     }
     const secretKey = Fn.toBytes(Fn.create(sk));
     const publicKey = curve.getPublicKey(secretKey, false);
-    return { secretKey, publicKey } as TRet<{
-      secretKey: Uint8Array;
-      publicKey: Uint8Array;
-    }>;
+    return { secretKey, publicKey } as {
+      secretKey: Uint8Array<ArrayBuffer>;
+      publicKey: Uint8Array<ArrayBuffer>;
+    };
   }
 
   // Standalone (not `this.decapsulate`) so encapsulate works even when methods are destructured.
-  const decapsulate = (cipherText: TArg<Uint8Array>, secretKey: TArg<Uint8Array>) => {
+  const decapsulate = (cipherText: Uint8Array, secretKey: Uint8Array) => {
     const full = curve.getSharedSecret(secretKey, cipherText);
-    return full.subarray(1) as TRet<Uint8Array>;
+    return full.subarray(1) as Uint8Array<ArrayBuffer>;
   };
   return {
     lengths: {
@@ -913,20 +899,20 @@ function nistCurveKem(curve: ECDSA, scalarLen: number, elemLen: number, nseed: n
       msg: nseed,
       cipherText: elemLen,
     },
-    keygen(seed: TArg<Uint8Array> = randomBytes(nseed)) {
+    keygen(seed: Uint8Array = randomBytes(nseed)) {
       abytes(seed, nseed, 'seed');
       return rejectionSampling(seed);
     },
-    getPublicKey(secretKey: TArg<Uint8Array>) {
-      return curve.getPublicKey(secretKey, false) as TRet<Uint8Array>;
+    getPublicKey(secretKey: Uint8Array) {
+      return curve.getPublicKey(secretKey, false);
     },
-    encapsulate(publicKey: TArg<Uint8Array>, rand: TArg<Uint8Array> = randomBytes(nseed)) {
+    encapsulate(publicKey: Uint8Array, rand: Uint8Array = randomBytes(nseed)) {
       abytes(rand, nseed, 'rand');
       let ek: Uint8Array | undefined = undefined;
       try {
         ek = rejectionSampling(rand).secretKey;
         const sharedSecret = decapsulate(publicKey, ek);
-        const cipherText = curve.getPublicKey(ek, false) as TRet<Uint8Array>;
+        const cipherText = curve.getPublicKey(ek, false) as Uint8Array<ArrayBuffer>;
         return { sharedSecret, cipherText };
       } finally {
         // Rejection-sampled NIST-curve ephemeral secret keys are temporary encapsulation state and
@@ -946,12 +932,7 @@ function nistCurveKem(curve: ECDSA, scalarLen: number, elemLen: number, nseed: n
  * `shake256(seed, { dkLen: 64 + nseed })`,
  * and the combiner hashes `ss0 || ss1 || ct1 || pk1 || label`.
  */
-function concreteHybridKem(
-  label: string,
-  mlkem: TArg<KEM>,
-  curve: ECDSA,
-  nseed: number
-): TRet<KEM> {
+function concreteHybridKem(label: string, mlkem: KEM, curve: ECDSA, nseed: number): KEM {
   const { secretKey: scalarLen, publicKeyUncompressed: elemLen } = curve.lengths;
   if (!scalarLen || !elemLen) throw new Error('wrong curve');
   const curveKem = nistCurveKem(curve, scalarLen, elemLen, nseed);
@@ -961,15 +942,15 @@ function concreteHybridKem(
   return combineKEMS(
     32,
     32,
-    (seed: TArg<Uint8Array>): TRet<Uint8Array> => {
+    (seed: Uint8Array): Uint8Array<ArrayBuffer> => {
       abytes(seed, 32);
       // One SHAKE256 stream split by the seed coder as mlkemSeed (64) || curveSeed (nseed).
       // Returned directly: the previous concatBytes of two adjacent subarrays produced an
       // identical copy while leaving this original buffer unwiped; expandDecapsulationKey
       // wipes the returned buffer after the child seeds are copied out.
-      return shake256(seed, { dkLen: totalSeedLen }) as TRet<Uint8Array>;
+      return shake256(seed, { dkLen: totalSeedLen });
     },
-    (pk: TArg<Uint8Array[]>, ct: TArg<Uint8Array[]>, ss: TArg<Uint8Array[]>) =>
+    (pk: Uint8Array[], ct: Uint8Array[], ss: Uint8Array[]) =>
       sha3_256(concatBytes(ss[0], ss[1], ct[1], pk[1], asciiToBytes(label))),
     mlkem,
     curveKem
@@ -977,9 +958,9 @@ function concreteHybridKem(
 }
 
 /** P-256 + ML-KEM-768 hybrid preset. */
-export const ml_kem768_p256: TRet<KEM> = /* @__PURE__ */ (() =>
+export const ml_kem768_p256: KEM = /* @__PURE__ */ (() =>
   concreteHybridKem('MLKEM768-P256', ml_kem768, p256, 128))();
 
 /** P-384 + ML-KEM-1024 hybrid preset. */
-export const ml_kem1024_p384: TRet<KEM> = /* @__PURE__ */ (() =>
+export const ml_kem1024_p384: KEM = /* @__PURE__ */ (() =>
   concreteHybridKem('MLKEM1024-P384', ml_kem1024, p384, 48))();

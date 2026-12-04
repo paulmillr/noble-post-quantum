@@ -33,8 +33,6 @@ import {
   type Signer,
   type SigOpts,
   splitCoder,
-  type TArg,
-  type TRet,
   validateSigOpts,
   validateVerOpts,
   SIG_OPT_KEYS,
@@ -124,12 +122,12 @@ const bitsCoderMSB = <T extends TypedArray>(
   N: number,
   d: number,
   c: Coder<number, number>
-): TRet<BytesCoderLen<T>> => {
+): BytesCoderLen<T> => {
   const mask = getMask(d);
   const bytesLen = d * (N / 8);
   return {
     bytesLen,
-    encode: (poly: TArg<T>): TRet<Uint8Array> => {
+    encode: (poly: T): Uint8Array<ArrayBuffer> => {
       if (poly.length !== N) throw new Error(`wrong length: expected ${N}, got ${poly.length}`);
       const r = new Uint8Array(bytesLen);
       for (let i = 0, buf = 0, bufLen = 0, pos = 0; i < poly.length; i++) {
@@ -137,39 +135,39 @@ const bitsCoderMSB = <T extends TypedArray>(
         bufLen += d;
         for (; bufLen >= 8; bufLen -= 8) r[pos++] = (buf >>> (bufLen - 8)) & 0xff;
       }
-      return r as TRet<Uint8Array>;
+      return r;
     },
-    decode: (bytes: TArg<Uint8Array>): TRet<T> => {
+    decode: (bytes: Uint8Array): T => {
       const r = newPoly(N);
       for (let i = 0, buf = 0, bufLen = 0, pos = 0; i < bytes.length; i++) {
         buf = (buf << 8) | bytes[i];
         bufLen += 8;
         for (; bufLen >= d; bufLen -= d) r[pos++] = c.decode((buf >>> (bufLen - d)) & mask);
       }
-      return r as TRet<T>;
+      return r;
     },
-  } as TRet<BytesCoderLen<T>>;
+  };
 };
 // Adds a single leading tag byte. Exact body validation is delegated to `restCoder.decode()`.
 // encode() zeroizes the temporary encoded body after copying, so wrapped encoders must return
 // owned scratch bytes rather than caller-owned buffers.
-const headerCoder = <T>(tag: number, restCoder: TArg<BytesCoderLen<T>>): TRet<BytesCoderLen<T>> => {
+const headerCoder = <T>(tag: number, restCoder: BytesCoderLen<T>): BytesCoderLen<T> => {
   const coder = restCoder as BytesCoderLen<T>;
   return {
     bytesLen: 1 + coder.bytesLen,
-    encode(value: TArg<T>): TRet<Uint8Array> {
+    encode(value: T): Uint8Array<ArrayBuffer> {
       const body = coder.encode(value as T);
       const out = new Uint8Array(1 + body.length);
       out[0] = tag;
       out.set(body, 1);
       cleanBytes(body);
-      return out as TRet<Uint8Array>;
+      return out;
     },
-    decode(data: TArg<Uint8Array>): TRet<T> {
+    decode(data: Uint8Array): T {
       if (data[0] !== tag) throw new Error(`wrong tag: expected ${tag}, got 0x${data[0]}`);
-      return coder.decode(data.subarray(1)) as TRet<T>;
+      return coder.decode(data.subarray(1));
     },
-  } as TRet<BytesCoderLen<T>>;
+  };
 };
 
 // Fun, but overengineered. Hoping FIPS would fix this.
@@ -180,7 +178,7 @@ const headerCoder = <T>(tag: number, restCoder: TArg<BytesCoderLen<T>>): TRet<By
 const compCoder = (n: number) => {
   const LIMIT = 2047;
   return {
-    encode(data: TArg<Int16Array>): TRet<Uint8Array> {
+    encode(data: Int16Array): Uint8Array<ArrayBuffer> {
       // Algorithm 17: Compress(s, slen) (Page 47)
       // Require: A polynomial s = Σ sᵢxⁱ ∈ Z[x] of degree < n, a string bitlength slen
       // Ensure: A compressed representation str of s of slen bits, or ⊥
@@ -220,9 +218,9 @@ const compCoder = (n: number) => {
         writeBits((v >>> 7) + 1, 1); // high (unary)
       }
       if (bufLen > 0) res.push((buf << (8 - bufLen)) & 0xff);
-      return new Uint8Array(res) as TRet<Uint8Array>;
+      return new Uint8Array(res);
     },
-    decode(data: TArg<Uint8Array>): TRet<Int16Array> {
+    decode(data: Uint8Array): Int16Array<ArrayBuffer> {
       // Algorithm 18: Decompress(str, slen), (Page 48)
       // Require: A bitstring str = (str[i])_{i=0,...,slen-1}, a bitlength slen
       // Ensure: A polynomial s = Σ sᵢxⁱ ∈ Z[x], or ⊥
@@ -269,7 +267,7 @@ const compCoder = (n: number) => {
         res[resPos] = sign ? -v : v;
       }
       if (buf) throw new Error('non-empty accumulator');
-      return res as TRet<Int16Array>;
+      return res;
     },
   };
 };
@@ -277,12 +275,12 @@ const compCoder = (n: number) => {
 // Falcon padded-signature helper. encode() assumes `data.length <= len`; decode() strips trailing
 // zero padding and returns a subarray view, so it is not a generic byte-string codec.
 const pad = (len: number) => ({
-  encode(data: TArg<Uint8Array>) {
+  encode(data: Uint8Array) {
     const res = new Uint8Array(len);
     res.set(data);
     return res;
   },
-  decode(data: TArg<Uint8Array>) {
+  decode(data: Uint8Array) {
     let end = data.length;
     while (end > 0 && data[end - 1] === 0) end--;
     return data.subarray(0, end);
@@ -400,18 +398,18 @@ const ComplexArrInterleaved = {
   },
 };
 // Alias a Float64Array as bytes for the root-table hash pin; not a portable serialization.
-const u8f = (arr: TArg<Float64Array>): TRet<Uint8Array> =>
-  new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength) as TRet<Uint8Array>;
+const u8f = (arr: Float64Array): Uint8Array<ArrayBuffer> =>
+  new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength) as Uint8Array<ArrayBuffer>;
 
 // Alias bytes as Float64Array lanes. Falcon's exact binary64 tables are stored as little-endian
 // payload bytes, so BE runtimes must decode lane-by-lane instead of aliasing host-endian floats.
 // Copy/truncate to whole 8-byte lanes first
 // so BE byte swaps cannot mutate caller-owned bytes
 // or read a partial float.
-const f64a = (arr: TArg<Uint8Array>): TRet<Float64Array> =>
+const f64a = (arr: Uint8Array): Float64Array<ArrayBuffer> =>
   new Float64Array(
     baswap64If(Uint8Array.from(arr.subarray(0, Math.floor(arr.byteLength / 8) * 8))).buffer
-  ) as TRet<Float64Array>;
+  );
 
 // Exact big-endian binary64 hex helper for constants. Only decode() is currently used; malformed
 // inputs fail through lower-level hex / DataView checks instead of an explicit wrapper guard.
@@ -432,15 +430,19 @@ const Float = /* @__PURE__ */ Object.freeze({
 const f64b = (n: bigint): number => Float.decode(numberToHexUnpadded(n));
 
 // Types
-type SignatureRaw = { msg: Uint8Array; nonce: Uint8Array; s2: Uint8Array };
+type SignatureRaw = {
+  msg: Uint8Array;
+  nonce: Uint8Array;
+  s2: Uint8Array;
+};
 type BPoly = bigint[];
-type FPoly = Float64Array;
+type FPoly = Float64Array<ArrayBuffer>;
 type SPoly = Int8Array; // Small poly (f/g/F/G)
-type IPoly = Uint16Array; // Integer poly mod Q
+type IPoly = Uint16Array<ArrayBuffer>; // Integer poly mod Q
 
 // Falcon's PRNG uses the RFC 8439 §2.3 block function with all 32 bits of state word 12
 // drawn from SHAKE256. Its own 64-bit counter is mixed into words 14 and 15.
-function chacha20Block(state: TArg<Uint32Array>, out: TArg<Uint32Array>): void {
+function chacha20Block(state: Uint32Array, out: Uint32Array): void {
   out.set(state);
   const quarterRound = (a: number, b: number, c: number, d: number) => {
     out[a] += out[b];
@@ -1073,19 +1075,19 @@ function getIntPoly(logn: number) {
   });
   // Keep Falcon source compatible with older TS parsers: avoid spelling newer
   // `Uint16Array<ArrayBuffer>` syntax directly and cast the callee side at the boundary.
-  const ntt = (r: TArg<IPoly>): TRet<IPoly> => (NTT.encode as any)(r);
-  const intt = (r: TArg<IPoly>): TRet<IPoly> => (NTT.decode as any)(r);
+  const ntt = (r: IPoly): IPoly => (NTT.encode as any)(r);
+  const intt = (r: IPoly): IPoly => (NTT.decode as any)(r);
   // Falcon integer helpers mutate their first argument in place; div() also performs intt()
   // before returning, so callers must treat these as owned-temporary transforms, not pure helpers.
   // Centered representatives are in [-6144, 6144] for odd q = 12289,
   // not a generic [-q/2, q/2] range.
   const signedCoder = {
-    encode: (p: TArg<IPoly>) => Int16Array.from(p, (x) => smod(x)),
-    decode: (p: TArg<SPoly | Int16Array>) => Uint16Array.from(p, (x) => mod(x)),
+    encode: (p: IPoly) => Int16Array.from(p, (x) => smod(x)),
+    decode: (p: SPoly | Int16Array) => Uint16Array.from(p, (x) => mod(x)),
   };
   const intPoly = {
     create: newPoly,
-    smallSqnorm(f: TArg<SPoly>) {
+    smallSqnorm(f: SPoly) {
       let s = 0;
       let ng = 0;
       for (let u = 0; u < n; u++) {
@@ -1095,7 +1097,7 @@ function getIntPoly(logn: number) {
       }
       return (s | -(ng >>> 31)) >>> 0;
     },
-    isShort(s1: TArg<Int16Array>, s2: TArg<Int16Array>) {
+    isShort(s1: Int16Array, s2: Int16Array) {
       let s = 0 >>> 0;
       let ng = 0 >>> 0;
       for (let u = 0; u < n; u++) {
@@ -1109,24 +1111,24 @@ function getIntPoly(logn: number) {
       if (ng & 0x80000000) s = 0xffffffff;
       return s <= L2BOUND[logn];
     },
-    sub(a: TArg<IPoly>, b: TArg<IPoly>): TRet<IPoly> {
+    sub(a: IPoly, b: IPoly): IPoly {
       for (let i = 0; i < n; i++) a[i] = mod(a[i] - b[i]);
-      return a as TRet<IPoly>;
+      return a;
     },
     ntt,
     intt,
-    toMontgomery(d: TArg<IPoly>): TRet<IPoly> {
+    toMontgomery(d: IPoly): IPoly {
       for (let i = 0; i < n; i++) d[i] = intField.mul(d[i], R2);
-      return d as TRet<IPoly>;
+      return d;
     },
-    mul(f: TArg<IPoly>, d: TArg<IPoly>): TRet<IPoly> {
+    mul(f: IPoly, d: IPoly): IPoly {
       for (let i = 0; i < n; i++) f[i] = intField.mul(f[i], d[i]);
-      return f as TRet<IPoly>;
+      return f;
     },
-    div(f: TArg<IPoly>, d: TArg<IPoly>): TRet<IPoly> {
+    div(f: IPoly, d: IPoly): IPoly {
       for (let i = 0; i < n; i++) f[i] = intField.div(f[i], d[i]);
       this.intt(f);
-      return f as TRet<IPoly>;
+      return f;
     },
   };
   return { newPoly, intPoly, signedCoder };
@@ -1182,19 +1184,19 @@ function getFloatPoly(logn: number) {
   const fftOpts = { N: N_COMPLEX, invertButterflies: true, skipStages: 0, brp: false };
   const inv = 1.0 / N_COMPLEX;
   return {
-    to: (f: TArg<FPoly>) => ComplexArr.decode(Array.from(f)),
-    from: (f: CPoly): TRet<FPoly> => new Float64Array(ComplexArr.encode(f)) as TRet<FPoly>,
+    to: (f: FPoly) => ComplexArr.decode(Array.from(f)),
+    from: (f: CPoly): FPoly => new Float64Array(ComplexArr.encode(f)),
     // Runtime callers also pass HashToPoint's Uint16Array output here;
     // the implementation only needs a numeric typed-array shape,
     // even though the local type is narrower.
-    convSmall: (f: TArg<SPoly>): CPoly => ComplexArr.decode(Array.from(f)),
+    convSmall: (f: SPoly): CPoly => ComplexArr.decode(Array.from(f)),
     add: (a: CPoly, b: CPoly): CPoly => a.map((i, j) => fComplex.add(i, b[j])),
     sub: (a: CPoly, b: CPoly): CPoly => a.map((i, j) => fComplex.sub(i, b[j])),
     neg: (a: CPoly): CPoly => a.map((i) => fComplex.neg(i)),
     mul: (a: CPoly, b: CPoly): CPoly => a.map((i, j) => fComplex.mul(i, b[j])),
     conj: (a: CPoly): CPoly => a.map((i) => fComplex.conj(i)),
     mulConst: (a: CPoly, x: number): CPoly => a.map((i) => fComplex.scale(i, x)),
-    scaleNorm: (a: CPoly, b: TArg<FPoly>): CPoly => a.map((i, j) => fComplex.scale(i, b[j])),
+    scaleNorm: (a: CPoly, b: FPoly): CPoly => a.map((i, j) => fComplex.scale(i, b[j])),
     invNorm: (a: CPoly, b: CPoly) =>
       new Float64Array(a.map((i, j) => 1.0 / fComplex.magSqSum(i, b[j]))),
     FFT: (f: CPoly): CPoly =>
@@ -1299,7 +1301,7 @@ type FalconOpts = {
   maxS2Len: number;
 };
 
-type FalconRandom = (bytesLength?: number) => TRet<Uint8Array>;
+type FalconRandom = (bytesLength?: number) => Uint8Array;
 type FalconSigOpts = SigOpts & { random?: FalconRandom };
 /** Falcon attached-signature API. */
 export type FalconAttached = CryptoKeys & {
@@ -1312,7 +1314,7 @@ export type FalconAttached = CryptoKeys & {
    * @param opts Optional Falcon signing options.
    * @returns Attached signature containing both the message and signature.
    */
-  seal(msg: Uint8Array, secretKey: Uint8Array, opts?: FalconSigOpts): Uint8Array;
+  seal(msg: Uint8Array, secretKey: Uint8Array, opts?: FalconSigOpts): Uint8Array<ArrayBuffer>;
   /**
    * Verifies an attached signature and returns the embedded message.
    * @param sig Attached Falcon signature bytes.
@@ -1320,7 +1322,7 @@ export type FalconAttached = CryptoKeys & {
    * @param opts Optional verification options.
    * @returns Fresh message bytes that do not alias either input when the signature is valid.
    */
-  open(sig: Uint8Array, publicKey: Uint8Array, opts?: VerOpts): Uint8Array;
+  open(sig: Uint8Array, publicKey: Uint8Array, opts?: VerOpts): Uint8Array<ArrayBuffer>;
 };
 /** Falcon detached-signature API with an attached-signature helper. */
 export type Falcon = Signer & {
@@ -1328,7 +1330,7 @@ export type Falcon = Signer & {
   attached: FalconAttached;
 };
 
-function genFalcon(opts: FalconOpts): TRet<Falcon> {
+function genFalcon(opts: FalconOpts): Falcon {
   const { N } = opts;
   const logn = Math.log2(N);
   const id = <T>(n: T): T => n;
@@ -1645,14 +1647,14 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     }) as BytesCoderLen<IPoly>;
     return {
       bytesLen: coder.bytesLen,
-      encode(poly: TArg<Uint16Array>) {
+      encode(poly: IPoly) {
         // Keep these raw checks in sync with Q:
         // Falcon public-key coefficients must stay in [0, q - 1].
         for (let i = 0; i < poly.length; i++)
           if (poly[i] >= 12289) throw new Error('public key coeff out of range');
         return coder.encode(poly);
       },
-      decode(bytes: TArg<Uint8Array>) {
+      decode(bytes: Uint8Array) {
         // Round-3 Falcon requires exact body length here;
         // otherwise truncated keys decode as zero-padded
         // and overlong keys silently ignore the tail in this generic bit decoder.
@@ -1678,7 +1680,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     }) as BytesCoderLen<SPoly>;
     return {
       bytesLen: coder.bytesLen,
-      encode(poly: TArg<Int8Array>) {
+      encode(poly: Int8Array) {
         // Secret-key trim encodings keep a symmetric signed range and reserve the most-negative
         // value as a non-canonical sentinel,
         // so encode() and decode() intentionally use different bounds.
@@ -1688,7 +1690,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
           if (poly[i] < min || poly[i] > max) throw new Error('private key coeff out of range');
         return coder.encode(poly);
       },
-      decode(bytes: TArg<Uint8Array>) {
+      decode(bytes: Uint8Array) {
         const poly = coder.decode(bytes);
         const min = -(1 << (bits - 1));
         for (let i = 0; i < poly.length; i++)
@@ -1706,8 +1708,8 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     0x50 + logn,
     splitCoder('falcon.secretKey', fgCoder, fgCoder, FGCoder)
   ) as BytesCoderLen<[Int8Array, Int8Array, Int8Array]>;
-  const publicKeyCoder = headerCoder(0x00 + logn, modqCoder()) as BytesCoderLen<Uint16Array>;
-  const decodePaddedSig = (s2: TArg<Uint8Array>) => {
+  const publicKeyCoder = headerCoder(0x00 + logn, modqCoder()) as BytesCoderLen<IPoly>;
+  const decodePaddedSig = (s2: Uint8Array) => {
     // The fixed padded form accepts only a canonical compressed payload
     // followed by an all-zero tail.
     const normalized = compCoder(N).encode(compCoder(N).decode(s2));
@@ -1715,7 +1717,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
       if (s2[i] !== 0) throw new Error('non-zero padding');
     return normalized;
   };
-  const decodeUnpaddedSig = (s2: TArg<Uint8Array>) => {
+  const decodeUnpaddedSig = (s2: Uint8Array) => {
     // Unpadded attached and detached signatures require the compressed payload to use its exact
     // canonical bitlength. Appending a zero tail and adjusting the outer container length must
     // still be rejected.
@@ -1729,7 +1731,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
   const SignatureCoderBasic = (logn: number) => {
     const TYPE_BYTE = 0x20 + logn;
     return {
-      encode({ msg, nonce, s2 }: TArg<SignatureRaw>): TRet<Uint8Array> {
+      encode({ msg, nonce, s2 }: SignatureRaw): Uint8Array<ArrayBuffer> {
         let compressed: Uint8Array = s2;
         const payloadLen = 1 + compressed.length;
         const totalLen = 2 + NONCELEN + msg.length + payloadLen;
@@ -1743,9 +1745,9 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
         i += msg.length;
         out[i++] = TYPE_BYTE;
         out.set(compressed, i);
-        return out as TRet<Uint8Array>;
+        return out;
       },
-      decode(data: TArg<Uint8Array>): TRet<SignatureRaw> {
+      decode(data: Uint8Array): SignatureRaw {
         if (!data || data.length < NONCELEN + 3) throw new Error('signature coder: wrong length');
         const len = (data[0] << 8) | data[1];
         const s2Len = len - 1;
@@ -1757,20 +1759,20 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
         const msg = data.subarray(2 + NONCELEN, 2 + NONCELEN + msgLen);
         const s2 = decodeUnpaddedSig(data.subarray(2 + NONCELEN + msgLen + 1));
         if (s2.length !== s2Len) throw new Error('signature coder: wrong s2 length');
-        return { msg, nonce, s2 } as TRet<SignatureRaw>;
+        return { msg, nonce, s2 };
       },
     };
   };
   const SignatureCoderPadded = (logn: number) => {
     const sigLen = opts.paddedLen;
     return {
-      encode({ msg, nonce, s2 }: TArg<SignatureRaw>): TRet<Uint8Array> {
+      encode({ msg, nonce, s2 }: SignatureRaw): Uint8Array<ArrayBuffer> {
         return headerCoder(
           0x30 + logn,
           splitCoder('falcon.signature', NONCELEN, sigLen, msg.length)
         ).encode([nonce, pad(sigLen).encode(s2), msg]);
       },
-      decode(data: TArg<Uint8Array>): TRet<SignatureRaw> {
+      decode(data: Uint8Array): SignatureRaw {
         // Keep API misuse on the coder's TypeError path before reading the container length.
         abytes(data, undefined, 'signature');
         // The compressed-signature field is fixed-width here; only the message is variable. A
@@ -1782,25 +1784,25 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
           0x30 + logn,
           splitCoder('falcon.signature', NONCELEN, sigLen, msgLen)
         ).decode(data);
-        return { nonce, s2: decodeSig(s2), msg } as TRet<SignatureRaw>;
+        return { nonce, s2: decodeSig(s2), msg };
       },
     };
   };
   // [ 1B header ] [ 40B nonce ] [ compressed_sig ]
   const SignatureCoderDetached = (logn: number) => {
     const paddedSigLen = opts.sigLen - 1 - NONCELEN;
-    const getSigLen = (s2: TArg<Uint8Array>) => (opts.padded ? paddedSigLen : s2.length);
+    const getSigLen = (s2: Uint8Array) => (opts.padded ? paddedSigLen : s2.length);
     return {
-      encode({ nonce, s2 }: TArg<{ nonce: Uint8Array; s2: Uint8Array }>): TRet<Uint8Array> {
+      encode({ nonce, s2 }: { nonce: Uint8Array; s2: Uint8Array }): Uint8Array<ArrayBuffer> {
         return headerCoder(
           0x30 + logn,
           splitCoder('falcon.detachedSignature', NONCELEN, getSigLen(s2))
         ).encode([nonce, opts.padded ? pad(paddedSigLen).encode(s2) : s2]);
       },
-      decode(data: TArg<Uint8Array>): TRet<{
-        nonce: Uint8Array;
-        s2: Uint8Array;
-      }> {
+      decode(data: Uint8Array): {
+        nonce: Uint8Array<ArrayBuffer>;
+        s2: Uint8Array<ArrayBuffer>;
+      } {
         // Unpadded Round-3 signatures have parameter-set maxima (header + nonce + s2):
         // 752 bytes for Falcon-512 and 1462 for Falcon-1024. Reject before creating views or
         // entering the bit decoder so attacker-sized inputs cannot cause proportional work.
@@ -1817,7 +1819,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
           splitCoder('falcon.detachedSignature', NONCELEN, payloadLen)
         ).decode(data);
         const s2 = decodeSig(raw);
-        return { nonce, s2 } as TRet<{ nonce: Uint8Array; s2: Uint8Array }>;
+        return { nonce, s2 } as { nonce: Uint8Array<ArrayBuffer>; s2: Uint8Array<ArrayBuffer> };
       },
     };
   };
@@ -1826,13 +1828,13 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
   // otherwise malformed secret keys leak a raw arithmetic error.
   // Returns NTT(f) after the nonzero-lane check;
   // callers still apply f^{-1} via coefficient-wise division.
-  const invertF = (f: TArg<SPoly>) => {
+  const invertF = (f: SPoly) => {
     const tt = intPoly.ntt(signedCoder.decode(f));
     for (let u = 0; u < N; u++)
       if (tt[u] === 0) throw new RangeError('invalid secretKey: non-invertible f');
     return tt;
   };
-  function computePublic(f: TArg<SPoly>, g: TArg<SPoly>) {
+  function computePublic(f: SPoly, g: SPoly) {
     const tt = invertF(f);
     const h = intPoly.ntt(signedCoder.decode(g));
     // intPoly.div() returns to coefficient form via intt(), so public keys are encoded from the
@@ -1862,7 +1864,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     return zetas;
   })();
   // Evaluates a small signed polynomial at every root of x^N + 1 modulo checkModulus.
-  const checkNTT = (poly: TArg<SPoly>): Int32Array => {
+  const checkNTT = (poly: SPoly): Int32Array => {
     const a = new Int32Array(N);
     // Map coefficients into [0, checkModulus) without branching on secret values.
     for (let i = 0; i < N; i++) a[i] = poly[i] + (checkModulus & (poly[i] >> 31));
@@ -1881,7 +1883,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
 
   // Reconstruct the omitted secret-key limb G as g*F/f mod q, then mirror round-3 Falcon's centered
   // reduction and small-coefficient check. Validate the exact basis before using it for signing.
-  function completePrivate(f: TArg<SPoly>, g: TArg<SPoly>, F: TArg<SPoly>) {
+  function completePrivate(f: SPoly, g: SPoly, F: SPoly) {
     let t1 = intPoly.toMontgomery(intPoly.ntt(signedCoder.decode(g)));
     const t2 = intPoly.ntt(signedCoder.decode(F));
     const tt = invertF(f);
@@ -1917,7 +1919,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     }
     return G;
   }
-  function HashToPoint(nonce: TArg<Uint8Array>, msg: TArg<Uint8Array>): TRet<IPoly> {
+  function HashToPoint(nonce: Uint8Array, msg: Uint8Array): IPoly {
     // Algorithm 3: HashToPoint(str, q, n)
     // (Page 31)
     // Require: A string str, a modulus q ≤ 2¹⁶, a degree n ∈ N*
@@ -1942,7 +1944,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
       let w = (tmp[0] << 8) | tmp[1];
       if (w < kQ) c[i++] = w % Q; // 8:         cᵢ ← t mod q
     }
-    return c as TRet<IPoly>;
+    return c;
   }
   // This is basically one sampling routine,
   // but it carries a lot of internal state and gets complex quickly.
@@ -2287,11 +2289,11 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
   }
 
   const signRaw = (
-    sk: TArg<Uint8Array>,
-    msg: TArg<Uint8Array>,
+    sk: Uint8Array,
+    msg: Uint8Array,
     maxLen: number,
-    rnd: TArg<FalconRandom> = randomBytes
-  ): TRet<SignatureRaw> => {
+    rnd: FalconRandom = randomBytes
+  ): SignatureRaw => {
     // Algorithm 10: Sign(m, sk, [β²]), (Page 39)
     // Require: A message m, a secret key sk, a bound [β²]
     // Ensure: A signature sig of m
@@ -2364,7 +2366,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
               cleanBytes(s2comp);
               continue;
             }
-            return { s2: s2comp, nonce, msg } as TRet<SignatureRaw>;
+            return { s2: s2comp, nonce, msg };
           }
           throw new Error('Falcon signing retry limit exceeded');
         } finally {
@@ -2383,12 +2385,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
 
   // Raw helper: malformed encodings or wrong lengths still throw here; the public verify()/open()
   // wrappers decide whether to translate those failures into false or an exception.
-  const verifyRaw = (
-    pk: TArg<Uint8Array>,
-    s2comp: TArg<Uint8Array>,
-    nonce: TArg<Uint8Array>,
-    msg: TArg<Uint8Array>
-  ) => {
+  const verifyRaw = (pk: Uint8Array, s2comp: Uint8Array, nonce: Uint8Array, msg: Uint8Array) => {
     // Algorithm 16: Verify(m, sig, pk, [β²])
     // (Page 45)
     // Require: A message m, a signature sig = (r, s), a public key pk = h ∈ Zq[x]/(φ), a bound [β²]
@@ -2421,21 +2418,21 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
   const FALCON_SIG_OPT_KEYS = [...SIG_OPT_KEYS, 'random'] as const;
   // Noble exposes a 48-byte sampler-seed hook,
   // but Falcon still samples/encodes a separate 40-byte nonce per signature.
-  const getRnd = (opts: TArg<FalconSigOpts> = {}): TRet<FalconRandom> => {
+  const getRnd = (opts: FalconSigOpts = {}): FalconRandom => {
     // `context` stays in the accepted set so the specific "not supported" error below
     // still fires, rather than the generic unexpected-option one.
     opts = validateSigOpts(opts, FALCON_SIG_OPT_KEYS);
     if (opts.context !== undefined) throw new Error('context is not supported');
     if (opts.random !== undefined && typeof opts.random !== 'function')
       throw new TypeError('"opts.random" expected function, got type=' + typeof opts.random);
-    if (opts.random !== undefined) return opts.random as TRet<FalconRandom>;
+    if (opts.random !== undefined) return opts.random;
     if (opts.extraEntropy === undefined) return randomBytes;
     const seed = opts.extraEntropy === false ? new Uint8Array(48) : opts.extraEntropy;
     abytes(seed, 48, 'opts.extraEntropy');
     const drbg = rngAesCtrDrbg256(seed);
-    return (len = 0) => drbg.randomBytes(len) as TRet<Uint8Array>;
+    return (len = 0) => drbg.randomBytes(len);
   };
-  const checkVerOpts = (opts: TArg<VerOpts> = {}) => {
+  const checkVerOpts = (opts: VerOpts = {}) => {
     const normalized = validateVerOpts(opts);
     if (normalized.context !== undefined) throw new Error('context is not supported');
   };
@@ -2451,8 +2448,8 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     ? Object.freeze({ ...attachedLengths, signature: opts.sigLen })
     : attachedLengths;
   const keygen = (
-    seed?: TArg<Uint8Array>
-  ): TRet<{ publicKey: Uint8Array; secretKey: Uint8Array }> => {
+    seed?: Uint8Array
+  ): { publicKey: Uint8Array<ArrayBuffer>; secretKey: Uint8Array<ArrayBuffer> } => {
     const randSeed = seed === undefined;
     if (randSeed) seed = randomBytes(48);
     abytes(seed!, 48, 'seed');
@@ -2461,28 +2458,25 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
     const pk = publicKeyCoder.encode(pub);
     if (randSeed) cleanBytes(seed!);
     cleanBytes(f, g, F, _G);
-    return { publicKey: pk, secretKey: sk } as TRet<{
-      publicKey: Uint8Array;
-      secretKey: Uint8Array;
-    }>;
+    return { publicKey: pk, secretKey: sk };
   };
-  const getPublicKey = (sk: TArg<Uint8Array>): TRet<Uint8Array> => {
+  const getPublicKey = (sk: Uint8Array): Uint8Array<ArrayBuffer> => {
     abytes(sk, secretKeyCoder.bytesLen, 'secretKey');
     const [f, g, F] = secretKeyCoder.decode(sk);
     try {
       const h = computePublic(f, g);
       cleanBytes(f, g, F);
-      return publicKeyCoder.encode(h) as TRet<Uint8Array>;
+      return publicKeyCoder.encode(h);
     } catch (e) {
       cleanBytes(f, g, F);
       throw e;
     }
   };
   const sign = (
-    msg: TArg<Uint8Array>,
-    sk: TArg<Uint8Array>,
-    sigOpts: TArg<FalconSigOpts> = {}
-  ): TRet<Uint8Array> => {
+    msg: Uint8Array,
+    sk: Uint8Array,
+    sigOpts: FalconSigOpts = {}
+  ): Uint8Array<ArrayBuffer> => {
     const { s2, nonce } = signRaw(sk, msg, opts.maxS2Len, getRnd(sigOpts));
     return SignatureCoderDetached(logn).encode({ nonce, s2 });
   };
@@ -2492,12 +2486,7 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
    * argument types, wrong-length fixed-size inputs (public key; signature in padded mode), or
    * unsupported verification options.
    */
-  const verify = (
-    sig: TArg<Uint8Array>,
-    msg: TArg<Uint8Array>,
-    pk: TArg<Uint8Array>,
-    verOpts: TArg<VerOpts> = {}
-  ) => {
+  const verify = (sig: Uint8Array, msg: Uint8Array, pk: Uint8Array, verOpts: VerOpts = {}) => {
     checkVerOpts(verOpts);
     // Fixed-size inputs with a wrong length are misuse and throw. Unpadded signatures are
     // variable-length, so their length is checked by the decoder below and folds into `false`.
@@ -2512,16 +2501,16 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
       return false;
     }
   };
-  const attached: TRet<FalconAttached> = Object.freeze({
+  const attached: FalconAttached = Object.freeze({
     info,
     lengths: attachedLengths,
     keygen,
     getPublicKey,
-    seal(msg: TArg<Uint8Array>, sk: TArg<Uint8Array>, sigOpts: TArg<FalconSigOpts> = {}) {
+    seal(msg: Uint8Array, sk: Uint8Array, sigOpts: FalconSigOpts = {}) {
       const { s2, nonce } = signRaw(sk, msg, opts.maxS2Len, getRnd(sigOpts));
       return SignatureCoder.encode({ msg, nonce, s2 });
     },
-    open(sig: TArg<Uint8Array>, pk: TArg<Uint8Array>, verOpts: TArg<VerOpts> = {}) {
+    open(sig: Uint8Array, pk: Uint8Array, verOpts: VerOpts = {}) {
       checkVerOpts(verOpts);
       // Wrong argument types and wrong-length public keys are caller bugs and throw
       // (TypeError / RangeError); only what happens after this is untrusted input. Detached
@@ -2593,7 +2582,7 @@ const falcon512opts = {
  * falcon512.verify(sig, msg, publicKey);
  * ```
  */
-export const falcon512: TRet<Falcon> = /* @__PURE__ */ (() =>
+export const falcon512: Falcon = /* @__PURE__ */ (() =>
   genFalcon({ ...falcon512opts, maxS2Len: 711 }))();
 /**
  * Falcon-512 padded detached-signature API with the attached helper exposed as `.attached`.
@@ -2606,7 +2595,7 @@ export const falcon512: TRet<Falcon> = /* @__PURE__ */ (() =>
  * falcon512padded.verify(sig, msg, publicKey);
  * ```
  */
-export const falcon512padded: TRet<Falcon> = /* @__PURE__ */ (() =>
+export const falcon512padded: Falcon = /* @__PURE__ */ (() =>
   genFalcon({
     ...falcon512opts,
     padded: true,
@@ -2634,7 +2623,7 @@ const falcon1024opts = {
  * falcon1024.verify(sig, msg, publicKey);
  * ```
  */
-export const falcon1024: TRet<Falcon> = /* @__PURE__ */ (() =>
+export const falcon1024: Falcon = /* @__PURE__ */ (() =>
   genFalcon({
     ...falcon1024opts,
     maxS2Len: 1421,
@@ -2650,7 +2639,7 @@ export const falcon1024: TRet<Falcon> = /* @__PURE__ */ (() =>
  * falcon1024padded.verify(sig, msg, publicKey);
  * ```
  */
-export const falcon1024padded: TRet<Falcon> = /* @__PURE__ */ (() =>
+export const falcon1024padded: Falcon = /* @__PURE__ */ (() =>
   genFalcon({
     ...falcon1024opts,
     padded: true,

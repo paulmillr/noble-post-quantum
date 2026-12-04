@@ -26,8 +26,6 @@ import {
   type Signer,
   type SigOpts,
   splitCoder,
-  type TArg,
-  type TRet,
   validateSigOpts,
   validateVerOpts,
   checkOptKeys,
@@ -59,10 +57,7 @@ const INTERNAL_SIG_OPT_KEYS = /* @__PURE__ */ Object.freeze([
 ] as const);
 const INTERNAL_VER_OPT_KEYS = /* @__PURE__ */ Object.freeze(['externalMu'] as const);
 
-function validateInternalOpts<T extends TArg<DSAInternalOpts>>(
-  opts: T,
-  allowed: readonly string[]
-): T {
+function validateInternalOpts<T extends DSAInternalOpts>(opts: T, allowed: readonly string[]): T {
   const normalized = checkOptKeys(opts, allowed);
   if (normalized.externalMu !== undefined) abool(normalized.externalMu, 'opts.externalMu');
   return normalized;
@@ -72,27 +67,22 @@ function validateInternalOpts<T extends TArg<DSAInternalOpts>>(
 export type DSAInternal = CryptoKeys & {
   lengths: Signer['lengths'];
   sign: (
-    msg: TArg<Uint8Array>,
-    secretKey: TArg<Uint8Array>,
-    opts?: TArg<Omit<SigOpts, 'context'> & DSAInternalOpts>
-  ) => TRet<Uint8Array>;
-  verify: (
-    sig: TArg<Uint8Array>,
-    msg: TArg<Uint8Array>,
-    pubKey: TArg<Uint8Array>,
-    opts?: TArg<DSAInternalOpts>
-  ) => boolean;
+    msg: Uint8Array,
+    secretKey: Uint8Array,
+    opts?: Omit<SigOpts, 'context'> & DSAInternalOpts
+  ) => Uint8Array<ArrayBuffer>;
+  verify: (sig: Uint8Array, msg: Uint8Array, pubKey: Uint8Array, opts?: DSAInternalOpts) => boolean;
 };
 /** Public ML-DSA signer surface. */
 export type DSA = Signer & {
-  internal: TRet<DSAInternal>;
+  internal: DSAInternal;
   securityLevel: number;
   /**
    * HashML-DSA (FIPS 204 §5.4) variant which signs a pre-hashed message.
    * @param hash - Approved hash, checked against the parameter set security level.
    * @returns Signer which pre-hashes `msg` before formatting `M'`.
    */
-  prehash: (hash: TArg<CHash>) => TRet<Signer>;
+  prehash: (hash: CHash) => Signer;
 };
 
 // Constants
@@ -155,8 +145,8 @@ export const PARAMS: Record<string, DSAParam> = /* @__PURE__ */ (() =>
   } as const))();
 
 // NOTE: there is a lot cases where negative numbers used (with smod instead of mod).
-type Poly = Int32Array;
-const newPoly = (n: number): TRet<Int32Array> => new Int32Array(n) as TRet<Int32Array>;
+type Poly = Int32Array<ArrayBuffer>;
+const newPoly = (n: number): Int32Array<ArrayBuffer> => new Int32Array(n);
 
 // Shared CRYSTALS helper in the ML-DSA branch: non-Kyber mode, 8-bit bit-reversal,
 // and Int32Array polys because ordinary-form coefficients can be negative / centered.
@@ -185,28 +175,28 @@ const polyCoder = (d: number, compress: IdNum = id, verify: IdNum = id) =>
 // Mutates `a` in place; callers must pass same-length polynomials.
 // NOTE: conditional-reduction variants (as in ml-kem) were measured performance-neutral here —
 // int32 `%` with 23-bit Q is already cheap — so the simpler mod() form is kept for audit.
-const polyAdd = (a_: TArg<Poly>, b_: TArg<Poly>): TRet<Poly> => {
+const polyAdd = (a_: Poly, b_: Poly): Poly => {
   const a = a_ as Poly;
   const b = b_ as Poly;
   for (let i = 0; i < a.length; i++) a[i] = crystals.mod(a[i] + b[i]);
-  return a as TRet<Poly>;
+  return a;
 };
 // Mutates `a` in place; callers must pass same-length polynomials.
-const polySub = (a_: TArg<Poly>, b_: TArg<Poly>): TRet<Poly> => {
+const polySub = (a_: Poly, b_: Poly): Poly => {
   const a = a_ as Poly;
   const b = b_ as Poly;
   for (let i = 0; i < a.length; i++) a[i] = crystals.mod(a[i] - b[i]);
-  return a as TRet<Poly>;
+  return a;
 };
 
 // Mutates `p` in place and assumes it is a decoded `t1`-range polynomial.
-const polyShiftl = (p_: TArg<Poly>): TRet<Poly> => {
+const polyShiftl = (p_: Poly): Poly => {
   const p = p_ as Poly;
   for (let i = 0; i < N; i++) p[i] <<= D;
-  return p as TRet<Poly>;
+  return p;
 };
 
-const polyChknorm = (p_: TArg<Poly>, B: number): boolean => {
+const polyChknorm = (p_: Poly, B: number): boolean => {
   const p = p_ as Poly;
   // FIPS 204 Algorithms 7 and 8 express the same centered-norm check with explicit inequalities.
   for (let i = 0; i < N; i++) if (Math.abs(crystals.smod(p[i])) >= B) return true;
@@ -214,7 +204,7 @@ const polyChknorm = (p_: TArg<Poly>, B: number): boolean => {
 };
 
 // Both inputs must already be in NTT / `T_q` form.
-const MultiplyNTTs = (a_: TArg<Poly>, b_: TArg<Poly>): TRet<Poly> => {
+const MultiplyNTTs = (a_: Poly, b_: Poly): Poly => {
   const a = a_ as Poly;
   const b = b_ as Poly;
   // NOTE: we don't use montgomery reduction in code, since it requires 64 bit ints,
@@ -223,11 +213,11 @@ const MultiplyNTTs = (a_: TArg<Poly>, b_: TArg<Poly>): TRet<Poly> => {
   // Barrett reduction is slower than mod :(
   const c = newPoly(N);
   for (let i = 0; i < a.length; i++) c[i] = crystals.mod(a[i] * b[i]);
-  return c as TRet<Poly>;
+  return c;
 };
 
 // Return poly in NTT representation
-function RejNTTPoly(xof_: TArg<XofGet>): TRet<Poly> {
+function RejNTTPoly(xof_: XofGet): Poly {
   const xof = xof_ as XofGet;
   // Samples a polynomial ∈ Tq. xof() must return byte lengths divisible by 3.
   const r = newPoly(N);
@@ -241,7 +231,7 @@ function RejNTTPoly(xof_: TArg<XofGet>): TRet<Poly> {
       if (t < Q) r[j++] = t;
     }
   }
-  return r as TRet<Poly>;
+  return r;
 }
 
 type DilithiumOpts = {
@@ -262,7 +252,7 @@ type DilithiumOpts = {
 
 // Instantiate one ML-DSA parameter set from the Table 1 lattice constants plus the
 // Table 2 byte lengths / hash-width choices used by the public wrappers below.
-function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
+function getDilithium(opts_: DilithiumOpts): DSA {
   const opts = opts_ as DilithiumOpts;
   const { K, L, GAMMA1, GAMMA2, TAU, ETA, OMEGA } = opts;
   const { CRH_BYTES, TR_BYTES, C_TILDE_BYTES, XOF128, XOF256, securityLevel } = opts;
@@ -327,7 +317,7 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
 
   const hintCoder: BytesCoderLen<Poly[] | false> = {
     bytesLen: OMEGA + K,
-    encode: (h_: TArg<Poly[] | false>): TRet<Uint8Array> => {
+    encode: (h_: Poly[] | false): Uint8Array<ArrayBuffer> => {
       const h = h_ as Poly[] | false;
       if (h === false) throw new Error('hint.encode: hint is false'); // should never happen
       const res = new Uint8Array(OMEGA + K);
@@ -335,23 +325,23 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
         for (let j = 0; j < N; j++) if (h[i][j] !== 0) res[k++] = j;
         res[OMEGA + i] = k;
       }
-      return res as TRet<Uint8Array>;
+      return res;
     },
-    decode: (buf: TArg<Uint8Array>): TRet<Poly[] | false> => {
+    decode: (buf: Uint8Array): Poly[] | false => {
       const h = [];
       let k = 0;
       for (let i = 0; i < K; i++) {
         const hi = newPoly(N);
-        if (buf[OMEGA + i] < k || buf[OMEGA + i] > OMEGA) return false as TRet<false>;
+        if (buf[OMEGA + i] < k || buf[OMEGA + i] > OMEGA) return false;
         for (let j = k; j < buf[OMEGA + i]; j++) {
-          if (j > k && buf[j] <= buf[j - 1]) return false as TRet<false>;
+          if (j > k && buf[j] <= buf[j - 1]) return false;
           hi[buf[j]] = 1;
         }
         k = buf[OMEGA + i];
         h.push(hi);
       }
-      for (let j = k; j < OMEGA; j++) if (buf[j] !== 0) return false as TRet<false>;
-      return h as TRet<Poly[]>;
+      for (let j = k; j < OMEGA; j++) if (buf[j] !== 0) return false;
+      return h;
     },
   };
 
@@ -390,7 +380,7 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
   // Return poly in ordinary representation.
   // This helper returns ordinary-form `[-ETA, ETA]` coefficients for ExpandS; callers apply
   // `NTT.encode()` later when needed.
-  function RejBoundedPoly(xof_: TArg<XofGet>): TRet<Poly> {
+  function RejBoundedPoly(xof_: XofGet): Poly {
     const xof = xof_ as XofGet;
     // Samples an element a ∈ Rq with coeffcients in [−η, η] computed via rejection sampling from ρ.
     const r: Poly = newPoly(N);
@@ -404,10 +394,10 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
         if (j < N && d2 !== false) r[j++] = d2;
       }
     }
-    return r as TRet<Poly>;
+    return r;
   }
 
-  const SampleInBall = (seed: TArg<Uint8Array>): TRet<Poly> => {
+  const SampleInBall = (seed: Uint8Array): Poly => {
     // Samples a polynomial c ∈ Rq with coeffcients from {−1, 0, 1} and Hamming weight τ
     const pre = newPoly(N);
     const s = shake256.create({}).update(seed);
@@ -431,10 +421,10 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
         maskBit = 0;
       }
     }
-    return pre as TRet<Poly>;
+    return pre;
   };
 
-  const polyPowerRound = (p_: TArg<Poly>) => {
+  const polyPowerRound = (p_: Poly) => {
     const p = p_ as Poly;
     const res0 = newPoly(N);
     const res1 = newPoly(N);
@@ -445,15 +435,15 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
     }
     return { r0: res0, r1: res1 };
   };
-  const polyUseHint = (u_: TArg<Poly>, h_: TArg<Poly>): TRet<Poly> => {
+  const polyUseHint = (u_: Poly, h_: Poly): Poly => {
     const u = u_ as Poly;
     const h = h_ as Poly;
     // In-place on `u`: verification only needs the recovered high bits, so reuse the
     // temporary `wApprox` buffer instead of allocating another polynomial.
     for (let i = 0; i < N; i++) u[i] = UseHint(h[i], u[i]);
-    return u as TRet<Poly>;
+    return u;
   };
-  const polyMakeHint = (a_: TArg<Poly>, b_: TArg<Poly>) => {
+  const polyMakeHint = (a_: Poly, b_: Poly) => {
     const a = a_ as Poly;
     const b = b_ as Poly;
     const v = newPoly(N);
@@ -469,7 +459,7 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
   const signRandBytes = 32;
   const seedCoder = splitCoder('seed', 32, 64, 32);
   // API & argument positions are exactly as in FIPS204.
-  const internal: TRet<DSAInternal> = Object.freeze({
+  const internal: DSAInternal = Object.freeze({
     info: Object.freeze({ type: 'internal-ml-dsa' }),
     lengths: Object.freeze({
       secretKey: secretCoder.bytesLen,
@@ -478,7 +468,7 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
       signature: sigCoder.bytesLen,
       signRand: signRandBytes,
     }),
-    keygen: (seed?: TArg<Uint8Array>) => {
+    keygen: (seed?: Uint8Array) => {
       // H(𝜉||IntegerToBytes(𝑘, 1)||IntegerToBytes(ℓ, 1), 128) 2: ▷ expand seed
       const seedDst = new Uint8Array(32 + 2);
       const randSeed = seed === undefined;
@@ -527,11 +517,11 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
       // DSA87: { calls: 71, xofs: 71 }
       cleanBytes(rho, rhoPrime, K_, s1, s2, s1Hat, t, t0, t1, tr, seedDst);
       return {
-        publicKey: publicKey as TRet<Uint8Array>,
-        secretKey: secretKey as TRet<Uint8Array>,
+        publicKey: publicKey,
+        secretKey: secretKey,
       };
     },
-    getPublicKey: (secretKey: TArg<Uint8Array>): TRet<Uint8Array> => {
+    getPublicKey: (secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
       // (ρ, K,tr, s1, s2, t0) ← skDecode(sk)
       const [rho, _K, _tr, s1, s2, _t0] = secretCoder.decode(secretKey);
       const xof = XOF128(rho);
@@ -555,10 +545,10 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
     },
     // NOTE: random is optional.
     sign: (
-      msg: TArg<Uint8Array>,
-      secretKey: TArg<Uint8Array>,
-      opts: TArg<SigOpts & DSAInternalOpts> = {}
-    ): TRet<Uint8Array> => {
+      msg: Uint8Array,
+      secretKey: Uint8Array,
+      opts: SigOpts & DSAInternalOpts = {}
+    ): Uint8Array<ArrayBuffer> => {
       opts = validateSigOpts(opts, INTERNAL_SIG_OPT_KEYS);
       opts = validateInternalOpts(opts, INTERNAL_SIG_OPT_KEYS);
       const { extraEntropy: random, externalMu = false } = opts;
@@ -688,16 +678,16 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
         // so only wipe the internally derived digest form here;
         // zeroizing caller memory would break the caller's own reuse / verify path.
         if (!externalMu) cleanBytes(mu);
-        return res as TRet<Uint8Array>;
+        return res;
       }
       // @ts-ignore
       throw new Error('Unreachable code path reached, report this error');
     },
     verify: (
-      sig: TArg<Uint8Array>,
-      msg: TArg<Uint8Array>,
-      publicKey: TArg<Uint8Array>,
-      opts: TArg<DSAInternalOpts> = {}
+      sig: Uint8Array,
+      msg: Uint8Array,
+      publicKey: Uint8Array,
+      opts: DSAInternalOpts = {}
     ) => {
       opts = validateInternalOpts(opts, INTERNAL_VER_OPT_KEYS);
       const { externalMu = false } = opts;
@@ -764,11 +754,7 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
     keygen: internal.keygen,
     lengths: internal.lengths,
     getPublicKey: internal.getPublicKey,
-    sign: (
-      msg: TArg<Uint8Array>,
-      secretKey: TArg<Uint8Array>,
-      opts: TArg<SigOpts> = {}
-    ): TRet<Uint8Array> => {
+    sign: (msg: Uint8Array, secretKey: Uint8Array, opts: SigOpts = {}): Uint8Array<ArrayBuffer> => {
       opts = validateSigOpts(opts);
       const M = getMessage(msg, opts.context);
       // `context` is consumed by getMessage() above; forwarding it would make the internal
@@ -778,19 +764,14 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
         externalMu: false,
       });
       cleanBytes(M);
-      return res as TRet<Uint8Array>;
+      return res;
     },
-    verify: (
-      sig: TArg<Uint8Array>,
-      msg: TArg<Uint8Array>,
-      publicKey: TArg<Uint8Array>,
-      opts: TArg<VerOpts> = {}
-    ) => {
+    verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
       opts = validateVerOpts(opts);
       abytes(sig, undefined, 'signature');
       return internal.verify(sig, getMessage(msg, opts.context), publicKey, { externalMu: false });
     },
-    prehash: (hash: TArg<CHash>): TRet<Signer> => {
+    prehash: (hash: CHash): Signer => {
       checkHash(hash as CHash, securityLevel);
       const rawHash = hash as CHash;
       return Object.freeze({
@@ -800,10 +781,10 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
         keygen: internal.keygen,
         getPublicKey: internal.getPublicKey,
         sign: (
-          msg: TArg<Uint8Array>,
-          secretKey: TArg<Uint8Array>,
-          opts: TArg<SigOpts> = {}
-        ): TRet<Uint8Array> => {
+          msg: Uint8Array,
+          secretKey: Uint8Array,
+          opts: SigOpts = {}
+        ): Uint8Array<ArrayBuffer> => {
           opts = validateSigOpts(opts);
           const M = getMessagePrehash(rawHash, msg, opts.context);
           // As above: getMessagePrehash() consumes `context`, so it must not travel further.
@@ -812,14 +793,9 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
             externalMu: false,
           });
           cleanBytes(M);
-          return res as TRet<Uint8Array>;
+          return res;
         },
-        verify: (
-          sig: TArg<Uint8Array>,
-          msg: TArg<Uint8Array>,
-          publicKey: TArg<Uint8Array>,
-          opts: TArg<VerOpts> = {}
-        ) => {
+        verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
           opts = validateVerOpts(opts);
           abytes(sig, undefined, 'signature');
           return internal.verify(sig, getMessagePrehash(rawHash, msg, opts.context), publicKey, {
@@ -851,7 +827,7 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
  * const internalSig = ml_dsa44.internal.sign(msg, secretKey);
  * ```
  */
-export const ml_dsa44: TRet<DSA> = /* @__PURE__ */ (() =>
+export const ml_dsa44: DSA = /* @__PURE__ */ (() =>
   getDilithium({
     ...PARAMS[2],
     CRH_BYTES: 64,
@@ -863,7 +839,7 @@ export const ml_dsa44: TRet<DSA> = /* @__PURE__ */ (() =>
   }))();
 
 /** ML-DSA-65 for 192-bit security level. Not recommended after 2030, as per ASD. */
-export const ml_dsa65: TRet<DSA> = /* @__PURE__ */ (() =>
+export const ml_dsa65: DSA = /* @__PURE__ */ (() =>
   getDilithium({
     ...PARAMS[3],
     CRH_BYTES: 64,
@@ -875,7 +851,7 @@ export const ml_dsa65: TRet<DSA> = /* @__PURE__ */ (() =>
   }))();
 
 /** ML-DSA-87 for 256-bit security level. OK after 2030, as per ASD. */
-export const ml_dsa87: TRet<DSA> = /* @__PURE__ */ (() =>
+export const ml_dsa87: DSA = /* @__PURE__ */ (() =>
   getDilithium({
     ...PARAMS[5],
     CRH_BYTES: 64,
