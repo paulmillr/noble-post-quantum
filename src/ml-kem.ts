@@ -33,8 +33,6 @@ import {
   type KEM,
   randomBytes,
   splitCoder,
-  type TArg,
-  type TRet,
   vecCoder,
 } from './utils.ts';
 
@@ -52,7 +50,7 @@ const crystals = /* @__PURE__ */ genCrystals({
   Q,
   F,
   ROOT_OF_UNITY,
-  newPoly: (n: number): TRet<Uint16Array> => new Uint16Array(n) as TRet<Uint16Array>,
+  newPoly: (n: number): Uint16Array<ArrayBuffer> => new Uint16Array(n),
   brvBits: 7,
   isKyber: true,
 });
@@ -129,11 +127,11 @@ const byteCoder = (d: number) =>
 const polyCoder = (d: number) => (d === 12 ? byteCoder(12) : crystals.bitsCoder(d, compress(d)));
 
 // Poly is mod Q, so 12 bits
-type Poly = Uint16Array;
+type Poly = Uint16Array<ArrayBuffer>;
 
 // Coefficients always stay reduced in [0, Q) here (samplers, NTT and coders all reduce),
 // so one conditional correction replaces the generic mod().
-function polyAdd(a_: TArg<Poly>, b_: TArg<Poly>) {
+function polyAdd(a_: Poly, b_: Poly) {
   const a = a_ as Poly;
   const b = b_ as Poly;
   // Mutates `a` in place; callers must pass two N=256 polynomials.
@@ -142,7 +140,7 @@ function polyAdd(a_: TArg<Poly>, b_: TArg<Poly>) {
     a[i] = r >= Q ? r - Q : r;
   }
 }
-function polySub(a_: TArg<Poly>, b_: TArg<Poly>) {
+function polySub(a_: Poly, b_: Poly) {
   const a = a_ as Poly;
   const b = b_ as Poly;
   // Mutates `a` in place; callers must pass two N=256 polynomials.
@@ -164,7 +162,7 @@ function BaseCaseMultiply(a0: number, a1: number, b0: number, b1: number, zeta: 
 
 // FIPS-203: Computes the product (in the ring Tq) of two NTT representations.
 // Works in place on `f`; `g` is read-only and both inputs must already be in NTT form.
-function MultiplyNTTs(f_: TArg<Poly>, g_: TArg<Poly>): TRet<Poly> {
+function MultiplyNTTs(f_: Poly, g_: Poly): Poly {
   const f = f_ as Poly;
   const g = g_ as Poly;
   for (let i = 0; i < N / 2; i++) {
@@ -174,7 +172,7 @@ function MultiplyNTTs(f_: TArg<Poly>, g_: TArg<Poly>): TRet<Poly> {
     f[2 * i + 0] = c0;
     f[2 * i + 1] = c1;
   }
-  return f as TRet<Poly>;
+  return f;
 }
 
 type PRF = (l: number, key: Uint8Array, nonce: number) => Uint8Array;
@@ -192,15 +190,18 @@ export type KEMPrepared = {
    * Detached copy of the source public key. Treat as read-only while the prepared object is in use.
    * Callers may wipe it after final use; any mutation invalidates subsequent operations.
    */
-  publicKey: Uint8Array;
+  publicKey: Uint8Array<ArrayBuffer>;
   /** Same as `KEM.encapsulate`, minus per-call ek re-validation and Â re-expansion. */
-  encapsulate: (msg?: Uint8Array) => { cipherText: Uint8Array; sharedSecret: Uint8Array };
+  encapsulate: (msg?: Uint8Array) => {
+    cipherText: Uint8Array<ArrayBuffer>;
+    sharedSecret: Uint8Array<ArrayBuffer>;
+  };
   /**
    * Same as `KEM.decapsulate`; throws if `secretKey` does not embed this public key.
    * The embedded-ek byte comparison plus stored-hash comparison is equivalent to the
    * FIPS 203 §7.3 hash input check.
    */
-  decapsulate: (cipherText: Uint8Array, secretKey: Uint8Array) => Uint8Array;
+  decapsulate: (cipherText: Uint8Array, secretKey: Uint8Array) => Uint8Array<ArrayBuffer>;
   /** Wipe cached (public) data. */
   clean: () => void;
 };
@@ -218,7 +219,7 @@ type KyberOpts = KEMParam & {
 };
 
 // Return poly in NTT representation
-function SampleNTT(xof_: TArg<XofGet>): TRet<Poly> {
+function SampleNTT(xof_: XofGet): Poly {
   const xof = xof_ as XofGet;
   // The reader must already bind the Algorithm 7 seed||j||i bytes
   // and return block lengths divisible by 3.
@@ -233,13 +234,13 @@ function SampleNTT(xof_: TArg<XofGet>): TRet<Poly> {
       if (j < N && d2 < Q) r[j++] = d2;
     }
   }
-  return r as TRet<Poly>;
+  return r;
 }
 
 // Sampling from the centered binomial distribution
 // Returns poly with small coefficients (noise/errors) stored modulo q in ordinary coefficient form.
 // Current callers only use Table 2 eta values {2,3} and PRF outputs of exactly 64*eta bytes.
-const sampleCBDBytes = (buf: TArg<Uint8Array>, eta: number): TRet<Poly> => {
+const sampleCBDBytes = (buf: Uint8Array, eta: number): Poly => {
   const r: Poly = new Uint16Array(N);
   // CBD consumes the PRF bitstream in little-endian byte order; normalize the word view on BE,
   // then swap it back so callers still observe `buf` as read-only.
@@ -264,15 +265,10 @@ const sampleCBDBytes = (buf: TArg<Uint8Array>, eta: number): TRet<Poly> => {
   }
   swap32IfBE(b32);
   if (len) throw new Error(`sampleCBD: leftover bits: ${len}`);
-  return r as TRet<Poly>;
+  return r;
 };
 
-function sampleCBD(
-  PRF_: TArg<PRF>,
-  seed: TArg<Uint8Array>,
-  nonce: number,
-  eta: number
-): TRet<Poly> {
+function sampleCBD(PRF_: PRF, seed: Uint8Array, nonce: number, eta: number): Poly {
   const PRF = PRF_ as PRF;
   return sampleCBDBytes(PRF((eta * N) / 4, seed, nonce), eta);
 }
@@ -281,7 +277,7 @@ function sampleCBD(
 // Internal ML-KEM subroutine only: exact 32-byte `seed` / `msg` inputs
 // come from Algorithms 13-15, and the helper mutates decoded temporary
 // polynomials in place while leaving caller byte arrays unchanged.
-const genKPKE = (opts_: TArg<KyberOpts>) => {
+const genKPKE = (opts_: KyberOpts) => {
   const opts = opts_ as KyberOpts;
   const { K, PRF, XOF, HASH512, ETA1, ETA2, du, dv } = opts;
   const poly1 = polyCoder(1);
@@ -295,11 +291,11 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
   // `getA(i, j)` are treated as disposable scratch: they are mutated in place and wiped/dropped,
   // so callers holding cached copies must pass fresh copies.
   const encryptCore = (
-    tHat: TArg<Poly[]>,
-    getA: TArg<(i: number, j: number) => Poly>,
-    msg: TArg<Uint8Array>,
-    seed: TArg<Uint8Array>
-  ): TRet<Uint8Array> => {
+    tHat: Poly[],
+    getA: (i: number, j: number) => Poly,
+    msg: Uint8Array,
+    seed: Uint8Array
+  ): Uint8Array<ArrayBuffer> => {
     const rHat = [];
     for (let i = 0; i < K; i++) rHat.push(crystals.NTT.encode(sampleCBD(PRF, seed, i, ETA1)));
     const tmp2 = new Uint16Array(N);
@@ -321,7 +317,7 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
     const v = poly1.decode(msg); // encode plaintext m into polynomial v
     polyAdd(v, e2); // v += e2
     cleanBytes(tHat, rHat, tmp2, e2);
-    return cipherCoder.encode([u, v]) as TRet<Uint8Array>;
+    return cipherCoder.encode([u, v]);
   };
   return {
     secretCoder,
@@ -330,7 +326,7 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
       publicKey: publicCoder.bytesLen,
       cipherText: cipherCoder.bytesLen,
     },
-    keygen: (seed: TArg<Uint8Array>) => {
+    keygen: (seed: Uint8Array) => {
       abytes(seed, 32, 'seed');
       const seedDst = new Uint8Array(33);
       seedDst.set(seed);
@@ -362,10 +358,10 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
       return res;
     },
     encrypt: (
-      publicKey: TArg<Uint8Array>,
-      msg: TArg<Uint8Array>,
-      seed: TArg<Uint8Array>
-    ): TRet<Uint8Array> => {
+      publicKey: Uint8Array,
+      msg: Uint8Array,
+      seed: Uint8Array
+    ): Uint8Array<ArrayBuffer> => {
       const [tHat, rho] = publicCoder.decode(publicKey);
       const x = XOF(rho);
       const res = encryptCore(tHat as Poly[], (i, j) => SampleNTT(x.get(i, j)) as Poly, msg, seed);
@@ -375,7 +371,7 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
     // Expands the full Â matrix (public data derived from rho) once, so repeated encryptions
     // against the same ek skip the K² SampleNTT XOF expansions. Cached polys are copied per
     // call because encryptCore mutates its inputs in place.
-    prepare: (publicKey: TArg<Uint8Array>) => {
+    prepare: (publicKey: Uint8Array) => {
       const [tHat, rho] = publicCoder.decode(publicKey);
       const x = XOF(rho);
       const A: Poly[] = [];
@@ -383,7 +379,7 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
         for (let j = 0; j < K; j++) A.push(SampleNTT(x.get(i, j)) as Poly);
       x.clean();
       return {
-        encrypt: (msg: TArg<Uint8Array>, seed: TArg<Uint8Array>): TRet<Uint8Array> =>
+        encrypt: (msg: Uint8Array, seed: Uint8Array): Uint8Array<ArrayBuffer> =>
           encryptCore(
             (tHat as Poly[]).map((p) => p.slice() as Poly),
             (i, j) => A[i * K + j].slice() as Poly,
@@ -393,7 +389,7 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
         clean: () => cleanBytes(tHat as Poly[], A),
       };
     },
-    decrypt: (cipherText: TArg<Uint8Array>, privateKey: TArg<Uint8Array>): TRet<Uint8Array> => {
+    decrypt: (cipherText: Uint8Array, privateKey: Uint8Array): Uint8Array<ArrayBuffer> => {
       const [u, v] = cipherCoder.decode(cipherText);
       const sk = secretCoder.decode(privateKey); // s  ← ByteDecode_12(dkPKE)
       const tmp = new Uint16Array(N);
@@ -402,7 +398,7 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
       polySub(v, crystals.NTT.decode(tmp)); // w = v' - tmp
       // `v` now holds w, from which the plaintext is just a 1-bit threshold away, so wipe it too.
       // encode() allocates its own buffer, so the returned bytes do not alias `v`.
-      const res = poly1.encode(v) as TRet<Uint8Array>;
+      const res = poly1.encode(v);
       cleanBytes(tmp, sk, u, v);
       return res;
     },
@@ -422,7 +418,7 @@ const genKPKE = (opts_: TArg<KyberOpts>) => {
  * practical here by re-encrypting and comparing ciphertexts. It copies the selected key into an
  * owned 32-byte buffer and wipes both candidates. JS/JIT provides no constant-time guarantees.
  */
-function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
+function createKyber(opts: KyberOpts): MLKEM {
   const rawOpts = opts as KyberOpts;
   const KPKE = genKPKE(rawOpts);
   const { HASH256, HASH512, KDF } = rawOpts;
@@ -431,7 +427,7 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
   const msgLen = 32;
   const seedLen = 64;
   // FIPS-203 includes additional verification check for modulus
-  const validateModulus = (publicKey: TArg<Uint8Array>, fn: string) => {
+  const validateModulus = (publicKey: Uint8Array, fn: string) => {
     const eke = (publicKey as Uint8Array).subarray(0, 384 * rawOpts.K);
     // Copy because of inplace encoding
     const ek = KPKESecretCoder.encode(KPKESecretCoder.decode(copyBytes(eke)));
@@ -451,12 +447,12 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
   return Object.freeze({
     info: Object.freeze({ type: 'ml-kem' }),
     lengths: kemLengths,
-    keygen: (seed?: TArg<Uint8Array>) => {
+    keygen: (seed?: Uint8Array) => {
       // A generated seed carries z (the implicit-rejection secret) and must be wiped once the
       // secret key holds a copy, matching ml-dsa / slh-dsa / falcon keygen. A caller-supplied
       // seed is the caller's to manage (and the immutability test requires it stay untouched).
       const ownSeed = seed === undefined;
-      const s = ownSeed ? randomBytes(seedLen) : (seed as TArg<Uint8Array>);
+      const s = ownSeed ? randomBytes(seedLen) : seed;
       let sk: Uint8Array | undefined;
       let publicKeyHash: Uint8Array | undefined;
       try {
@@ -468,8 +464,8 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
         // (dkPKE||ek||H(ek)||z)
         const secretKey = secretCoder.encode([sk, publicKey, publicKeyHash, s.subarray(32)]);
         return {
-          publicKey: publicKey as TRet<Uint8Array>,
-          secretKey: secretKey as TRet<Uint8Array>,
+          publicKey: publicKey,
+          secretKey: secretKey,
         };
       } finally {
         if (sk !== undefined) cleanBytes(sk);
@@ -477,16 +473,16 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
         if (ownSeed) cleanBytes(s);
       }
     },
-    getPublicKey: (secretKey: TArg<Uint8Array>): TRet<Uint8Array> => {
+    getPublicKey: (secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
       const [_sk, publicKey, _publicKeyHash, _z] = secretCoder.decode(secretKey);
-      return Uint8Array.from(publicKey) as TRet<Uint8Array>;
+      return Uint8Array.from(publicKey);
     },
-    encapsulate: (publicKey: TArg<Uint8Array>, msg?: TArg<Uint8Array>) => {
+    encapsulate: (publicKey: Uint8Array, msg?: Uint8Array) => {
       // A generated message is the preimage of the shared secret (K = G(m || H(ek))[0:32]) and
       // must be wiped. A caller-supplied message is the deterministic-randomness hook and the
       // caller's to manage (the immutability test requires it stay untouched).
       const ownMsg = msg === undefined;
-      const m = ownMsg ? randomBytes(msgLen) : (msg as TArg<Uint8Array>);
+      const m = ownMsg ? randomBytes(msgLen) : msg;
       let kr: Uint8Array | undefined;
       try {
         // Validate, hash and encrypt with the same public key bytes.
@@ -497,7 +493,7 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
         kr = HASH512.create().update(m).update(HASH256(publicKey)).digest();
         const cipherText = KPKE.encrypt(publicKey, m, kr.subarray(32, 64));
         return {
-          cipherText: cipherText as TRet<Uint8Array>,
+          cipherText: cipherText,
           sharedSecret: copyBytes(kr.subarray(0, 32)),
         };
       } finally {
@@ -505,7 +501,7 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
         if (ownMsg) cleanBytes(m);
       }
     },
-    decapsulate: (cipherText: TArg<Uint8Array>, secretKey: TArg<Uint8Array>): TRet<Uint8Array> => {
+    decapsulate: (cipherText: Uint8Array, secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
       abytes(secretKey, secretCoder.bytesLen, 'secretKey'); // 768*k + 96
       // Decrypt, compare and derive the implicit-rejection key from one snapshot.
       cipherText = copyBytes(abytes(cipherText, lengths.cipherText, 'cipherText'));
@@ -538,27 +534,27 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
      * against the same key skip re-validation, H(ek), t̂ decoding and the K² SampleNTT
      * XOF expansions of Â. Only public data is cached; see {@link KEMPrepared}.
      */
-    prepare: (publicKey: TArg<Uint8Array>): TRet<KEMPrepared> => {
+    prepare: (publicKey: Uint8Array): KEMPrepared => {
       abytes(publicKey, lengths.publicKey, 'publicKey');
       const ek = copyBytes(publicKey); // detach from the caller before caching
       validateModulus(ek, 'prepare');
       const publicKeyHash = HASH256(ek);
       let cached: ReturnType<typeof KPKE.prepare> | undefined = KPKE.prepare(ek);
       return Object.freeze({
-        publicKey: ek as TRet<Uint8Array>,
-        encapsulate: (msg?: TArg<Uint8Array>) => {
+        publicKey: ek,
+        encapsulate: (msg?: Uint8Array) => {
           if (!cached) throw new Error('ML-KEM.encapsulate: prepared key used after clean()');
           // As in the non-prepared encapsulate: a generated message is the shared-secret
           // preimage and is wiped; a caller-supplied one is left untouched.
           const ownMsg = msg === undefined;
-          const m = ownMsg ? randomBytes(msgLen) : (msg as TArg<Uint8Array>);
+          const m = ownMsg ? randomBytes(msgLen) : msg;
           let kr: Uint8Array | undefined;
           try {
             abytes(m, msgLen, 'message');
             kr = HASH512.create().update(m).update(publicKeyHash).digest();
             const cipherText = cached.encrypt(m, kr.subarray(32, 64));
             return {
-              cipherText: cipherText as TRet<Uint8Array>,
+              cipherText: cipherText,
               sharedSecret: copyBytes(kr.subarray(0, 32)),
             };
           } finally {
@@ -566,10 +562,7 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
             if (ownMsg) cleanBytes(m);
           }
         },
-        decapsulate: (
-          cipherText: TArg<Uint8Array>,
-          secretKey: TArg<Uint8Array>
-        ): TRet<Uint8Array> => {
+        decapsulate: (cipherText: Uint8Array, secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
           if (!cached) throw new Error('ML-KEM.decapsulate: prepared key used after clean()');
           abytes(secretKey, secretCoder.bytesLen, 'secretKey');
           cipherText = copyBytes(abytes(cipherText, lengths.cipherText, 'cipherText'));
@@ -598,19 +591,19 @@ function createKyber(opts: TArg<KyberOpts>): TRet<MLKEM> {
           cached?.clean();
           cached = undefined;
         },
-      }) as TRet<KEMPrepared>;
+      });
     },
   });
 }
 
 // FIPS 203's PRF_eta binding: current callers use only 32-byte keys, one-byte nonces,
 // and dkLen values {128, 192}; out-of-range nonce numbers still wrap modulo 256 here.
-function shakePRF(dkLen: number, key: TArg<Uint8Array>, nonce: number): TRet<Uint8Array> {
+function shakePRF(dkLen: number, key: Uint8Array, nonce: number): Uint8Array<ArrayBuffer> {
   return shake256
     .create({ dkLen })
     .update(key)
     .update(new Uint8Array([nonce]))
-    .digest() as TRet<Uint8Array>;
+    .digest();
 }
 
 // Fixed ML-KEM hash/XOF bindings. `KDF` here is the spec's fixed 32-byte `J` call,
@@ -645,17 +638,17 @@ const mk = (params: KEMParam) =>
  * const publicKey2 = ml_kem512.getPublicKey(secretKey);
  * ```
  */
-export const ml_kem512: TRet<MLKEM> = /* @__PURE__ */ (() => mk(PARAMS[512]))();
+export const ml_kem512: MLKEM = /* @__PURE__ */ (() => mk(PARAMS[512]))();
 /**
  * ML-KEM-768: Table 2 row `k=3, η1=2, η2=2, du=10, dv=4`; Table 3 sizes `1184/2400/1088/32`.
  * The ASD lifecycle note here is external policy guidance, not a FIPS 203 requirement.
  */
-export const ml_kem768: TRet<MLKEM> = /* @__PURE__ */ (() => mk(PARAMS[768]))();
+export const ml_kem768: MLKEM = /* @__PURE__ */ (() => mk(PARAMS[768]))();
 /**
  * ML-KEM-1024: Table 2 row `k=4, η1=2, η2=2, du=11, dv=5`; Table 3 sizes `1568/3168/1568/32`.
  * The ASD lifecycle note here is external policy guidance, not a FIPS 203 requirement.
  */
-export const ml_kem1024: TRet<MLKEM> = /* @__PURE__ */ (() => mk(PARAMS[1024]))();
+export const ml_kem1024: MLKEM = /* @__PURE__ */ (() => mk(PARAMS[1024]))();
 
 // NOTE: for tests only, don't use. This keeps the exact internal ML-KEM math surfaces available
 // without re-implementing them in separate test code.
@@ -669,23 +662,23 @@ export const __tests: any = /* @__PURE__ */ (() =>
       if (d < 1 || d > 11) throw new Error(`Decompress_d: expected d in [1..11], got ${d}`);
       return compress(d).decode(y);
     },
-    ByteEncode_d: (F: TArg<Uint16Array>, d: number) => {
+    ByteEncode_d: (F: Uint16Array, d: number) => {
       if (d < 1 || d > 12) throw new Error(`ByteEncode_d: expected d in [1..12], got ${d}`);
-      return byteCoder(d).encode(F as TRet<Uint16Array>);
+      return byteCoder(d).encode(F as Uint16Array<ArrayBuffer>);
     },
-    ByteDecode_d: (B: TArg<Uint8Array>, d: number) => {
+    ByteDecode_d: (B: Uint8Array, d: number) => {
       if (d < 1 || d > 12) throw new Error(`ByteDecode_d: expected d in [1..12], got ${d}`);
       return byteCoder(d).decode(B);
     },
-    NTT: (f: TArg<Uint16Array>) => crystals.NTT.encode(Uint16Array.from(f)),
-    NTT_inv: (fHat: TArg<Uint16Array>) => crystals.NTT.decode(Uint16Array.from(fHat)),
-    MultiplyNTTs: (fHat: TArg<Uint16Array>, gHat: TArg<Uint16Array>) =>
+    NTT: (f: Uint16Array) => crystals.NTT.encode(Uint16Array.from(f)),
+    NTT_inv: (fHat: Uint16Array) => crystals.NTT.decode(Uint16Array.from(fHat)),
+    MultiplyNTTs: (fHat: Uint16Array, gHat: Uint16Array) =>
       MultiplyNTTs(Uint16Array.from(fHat), Uint16Array.from(gHat)),
-    SamplePolyCBD: (B: TArg<Uint8Array>, eta: number) => {
+    SamplePolyCBD: (B: Uint8Array, eta: number) => {
       abytes(B, 64 * eta, 'B');
       return sampleCBDBytes(B, eta);
     },
-    SampleNTT: (B: TArg<Uint8Array>) => {
+    SampleNTT: (B: Uint8Array) => {
       abytes(B, 34, 'B');
       const xof = XOF128(B.subarray(0, 32));
       try {

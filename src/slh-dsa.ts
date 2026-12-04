@@ -48,8 +48,6 @@ import {
   vecCoder,
   type Signer,
   type SigOpts,
-  type TArg,
-  type TRet,
   type VerOpts,
 } from './utils.ts';
 
@@ -140,7 +138,7 @@ export type Context = {
    * @param addr - Address bytes.
    * @returns PRF output bytes (scratch view; copy to retain).
    */
-  PRFaddr: (addr: TArg<ADRS>) => TRet<Uint8Array>;
+  PRFaddr: (addr: ADRS) => Uint8Array<ArrayBuffer>;
   /**
    * Derive the randomized message hash prefix.
    * @param skPRF - Secret PRF seed.
@@ -148,11 +146,7 @@ export type Context = {
    * @param msg - Message bytes.
    * @returns PRF output bytes.
    */
-  PRFmsg: (
-    skPRF: TArg<Uint8Array>,
-    random: TArg<Uint8Array>,
-    msg: TArg<Uint8Array>
-  ) => TRet<Uint8Array>;
+  PRFmsg: (skPRF: Uint8Array, random: Uint8Array, msg: Uint8Array) => Uint8Array<ArrayBuffer>;
   /**
    * Hash one randomized message transcript.
    * @param R - Randomized message prefix.
@@ -161,19 +155,14 @@ export type Context = {
    * @param outLen - Output length in bytes.
    * @returns Transcript hash bytes.
    */
-  Hmsg: (
-    R: TArg<Uint8Array>,
-    pk: TArg<Uint8Array>,
-    m: TArg<Uint8Array>,
-    outLen: number
-  ) => TRet<Uint8Array>;
+  Hmsg: (R: Uint8Array, pk: Uint8Array, m: Uint8Array, outLen: number) => Uint8Array<ArrayBuffer>;
   /**
    * Tweakable hash over one input block.
    * @param input - Input block.
    * @param addr - Address bytes.
    * @returns Hash output bytes.
    */
-  thash1: (input: TArg<Uint8Array>, addr: TArg<ADRS>) => TRet<Uint8Array>;
+  thash1: (input: Uint8Array, addr: ADRS) => Uint8Array<ArrayBuffer>;
   /**
    * Tweakable hash over multiple input blocks.
    * @param blocks - Number of input blocks.
@@ -181,21 +170,21 @@ export type Context = {
    * @param addr - Address bytes.
    * @returns Hash output bytes.
    */
-  thashN: (blocks: number, input: TArg<Uint8Array>, addr: TArg<ADRS>) => TRet<Uint8Array>;
+  thashN: (blocks: number, input: Uint8Array, addr: ADRS) => Uint8Array<ArrayBuffer>;
   /** Wipe any buffered hash state for the current context. */
   clean: () => void;
 };
 /** Factory that creates a context generator for one SLH-DSA parameter set. */
 export type GetContext = (
   opts: SphincsOpts
-) => (pub_seed: TArg<Uint8Array>, sk_seed?: TArg<Uint8Array>) => TRet<Context>;
+) => (pub_seed: Uint8Array, sk_seed?: Uint8Array) => Context;
 
 // Local FIPS 205 Algorithm 4 `base_2^b(...)` implementation. Bits are consumed in big-endian
 // order within each input byte, and callers must provide at least `ceil(outLen * b / 8)` bytes;
 // short inputs are not rejected and would zero-extend implicitly.
 const base2b = (outLen: number, b: number) => {
   const mask = getMask(b);
-  return (bytes: TArg<Uint8Array>): TRet<Uint32Array> => {
+  return (bytes: Uint8Array): Uint32Array<ArrayBuffer> => {
     const baseB = new Uint32Array(outLen);
     for (let out = 0, pos = 0, bits = 0, total = 0; out < outLen; out++) {
       while (bits < b) {
@@ -205,7 +194,7 @@ const base2b = (outLen: number, b: number) => {
       bits -= b;
       baseB[out] = (total >>> bits) & mask;
     }
-    return baseB as TRet<Uint32Array>;
+    return baseB;
   };
 };
 
@@ -219,9 +208,9 @@ function getMaskBig(bits: number) {
 
 /** Public SLH-DSA signer with prehash customization. */
 export type SphincsSigner = Signer & {
-  internal: TRet<Signer>;
+  internal: Signer;
   securityLevel: number;
-  prehash: (hash: TArg<CHash>) => TRet<Signer>;
+  prehash: (hash: CHash) => Signer;
 };
 
 /** One parameter/hash instantiation of the public SLH-DSA API.
@@ -229,7 +218,7 @@ export type SphincsSigner = Signer & {
  * and `getPublicKey(secretKey)` only extracts the embedded public key
  * instead of recomputing `PK.root`.
  */
-function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<SphincsSigner> {
+function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSigner {
   const hashOpts = hashOpts_ as InternalSphincsHashOpts;
   const { N, W, H, D, K, A, securityLevel: securityLevel } = opts;
   const getContext = hashOpts.getContext(opts);
@@ -267,7 +256,7 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
   // `height` / `chain` and `index` / `hash` share the same spec words, so callers must use the
   // address-type-specific combinations instead of mixing both meanings in one call.
   const setAddr = (
-    opts: TArg<{
+    opts: {
       type?: (typeof AddressType)[keyof typeof AddressType];
       height?: number;
       tree?: bigint;
@@ -278,8 +267,8 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
       keypair?: number;
       subtreeAddr?: ADRS;
       keypairAddr?: ADRS;
-    }>,
-    addr: TArg<ADRS> = new Uint8Array(ADDR_BYTES)
+    },
+    addr: ADRS = new Uint8Array(ADDR_BYTES)
   ) => {
     // These objects are created in hot internal loops, so avoid cloning them. Read only own fields:
     // absent address words must stay absent even if Object.prototype was polluted.
@@ -325,7 +314,7 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
   };
 
   const chainCoder = base2b(WOTS_LEN2, WOTS_LOGW);
-  const chainLengths = (msg: TArg<Uint8Array>) => {
+  const chainLengths = (msg: Uint8Array) => {
     const W1 = base2b(WOTS_LEN1, WOTS_LOGW)(msg);
     let csum = 0;
     for (let i = 0; i < W1.length; i++) csum += W - 1 - W1[i]; // ▷ Compute checksum
@@ -351,12 +340,7 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
   );
   // `pkSeed` is the full public key byte string `PK.seed || PK.root`; after splitting `Hmsg`,
   // mask away any spare high bits so `idx_tree` / `idx_leaf` match the spec's final mod-2^k steps.
-  const hashMessage = (
-    R: TArg<Uint8Array>,
-    pkSeed: TArg<Uint8Array>,
-    msg: TArg<Uint8Array>,
-    context: TArg<Context>
-  ) => {
+  const hashMessage = (R: Uint8Array, pkSeed: Uint8Array, msg: Uint8Array, context: Context) => {
     const rawContext = context as Context;
     // digest ← Hmsg(R, PK.seed, PK.root, M)
     const digest = rawContext.Hmsg(R, pkSeed, msg, hashMsgCoder.bytesLen);
@@ -371,13 +355,13 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
   // neighbor of the target leaf at that height.
   const treehash = <T>(
     height: number,
-    fn: TArg<(leafIdx: number, addrOffset: number, context: Context, info: T) => Uint8Array>
+    fn: (leafIdx: number, addrOffset: number, context: Context, info: T) => Uint8Array
   ) =>
     function treehash_i(
-      context: TArg<Context>,
+      context: Context,
       leafIdx: number,
       idxOffset: number,
-      treeAddr: TArg<ADRS>,
+      treeAddr: ADRS,
       info: T
     ) {
       const rawContext = context as Context;
@@ -421,7 +405,7 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
   };
   const wotsTreehash = treehash(
     TREE_HEIGHT,
-    (leafIdx: number, addrOffset: number, context: TArg<Context>, info: TArg<LeafInfo>) => {
+    (leafIdx: number, addrOffset: number, context: Context, info: LeafInfo) => {
       const rawContext = context as Context;
       const wotsPk = new Uint8Array(WOTS_LEN * N);
       // `keygen()` passes `leafIdx = ~0 >>> 0`, so no real XMSS leaf matches and this suppresses
@@ -448,7 +432,7 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
 
   const forsTreehash = treehash(
     A,
-    (_: number, addrOffset: number, context: TArg<Context>, forsLeafAddr: TArg<ForsLeafInfo>) => {
+    (_: number, addrOffset: number, context: Context, forsLeafAddr: ForsLeafInfo) => {
       const rawContext = context as Context;
       setAddr({ type: AddressType.FORSPRF, index: addrOffset }, forsLeafAddr);
       const prf = rawContext.PRFaddr(forsLeafAddr);
@@ -460,12 +444,16 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
   // Fuse `xmss_sign` with the subtree-root computation needed by `ht_sign`, so one tree walk
   // yields both the WOTS/auth-path signature and the root that the next hypertree layer signs.
   const merkleSign = (
-    context: TArg<Context>,
-    wotsAddr: TArg<ADRS>,
-    treeAddr: TArg<ADRS>,
+    context: Context,
+    wotsAddr: ADRS,
+    treeAddr: ADRS,
     leafIdx: number,
-    prevRoot: TArg<Uint8Array> = new Uint8Array(N)
-  ): TRet<{ root: Uint8Array; sigWots: Uint8Array; sigAuth: Uint8Array }> => {
+    prevRoot: Uint8Array = new Uint8Array(N)
+  ): {
+    root: Uint8Array<ArrayBuffer>;
+    sigWots: Uint8Array<ArrayBuffer>;
+    sigAuth: Uint8Array<ArrayBuffer>;
+  } => {
     setAddr({ type: AddressType.HASHTREE }, treeAddr);
     // State variables
     const info = {
@@ -479,19 +467,19 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
       root,
       sigWots: info.wotsSig.subarray(0, WOTS_LEN * N),
       sigAuth: authPath,
-    } as TRet<{ root: Uint8Array; sigWots: Uint8Array; sigAuth: Uint8Array }>;
+    };
   };
 
   type ForsLeafInfo = ADRS;
 
   const computeRoot = (
-    leaf: TArg<Uint8Array>,
+    leaf: Uint8Array,
     leafIdx: number,
     idxOffset: number,
-    authPath: TArg<Uint8Array>,
+    authPath: Uint8Array,
     treeHeight: number,
-    context: TArg<Context>,
-    addr: TArg<ADRS>
+    context: Context,
+    addr: ADRS
   ) => {
     const rawContext = context as Context;
     const buffer = new Uint8Array(2 * N);
@@ -534,7 +522,7 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
   const forsCoder = vecCoder(splitCoder('fors', N, N * A), K);
   const wotsCoder = vecCoder(splitCoder('wots', WOTS_LEN * N, TREE_HEIGHT * N), D);
   const sigCoder = splitCoder('signature', N, forsCoder, wotsCoder); // random || fors || wots
-  const internal: TRet<Signer> = Object.freeze({
+  const internal: Signer = Object.freeze({
     info: Object.freeze({ type: 'internal-slh-dsa' }),
     lengths: Object.freeze({
       publicKey: publicCoder.bytesLen,
@@ -543,7 +531,7 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
       seed: seedCoder.bytesLen,
       signRand: N,
     }),
-    keygen(seed?: TArg<Uint8Array>) {
+    keygen(seed?: Uint8Array) {
       if (seed !== undefined) abytes(seed, seedCoder.bytesLen, 'seed');
       seed = seed === undefined ? randomBytes(seedCoder.bytesLen) : copyBytes(seed);
       // Set SK.seed, SK.prf, and PK.seed to random n-byte
@@ -559,15 +547,15 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
       context.clean();
       cleanBytes(secretSeed, secretPRF, root, wotsAddr, topTreeAddr);
       return {
-        publicKey: publicKey as TRet<Uint8Array>,
-        secretKey: secretKey as TRet<Uint8Array>,
+        publicKey: publicKey,
+        secretKey: secretKey,
       };
     },
-    getPublicKey: (secretKey: TArg<Uint8Array>): TRet<Uint8Array> => {
+    getPublicKey: (secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
       const [_skSeed, _skPRF, pk] = secretCoder.decode(secretKey);
-      return Uint8Array.from(pk) as TRet<Uint8Array>;
+      return Uint8Array.from(pk);
     },
-    sign: (msg: TArg<Uint8Array>, sk: TArg<Uint8Array>, opts: TArg<SigOpts> = {}) => {
+    sign: (msg: Uint8Array, sk: Uint8Array, opts: SigOpts = {}) => {
       opts = validateSigOpts(opts, INTERNAL_SIG_OPT_KEYS);
       let { extraEntropy: random } = opts;
       const [skSeed, skPRF, pk] = secretCoder.decode(sk); // todo: fix
@@ -642,14 +630,9 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
       context.clean();
       const SIG = sigCoder.encode([R, fors, wots]);
       cleanBytes(R, random, treeAddr, wotsAddr, forsLeaf, forsTreeAddr, indices, roots);
-      return SIG as TRet<Uint8Array>;
+      return SIG;
     },
-    verify: (
-      sig: TArg<Uint8Array>,
-      msg: TArg<Uint8Array>,
-      publicKey: TArg<Uint8Array>,
-      opts: TArg<VerOpts> = {}
-    ) => {
+    verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
       // The internal verify reads no options; reject any so a stray key (e.g. a caller
       // mistaking this for the public verify and passing `context`) is reported rather than
       // silently swallowed by this function's arity.
@@ -728,25 +711,20 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
     lengths: internal.lengths,
     keygen: internal.keygen,
     getPublicKey: internal.getPublicKey,
-    sign: (msg: TArg<Uint8Array>, secretKey: TArg<Uint8Array>, opts: TArg<SigOpts> = {}) => {
+    sign: (msg: Uint8Array, secretKey: Uint8Array, opts: SigOpts = {}) => {
       opts = validateSigOpts(opts);
       const M = getMessage(msg, opts.context);
       // `context` is consumed by getMessage() above; forwarding it would make the internal
       // surface accept a key it never reads.
       const res = internal.sign(M, secretKey, { extraEntropy: opts.extraEntropy });
       cleanBytes(M);
-      return res as TRet<Uint8Array>;
+      return res;
     },
-    verify: (
-      sig: TArg<Uint8Array>,
-      msg: TArg<Uint8Array>,
-      publicKey: TArg<Uint8Array>,
-      opts: TArg<VerOpts> = {}
-    ) => {
+    verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
       opts = validateVerOpts(opts);
       return internal.verify(sig, getMessage(msg, opts.context), publicKey);
     },
-    prehash: (hash: TArg<CHash>): TRet<Signer> => {
+    prehash: (hash: CHash): Signer => {
       checkHash(hash as CHash, securityLevel);
       const rawHash = hash as CHash;
       return Object.freeze({
@@ -754,20 +732,15 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
         lengths: internal.lengths,
         keygen: internal.keygen,
         getPublicKey: internal.getPublicKey,
-        sign: (msg: TArg<Uint8Array>, secretKey: TArg<Uint8Array>, opts: TArg<SigOpts> = {}) => {
+        sign: (msg: Uint8Array, secretKey: Uint8Array, opts: SigOpts = {}) => {
           opts = validateSigOpts(opts);
           const M = getMessagePrehash(rawHash, msg, opts.context);
           // As above: getMessagePrehash() consumes `context`, so it must not travel further.
           const res = internal.sign(M, secretKey, { extraEntropy: opts.extraEntropy });
           cleanBytes(M);
-          return res as TRet<Uint8Array>;
+          return res;
         },
-        verify: (
-          sig: TArg<Uint8Array>,
-          msg: TArg<Uint8Array>,
-          publicKey: TArg<Uint8Array>,
-          opts: TArg<VerOpts> = {}
-        ) => {
+        verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
           opts = validateVerOpts(opts);
           return internal.verify(sig, getMessagePrehash(rawHash, msg, opts.context), publicKey);
         },
@@ -779,9 +752,9 @@ function gen(opts: SphincsOpts, hashOpts_: TArg<InternalSphincsHashOpts>): TRet<
 // FIPS 205 §11.1 SHAKE instantiation: this path hashes the full uncompressed address bytes,
 // unlike the compressed 22-byte SHA2 path in §11.2.
 const genShake =
-  (): TRet<GetContext> =>
+  (): GetContext =>
   (opts: SphincsOpts) =>
-  (pubSeed: TArg<Uint8Array>, skSeed?: TArg<Uint8Array>): TRet<Context> => {
+  (pubSeed: Uint8Array, skSeed?: Uint8Array): Context => {
     const { N } = opts;
     const stats = { prf: 0, thash: 0, hmsg: 0, gen_message_random: 0 };
     // §11.1 prefixes PRF/F/H/T_l with `PK.seed`, so cache that absorbed prefix once and clone it
@@ -791,7 +764,7 @@ const genShake =
     // Both thash methods return thashOut. Only PRFaddr has a separate output buffer.
     const thashOut = new Uint8Array(N);
     const prfOut = new Uint8Array(N);
-    const thash = (blocks: number, input: TArg<Uint8Array>, addr: TArg<ADRS>): TRet<Uint8Array> => {
+    const thash = (blocks: number, input: Uint8Array, addr: ADRS): Uint8Array<ArrayBuffer> => {
       stats.thash++;
       const len = blocks * N;
       h0._cloneInto(h0tmp)
@@ -800,20 +773,16 @@ const genShake =
           input.length === len ? (input as Uint8Array) : (input as Uint8Array).subarray(0, len)
         )
         .xofInto(thashOut);
-      return thashOut as TRet<Uint8Array>;
+      return thashOut;
     };
     return {
-      PRFaddr: (addr: TArg<ADRS>): TRet<Uint8Array> => {
+      PRFaddr: (addr: ADRS): Uint8Array<ArrayBuffer> => {
         if (!skSeed) throw new Error('no sk seed');
         stats.prf++;
         h0._cloneInto(h0tmp).update(addr).update(skSeed).xofInto(prfOut);
-        return prfOut as TRet<Uint8Array>;
+        return prfOut;
       },
-      PRFmsg: (
-        skPRF: TArg<Uint8Array>,
-        random: TArg<Uint8Array>,
-        msg: TArg<Uint8Array>
-      ): TRet<Uint8Array> => {
+      PRFmsg: (skPRF: Uint8Array, random: Uint8Array, msg: Uint8Array): Uint8Array<ArrayBuffer> => {
         stats.gen_message_random++;
         return shake256
           .create({})
@@ -821,14 +790,9 @@ const genShake =
           .update(random)
           .update(msg)
           .digest()
-          .subarray(0, N) as TRet<Uint8Array>;
+          .subarray(0, N) as Uint8Array<ArrayBuffer>;
       },
-      Hmsg: (
-        R: TArg<Uint8Array>,
-        pk: TArg<Uint8Array>,
-        m: TArg<Uint8Array>,
-        outLen
-      ): TRet<Uint8Array> => {
+      Hmsg: (R: Uint8Array, pk: Uint8Array, m: Uint8Array, outLen): Uint8Array<ArrayBuffer> => {
         stats.hmsg++;
         return shake256.create({}).update(R.subarray(0, N)).update(pk).update(m).xof(outLen);
       },
@@ -840,7 +804,7 @@ const genShake =
         cleanBytes(thashOut, prfOut);
         //console.log(stats);
       },
-    } as TRet<Context>;
+    };
   };
 
 const SHAKE_SIMPLE = /* @__PURE__ */ (() => ({ isCompressed: false, getContext: genShake() }))();
@@ -850,42 +814,42 @@ const SHAKE_SIMPLE = /* @__PURE__ */ (() => ({ isCompressed: false, getContext: 
  * lengths `publicKey=32`, `secretKey=64`, `signature=17088`, `seed=48`, `signRand=16`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_shake_128f: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_shake_128f: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['128f'], SHAKE_SIMPLE))();
 /**
  * SLH-DSA-SHAKE-128s: Table 2 row `n=16, h=63, d=7, h'=9, a=12, k=14, lg w=4, m=30`;
  * lengths `publicKey=32`, `secretKey=64`, `signature=7856`, `seed=48`, `signRand=16`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_shake_128s: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_shake_128s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['128s'], SHAKE_SIMPLE))();
 /**
  * SLH-DSA-SHAKE-192f: Table 2 row `n=24, h=66, d=22, h'=3, a=8, k=33, lg w=4, m=42`;
  * lengths `publicKey=48`, `secretKey=96`, `signature=35664`, `seed=72`, `signRand=24`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_shake_192f: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_shake_192f: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['192f'], SHAKE_SIMPLE))();
 /**
  * SLH-DSA-SHAKE-192s: Table 2 row `n=24, h=63, d=7, h'=9, a=14, k=17, lg w=4, m=39`;
  * lengths `publicKey=48`, `secretKey=96`, `signature=16224`, `seed=72`, `signRand=24`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_shake_192s: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_shake_192s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['192s'], SHAKE_SIMPLE))();
 /**
  * SLH-DSA-SHAKE-256f: Table 2 row `n=32, h=68, d=17, h'=4, a=9, k=35, lg w=4, m=49`;
  * lengths `publicKey=64`, `secretKey=128`, `signature=49856`, `seed=96`, `signRand=32`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_shake_256f: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_shake_256f: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['256f'], SHAKE_SIMPLE))();
 /**
  * SLH-DSA-SHAKE-256s: Table 2 row `n=32, h=64, d=8, h'=8, a=14, k=22, lg w=4, m=47`;
  * lengths `publicKey=64`, `secretKey=128`, `signature=29792`, `seed=96`, `signRand=32`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_shake_256s: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_shake_256s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['256s'], SHAKE_SIMPLE))();
 
 type ShaType = typeof sha256 | typeof sha512;
@@ -893,9 +857,9 @@ type ShaType = typeof sha256 | typeof sha512;
 // category-1 keeps everything on SHA-256, while category-3/5 keep `PRFaddr` / `thash1`
 // on SHA-256 but switch `PRFmsg`, `Hmsg`, and multi-block `thashN` to SHA-512.
 const genSha =
-  (h0: ShaType, h1: ShaType): TRet<GetContext> =>
+  (h0: ShaType, h1: ShaType): GetContext =>
   (opts) =>
-  (pub_seed: TArg<Uint8Array>, sk_seed?: TArg<Uint8Array>): TRet<Context> => {
+  (pub_seed: Uint8Array, sk_seed?: Uint8Array): Context => {
     const { N } = opts;
     /*
     Perf debug stats, how much hashes we call?
@@ -935,7 +899,7 @@ const genSha =
     // This local helper is intentionally stricter than generic MGF1 reuse: current SLH-DSA callers
     // only request tiny `m`-byte outputs, but the guard below rejects `length > 2^32` instead of
     // RFC 8017's broader `maskLen > 2^32 * hLen` bound.
-    function mgf1(seed: TArg<Uint8Array>, length: number, hash: ShaType): TRet<Uint8Array> {
+    function mgf1(seed: Uint8Array, length: number, hash: ShaType): Uint8Array<ArrayBuffer> {
       stats.mgf1++;
       const out = new Uint8Array(Math.ceil(length / hash.outputLen) * hash.outputLen);
       // NOT 2^32-1
@@ -946,12 +910,12 @@ const genSha =
         o = o.subarray(hash.outputLen);
       }
       cleanBytes(out.subarray(length));
-      return out.subarray(0, length) as TRet<Uint8Array>;
+      return out.subarray(0, length);
     }
 
     const thash =
-      (h: typeof h0ps, hTmp: typeof h0ps, out: TArg<Uint8Array>, outN: TArg<Uint8Array>) =>
-      (blocks: number, input: TArg<Uint8Array>, addr: TArg<ADRS>): TRet<Uint8Array> => {
+      (h: typeof h0ps, hTmp: typeof h0ps, out: Uint8Array, outN: Uint8Array) =>
+      (blocks: number, input: Uint8Array, addr: ADRS): Uint8Array<ArrayBuffer> => {
         stats.thash++;
         const len = blocks * N;
         h._cloneInto(hTmp as any)
@@ -960,10 +924,10 @@ const genSha =
             input.length === len ? (input as Uint8Array) : (input as Uint8Array).subarray(0, len)
           )
           .digestInto(out);
-        return outN as TRet<Uint8Array>;
+        return outN as Uint8Array<ArrayBuffer>;
       };
     return {
-      PRFaddr: (addr: TArg<ADRS>): TRet<Uint8Array> => {
+      PRFaddr: (addr: ADRS): Uint8Array<ArrayBuffer> => {
         if (!sk_seed) throw new Error('No sk seed');
         stats.prf++;
         h0ps
@@ -971,27 +935,18 @@ const genSha =
           .update(addr)
           .update(sk_seed)
           .digestInto(prfOut);
-        return prfOutN as TRet<Uint8Array>;
+        return prfOutN;
       },
-      PRFmsg: (
-        skPRF: TArg<Uint8Array>,
-        random: TArg<Uint8Array>,
-        msg: TArg<Uint8Array>
-      ): TRet<Uint8Array> => {
+      PRFmsg: (skPRF: Uint8Array, random: Uint8Array, msg: Uint8Array): Uint8Array<ArrayBuffer> => {
         stats.gen_message_random++;
         return hmac
           .create(h1, skPRF)
           .update(random)
           .update(msg)
           .digest()
-          .subarray(0, N) as TRet<Uint8Array>;
+          .subarray(0, N) as Uint8Array<ArrayBuffer>;
       },
-      Hmsg: (
-        R: TArg<Uint8Array>,
-        pk: TArg<Uint8Array>,
-        m: TArg<Uint8Array>,
-        outLen
-      ): TRet<Uint8Array> => {
+      Hmsg: (R: Uint8Array, pk: Uint8Array, m: Uint8Array, outLen): Uint8Array<ArrayBuffer> => {
         stats.hmsg++;
         const seed = concatBytes(
           R.subarray(0, N),
@@ -1010,7 +965,7 @@ const genSha =
         cleanBytes(h0out, h1out, prfOut);
         //console.log(stats);
       },
-    } as TRet<Context>;
+    };
   };
 
 const SHA256_SIMPLE = /* @__PURE__ */ (() => ({
@@ -1044,40 +999,40 @@ const SHA512_SIMPLE = /* @__PURE__ */ (() => ({
  * const internalSig = slh_dsa_sha2_128f.internal.sign(msg, secretKey);
  * ```
  */
-export const slh_dsa_sha2_128f: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_sha2_128f: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['128f'], SHA256_SIMPLE))();
 /**
  * SLH-DSA-SHA2-128s: Table 2 row `n=16, h=63, d=7, h'=9, a=12, k=14, lg w=4, m=30`;
  * lengths `publicKey=32`, `secretKey=64`, `signature=7856`, `seed=48`, `signRand=16`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_sha2_128s: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_sha2_128s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['128s'], SHA256_SIMPLE))();
 /**
  * SLH-DSA-SHA2-192f: Table 2 row `n=24, h=66, d=22, h'=3, a=8, k=33, lg w=4, m=42`;
  * lengths `publicKey=48`, `secretKey=96`, `signature=35664`, `seed=72`, `signRand=24`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_sha2_192f: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_sha2_192f: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['192f'], SHA512_SIMPLE))();
 /**
  * SLH-DSA-SHA2-192s: Table 2 row `n=24, h=63, d=7, h'=9, a=14, k=17, lg w=4, m=39`;
  * lengths `publicKey=48`, `secretKey=96`, `signature=16224`, `seed=72`, `signRand=24`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_sha2_192s: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_sha2_192s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['192s'], SHA512_SIMPLE))();
 /**
  * SLH-DSA-SHA2-256f: Table 2 row `n=32, h=68, d=17, h'=4, a=9, k=35, lg w=4, m=49`;
  * lengths `publicKey=64`, `secretKey=128`, `signature=49856`, `seed=96`, `signRand=32`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_sha2_256f: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_sha2_256f: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['256f'], SHA512_SIMPLE))();
 /**
  * SLH-DSA-SHA2-256s: Table 2 row `n=32, h=64, d=8, h'=8, a=14, k=22, lg w=4, m=47`;
  * lengths `publicKey=64`, `secretKey=128`, `signature=29792`, `seed=96`, `signRand=32`.
  * Also exposes `.prehash(...)`.
  */
-export const slh_dsa_sha2_256s: TRet<SphincsSigner> = /* @__PURE__ */ (() =>
+export const slh_dsa_sha2_256s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['256s'], SHA512_SIMPLE))();

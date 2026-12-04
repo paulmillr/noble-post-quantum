@@ -6,14 +6,7 @@
 import { FFTCore, reverseBits } from '@noble/curves/abstract/fft.js';
 import { shake128, shake256 } from '@noble/hashes/sha3.js';
 import { anumber, type TypedArray } from '@noble/hashes/utils.js';
-import {
-  type BytesCoderLen,
-  cleanBytes,
-  type Coder,
-  getMask,
-  type TArg,
-  type TRet,
-} from './utils.ts';
+import { type BytesCoderLen, cleanBytes, type Coder, getMask } from './utils.ts';
 
 /** Extendable-output reader used by the CRYSTALS implementations. */
 export type XOF = (
@@ -35,7 +28,7 @@ export type XOF = (
    * @param y - Second matrix coordinate.
    * @returns Lazy block reader for that coordinate pair.
    */
-  get: (x: number, y: number) => () => Uint8Array; // return block aligned to blockLen and 3
+  get: (x: number, y: number) => () => Uint8Array<ArrayBuffer>; // return block aligned to blockLen and 3
   /** Wipe any buffered state once the reader is no longer needed. */
   clean: () => void;
 };
@@ -106,7 +99,7 @@ type Crystals<T extends TypedArray> = {
  * const reduced = crystals.mod(-1);
  * ```
  */
-export const genCrystals = <T extends TypedArray>(opts: CrystalOpts<T>): TRet<Crystals<T>> => {
+export const genCrystals = <T extends TypedArray>(opts: CrystalOpts<T>): Crystals<T> => {
   // isKyber: true means Kyber, false means Dilithium
   const { newPoly, N, Q, F, ROOT_OF_UNITY, brvBits, isKyber } = opts;
   // Normalize JS `%` into the canonical Z_m representative `[0, modulo-1]` expected by
@@ -193,7 +186,7 @@ export const genCrystals = <T extends TypedArray>(opts: CrystalOpts<T>): TRet<Cr
   };
   // Pack one little-endian `d`-bit word per coefficient, matching FIPS 203 ByteEncode /
   // ByteDecode and the FIPS 204 BitsToBytes-based polynomial packing helpers.
-  const bitsCoder = (d: number, c: Coder<number, number>): TRet<BytesCoderLen<T>> => {
+  const bitsCoder = (d: number, c: Coder<number, number>): BytesCoderLen<T> => {
     // Validate the carry shape once: JS bitwise operations silently truncate wider accumulators.
     for (let i = 0, bufLen = 0; i < N; i++) {
       bufLen += d;
@@ -204,7 +197,7 @@ export const genCrystals = <T extends TypedArray>(opts: CrystalOpts<T>): TRet<Cr
     const bytesLen = d * (N / 8);
     return {
       bytesLen,
-      encode: (poly_: TArg<T>): TRet<Uint8Array> => {
+      encode: (poly_: T): Uint8Array<ArrayBuffer> => {
         const poly = poly_ as T;
         const r = new Uint8Array(bytesLen);
         for (let i = 0, buf = 0, bufLen = 0, pos = 0; i < poly.length; i++) {
@@ -214,35 +207,35 @@ export const genCrystals = <T extends TypedArray>(opts: CrystalOpts<T>): TRet<Cr
           // after Uint8Array truncation, without a validated function call per output byte.
           for (; bufLen >= 8; bufLen -= 8, buf >>= 8) r[pos++] = buf & 0xff;
         }
-        return r as TRet<Uint8Array>;
+        return r;
       },
-      decode: (bytes: TArg<Uint8Array>): TRet<T> => {
+      decode: (bytes: Uint8Array): T => {
         const r = newPoly(N);
         for (let i = 0, buf = 0, bufLen = 0, pos = 0; i < bytes.length; i++) {
           buf |= bytes[i] << bufLen;
           bufLen += 8;
           for (; bufLen >= d; bufLen -= d, buf >>= d) r[pos++] = c.decode(buf & mask);
         }
-        return r as TRet<T>;
+        return r;
       },
-    } as TRet<BytesCoderLen<T>>;
+    };
   };
 
   return {
     mod,
     smod,
-    nttZetas: nttZetas as TRet<T>,
+    nttZetas: nttZetas,
     NTT: {
-      encode: (r: TArg<T>): TRet<T> => NTT.encode(r as T) as TRet<T>,
-      decode: (r: TArg<T>): TRet<T> => NTT.decode(r as T) as TRet<T>,
+      encode: (r: T): T => NTT.encode(r),
+      decode: (r: T): T => NTT.decode(r),
     },
-    bitsCoder: bitsCoder as TRet<Crystals<T>>['bitsCoder'],
+    bitsCoder: bitsCoder,
   };
 };
 
 const createXofShake =
-  (shake: typeof shake128): TRet<XOF> =>
-  (seed: TArg<Uint8Array>, blockLen?: number) => {
+  (shake: typeof shake128): XOF =>
+  (seed: Uint8Array, blockLen?: number) => {
     if (blockLen === undefined) blockLen = shake.blockLen;
     // A zero-length block would make the rejection samplers that read from this XOF loop forever.
     else if (anumber(blockLen, 'blockLen') === 0)
@@ -271,7 +264,7 @@ const createXofShake =
         calls++;
         return () => {
           xofs++;
-          return h.xofInto(buf) as TRet<Uint8Array>;
+          return h.xofInto(buf);
         };
       },
       clean: () => {
@@ -297,7 +290,7 @@ const createXofShake =
  * const block = reader.get(0, 0)();
  * ```
  */
-export const XOF128: TRet<XOF> = /* @__PURE__ */ createXofShake(shake128);
+export const XOF128: XOF = /* @__PURE__ */ createXofShake(shake128);
 /**
  * SHAKE256-based extendable-output reader factory used by ML-DSA.
  * `get(x, y)` appends raw one-byte coordinates to the seed, invalidates previously returned
@@ -314,4 +307,4 @@ export const XOF128: TRet<XOF> = /* @__PURE__ */ createXofShake(shake128);
  * const block = reader.get(0, 0)();
  * ```
  */
-export const XOF256: TRet<XOF> = /* @__PURE__ */ createXofShake(shake256);
+export const XOF256: XOF = /* @__PURE__ */ createXofShake(shake256);

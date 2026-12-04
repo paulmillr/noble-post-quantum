@@ -15,7 +15,7 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
-import { abytes, cleanBytes, copyBytes, equalBytes, type TArg, type TRet } from './utils.ts';
+import { abytes, cleanBytes, copyBytes, equalBytes } from './utils.ts';
 
 function _subtle(): any {
   const cr = typeof globalThis === 'object' ? (globalThis as any).crypto : null;
@@ -39,14 +39,14 @@ const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
 // Typed-array constructors also accept numbers and array-like objects, which would turn malformed
 // provider results into newly allocated all-zero buffers. Use the intrinsic getter as a cross-realm
 // ArrayBuffer brand check before constructing a view.
-function providerBytes(value: unknown, title: string): TRet<Uint8Array> {
+function providerBytes(value: unknown, title: string): Uint8Array<ArrayBuffer> {
   try {
     if (arrayBufferByteLength === undefined) throw new TypeError('missing ArrayBuffer getter');
     arrayBufferByteLength.call(value);
   } catch {
     throw new TypeError(`WebCrypto "${title}" expected ArrayBuffer`);
   }
-  return new Uint8Array(value as ArrayBuffer) as TRet<Uint8Array>;
+  return new Uint8Array(value as ArrayBuffer);
 }
 
 /** Byte lengths for a WebCrypto wrapper's serialized keys and ciphertexts. */
@@ -67,9 +67,9 @@ type KEMLengths = {
 
 /** Strategy for serializing keys, which differs between the raw and JWK-only algorithms. */
 type KeyCodec = {
-  importPublic(subtle: any, algorithm: any, publicKey: TArg<Uint8Array>): Promise<any>;
-  exportPublic(subtle: any, key: any, length: number): Promise<TRet<Uint8Array>>;
-  exportPrivate(subtle: any, key: any, length: number): Promise<TRet<Uint8Array>>;
+  importPublic(subtle: any, algorithm: any, publicKey: Uint8Array): Promise<any>;
+  exportPublic(subtle: any, key: any, length: number): Promise<Uint8Array<ArrayBuffer>>;
+  exportPrivate(subtle: any, key: any, length: number): Promise<Uint8Array<ArrayBuffer>>;
 };
 
 /** Async KEM interface backed by the current runtime's WebCrypto implementation. */
@@ -90,47 +90,49 @@ export type WebCryptoKEM = {
    * @param seed - Optional raw seed for deterministic key generation.
    * @returns Raw seed private key and serialized public key.
    */
-  keygen(seed?: TArg<Uint8Array>): TRet<Promise<{ secretKey: Uint8Array; publicKey: Uint8Array }>>;
+  keygen(
+    seed?: Uint8Array
+  ): Promise<{ secretKey: Uint8Array<ArrayBuffer>; publicKey: Uint8Array<ArrayBuffer> }>;
   /**
    * Derives a serialized public key from a raw seed private key.
    * @param secretKey - Raw seed private key.
    * @returns Serialized public key.
    */
-  getPublicKey(secretKey: TArg<Uint8Array>): TRet<Promise<Uint8Array>>;
+  getPublicKey(secretKey: Uint8Array): Promise<Uint8Array<ArrayBuffer>>;
   /**
    * Encapsulates a new random shared secret to a serialized public key.
    * @param publicKey - Recipient public key.
    * @returns Ciphertext and 32-byte shared secret.
    */
   encapsulate(
-    publicKey: TArg<Uint8Array>
-  ): TRet<Promise<{ cipherText: Uint8Array; sharedSecret: Uint8Array }>>;
+    publicKey: Uint8Array
+  ): Promise<{ cipherText: Uint8Array<ArrayBuffer>; sharedSecret: Uint8Array<ArrayBuffer> }>;
   /**
    * Decapsulates a ciphertext with a raw seed private key.
    * @param cipherText - Encapsulated ciphertext bytes.
    * @param secretKey - Private key in WebCrypto `raw-seed` format.
    * @returns Decapsulated 32-byte shared secret.
    */
-  decapsulate(cipherText: TArg<Uint8Array>, secretKey: TArg<Uint8Array>): TRet<Promise<Uint8Array>>;
+  decapsulate(cipherText: Uint8Array, secretKey: Uint8Array): Promise<Uint8Array<ArrayBuffer>>;
 };
 
 /** Async ML-KEM interface backed by the current runtime's WebCrypto implementation. */
 export type WebCryptoMLKEM = WebCryptoKEM & { webCryptoName: MLKEMName };
 
-function base64url(bytes: TArg<Uint8Array>): string {
+function base64url(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
   return globalThis.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function debase64url(value: unknown, title: string): TRet<Uint8Array> {
+function debase64url(value: unknown, title: string): Uint8Array<ArrayBuffer> {
   if (typeof value !== 'string') throw new Error(`WebCrypto JWK is missing ${title}`);
   const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
   const padding = base64.length % 4;
   const binary = globalThis.atob(base64 + (padding ? '='.repeat(4 - padding) : ''));
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes as TRet<Uint8Array>;
+  return bytes;
 }
 
 /** Keys serialized through the `raw-seed` / `raw-public` WebCrypto formats. */
@@ -148,10 +150,10 @@ const rawCodec: KeyCodec = {
 };
 
 /** Keys serialized through the JWK `pub` / `priv` members, for algorithms without raw export. */
-function jwkCodec(webCryptoName: string): TRet<KeyCodec> {
+function jwkCodec(webCryptoName: string): KeyCodec {
   const exportMember = async (subtle: any, key: any, member: 'priv' | 'pub', length: number) => {
     const jwk = await subtle.exportKey('jwk', key);
-    return abytes(debase64url(jwk?.[member], member), length, member) as TRet<Uint8Array>;
+    return abytes(debase64url(jwk?.[member], member), length, member) as Uint8Array<ArrayBuffer>;
   };
   return {
     importPublic: (subtle, algorithm, publicKey) =>
@@ -177,12 +179,12 @@ function createWebCryptoKEM(
   webCryptoName: string,
   lengths: KEMLengths,
   codec: KeyCodec
-): TRet<WebCryptoKEM> {
+): WebCryptoKEM {
   const algorithm = Object.freeze({ name: webCryptoName });
   const frozen = Object.freeze(lengths);
 
   // Imports a raw seed, wiping the detached copy as soon as WebCrypto has consumed it.
-  const importSecret = async (subtle: any, secretKey: TArg<Uint8Array>) => {
+  const importSecret = async (subtle: any, secretKey: Uint8Array) => {
     const secret = copyBytes(abytes(secretKey, frozen.secretKey, 'secretKey'));
     try {
       return await subtle.importKey('raw-seed', secret, algorithm, false, PRIVATE_USAGES);
@@ -191,19 +193,19 @@ function createWebCryptoKEM(
     }
   };
 
-  const getPublicKey = async (secretKey: TArg<Uint8Array>): Promise<TRet<Uint8Array>> => {
+  const getPublicKey = async (secretKey: Uint8Array): Promise<Uint8Array<ArrayBuffer>> => {
     const subtle = _subtle();
     const privateKey = await importSecret(subtle, secretKey);
     const publicKey = await subtle.getPublicKey(privateKey, PUBLIC_USAGES);
     return codec.exportPublic(subtle, publicKey, frozen.publicKey);
   };
 
-  const keygen = async (seed?: TArg<Uint8Array>) => {
+  const keygen = async (seed?: Uint8Array) => {
     if (seed !== undefined) {
       const secretKey = copyBytes(abytes(seed, frozen.seed, 'seed'));
       try {
         const publicKey = await getPublicKey(secretKey);
-        return { secretKey: secretKey as TRet<Uint8Array>, publicKey };
+        return { secretKey: secretKey, publicKey };
       } catch (error) {
         cleanBytes(secretKey);
         throw error;
@@ -218,7 +220,7 @@ function createWebCryptoKEM(
     return { secretKey, publicKey };
   };
 
-  const encapsulate = async (publicKey: TArg<Uint8Array>) => {
+  const encapsulate = async (publicKey: Uint8Array) => {
     const subtle = _subtle();
     // No copy: the bytes are public and WebCrypto consumes them before the next await.
     const key = await codec.importPublic(
@@ -236,9 +238,9 @@ function createWebCryptoKEM(
         providerBytes(ciphertext, 'ciphertext'),
         frozen.cipherText,
         'cipherText'
-      ) as TRet<Uint8Array>;
+      ) as Uint8Array<ArrayBuffer>;
       abytes(sharedSecret, SHARED_SECRET_LENGTH, 'sharedSecret');
-      return { cipherText, sharedSecret: sharedSecret as TRet<Uint8Array> };
+      return { cipherText, sharedSecret: sharedSecret };
     } catch (error) {
       cleanBytes(sharedSecret);
       throw error;
@@ -246,9 +248,9 @@ function createWebCryptoKEM(
   };
 
   const decapsulate = async (
-    cipherText: TArg<Uint8Array>,
-    secretKey: TArg<Uint8Array>
-  ): Promise<TRet<Uint8Array>> => {
+    cipherText: Uint8Array,
+    secretKey: Uint8Array
+  ): Promise<Uint8Array<ArrayBuffer>> => {
     // Snapshot the ciphertext: the key import below awaits before WebCrypto reads these bytes.
     const cipher = copyBytes(abytes(cipherText, frozen.cipherText, 'cipherText'));
     const subtle = _subtle();
@@ -258,7 +260,7 @@ function createWebCryptoKEM(
       'sharedKey'
     );
     try {
-      return abytes(sharedSecret, SHARED_SECRET_LENGTH, 'sharedSecret') as TRet<Uint8Array>;
+      return abytes(sharedSecret, SHARED_SECRET_LENGTH, 'sharedSecret');
     } catch (error) {
       cleanBytes(sharedSecret);
       throw error;
@@ -304,7 +306,7 @@ function createWebCryptoKEM(
     getPublicKey,
     encapsulate,
     decapsulate,
-  }) as TRet<WebCryptoKEM>;
+  });
 }
 
 const mlKem = (name: MLKEMName, publicKey: number, cipherText: number) =>
@@ -312,17 +314,17 @@ const mlKem = (name: MLKEMName, publicKey: number, cipherText: number) =>
     name,
     { seed: 64, secretKey: 64, publicKey, cipherText },
     rawCodec
-  ) as TRet<WebCryptoMLKEM>;
+  ) as WebCryptoMLKEM;
 
 /** WebCrypto ML-KEM-512 wrapper. */
-export const ml_kem512: TRet<WebCryptoMLKEM> = /* @__PURE__ */ mlKem('ML-KEM-512', 800, 768);
+export const ml_kem512: WebCryptoMLKEM = /* @__PURE__ */ mlKem('ML-KEM-512', 800, 768);
 /** WebCrypto ML-KEM-768 wrapper. */
-export const ml_kem768: TRet<WebCryptoMLKEM> = /* @__PURE__ */ mlKem('ML-KEM-768', 1184, 1088);
+export const ml_kem768: WebCryptoMLKEM = /* @__PURE__ */ mlKem('ML-KEM-768', 1184, 1088);
 /** WebCrypto ML-KEM-1024 wrapper. */
-export const ml_kem1024: TRet<WebCryptoMLKEM> = /* @__PURE__ */ mlKem('ML-KEM-1024', 1568, 1568);
+export const ml_kem1024: WebCryptoMLKEM = /* @__PURE__ */ mlKem('ML-KEM-1024', 1568, 1568);
 
 /** WebCrypto ML-KEM-768 + X25519 (X-Wing) wrapper. */
-export const ml_kem768_x25519: TRet<WebCryptoKEM> = /* @__PURE__ */ createWebCryptoKEM(
+export const ml_kem768_x25519: WebCryptoKEM = /* @__PURE__ */ createWebCryptoKEM(
   'MLKEM768-X25519',
   { seed: 32, secretKey: 32, publicKey: 1216, cipherText: 1120 },
   /* @__PURE__ */ jwkCodec('MLKEM768-X25519')
