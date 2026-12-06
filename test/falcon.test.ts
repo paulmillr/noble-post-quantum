@@ -1,5 +1,6 @@
 import { rngAesCtrDrbg256 } from '@noble/ciphers/aes.js';
 import { reverseBits } from '@noble/curves/abstract/fft.js';
+import { shake256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual, notDeepStrictEqual, throws } from 'node:assert';
@@ -986,6 +987,80 @@ describe('Falcon', () => {
       deepStrictEqual(sig, deterministic);
       deepStrictEqual(scheme.verify(sig, msg, keys.publicKey), true);
     });
+  });
+  it('extraEntropy: false matches Deterministic Falcon (algorand/falcon) KATs', () => {
+    const enc = new TextEncoder();
+    for (const [scheme, n, count] of [
+      [falcon.falcon512, 512, 32],
+      [falcon.falcon1024, 1024, 16],
+    ] as const) {
+      const file = join(__dirname, `vectors/falcon/algorand-det/falcon-det${n}-KAT.txt`);
+      const kats = readFileSync(file, 'utf8').trim().split('\n');
+      deepStrictEqual(kats.length, count);
+      for (let i = 0; i < kats.length; i++) {
+        const id = String(i).padStart(4, '0');
+        const msg = shake256(enc.encode('msg-' + id), { dkLen: i });
+        const { secretKey, publicKey } = coders(scheme).keygenRaw(enc.encode('key-' + id));
+        const sig = scheme.sign(msg, secretKey, { extraEntropy: false });
+        deepStrictEqual(scheme.verify(sig, msg, publicKey), true);
+        // Upstream drops the fixed 40-byte salt, sets the header MSB and adds a salt version byte.
+        const det = concatBytes(Uint8Array.of(sig[0] | 0x80, 0), sig.subarray(41));
+        deepStrictEqual(bytesToHex(det), kats[i]);
+      }
+    }
+  });
+  it('extraEntropy binds signing randomness to secretKey and message', () => {
+    const m1 = new Uint8Array([1, 2, 3]);
+    const m2 = new Uint8Array([1, 2, 4]);
+    const nonce = (sig: Uint8Array) => sig.slice(1, 41);
+    const body = (sig: Uint8Array) => sig.slice(41);
+    const det = { extraEntropy: false } as const;
+    for (const scheme of [falcon.falcon512, falcon.falcon512padded, falcon.falcon1024]) {
+      const padded = scheme === falcon.falcon512padded;
+      const logn = scheme === falcon.falcon1024 ? 10 : 9;
+      const k1 = scheme.keygen(new Uint8Array(48).fill(1));
+      const k2 = scheme.keygen(new Uint8Array(48).fill(2));
+      const a = scheme.sign(m1, k1.secretKey, det);
+      const b = scheme.sign(m2, k1.secretKey, det);
+      const c = scheme.sign(m1, k2.secretKey, det);
+      deepStrictEqual(scheme.sign(m1, k1.secretKey, det), a);
+      deepStrictEqual(scheme.verify(a, m1, k1.publicKey), true);
+      deepStrictEqual(scheme.verify(b, m2, k1.publicKey), true);
+      deepStrictEqual(scheme.verify(c, m1, k2.publicKey), true);
+      // A constant public sampler seed previously gave every key and message the same coins.
+      notDeepStrictEqual(body(b), body(a));
+      notDeepStrictEqual(body(c), body(a));
+      if (padded) {
+        notDeepStrictEqual(nonce(b), nonce(a));
+        notDeepStrictEqual(nonce(c), nonce(a));
+      } else {
+        // Deterministic Falcon salt: version || logn || "FALCON_DET" || zeros
+        const salt = new Uint8Array(40);
+        salt.set([0, logn, ...new TextEncoder().encode('FALCON_DET')]);
+        deepStrictEqual(nonce(a), salt);
+        deepStrictEqual(nonce(b), salt);
+      }
+      // Supplied entropy is mixed in, not used as the stream itself, and is left untouched.
+      const entropy = new Uint8Array(48).fill(9);
+      const h = scheme.sign(m1, k1.secretKey, { extraEntropy: entropy });
+      deepStrictEqual(entropy, new Uint8Array(48).fill(9));
+      deepStrictEqual(scheme.sign(m1, k1.secretKey, { extraEntropy: entropy }), h);
+      deepStrictEqual(scheme.verify(h, m1, k1.publicKey), true);
+      notDeepStrictEqual(nonce(h), nonce(a));
+      notDeepStrictEqual(nonce(scheme.sign(m2, k1.secretKey, { extraEntropy: entropy })), nonce(h));
+      // All-zero entropy is not the same input as no entropy.
+      notDeepStrictEqual(
+        nonce(scheme.sign(m1, k1.secretKey, { extraEntropy: new Uint8Array(48) })),
+        nonce(a)
+      );
+      throws(() => scheme.sign(m1, k1.secretKey, { extraEntropy: new Uint8Array(47) }));
+    }
+    // One key used in both modes must not sign the same hashed point twice.
+    const k = falcon.falcon512.keygen(new Uint8Array(48).fill(1));
+    notDeepStrictEqual(
+      nonce(falcon.falcon512.sign(m1, k.secretKey, det)),
+      nonce(falcon.falcon512padded.sign(m1, k.secretKey, det))
+    );
   });
   it('secretKey/validation', () => {
     const msg = new Uint8Array([1, 2, 3]);
