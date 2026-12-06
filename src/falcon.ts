@@ -4,7 +4,6 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
-import { rngAesCtrDrbg256 } from '@noble/ciphers/aes.js';
 import { FFTCore } from '@noble/curves/abstract/fft.js';
 import type { IField } from '@noble/curves/abstract/modular.js';
 import { invert } from '@noble/curves/abstract/modular.js';
@@ -1303,6 +1302,8 @@ type FalconOpts = {
 
 type FalconRandom = (bytesLength?: number) => Uint8Array;
 type FalconSigOpts = SigOpts & { random?: FalconRandom };
+// Supplies the public nonce and the sampler seed for one signature.
+type SignCoins = (sk: Uint8Array, msg: Uint8Array) => { nonce: Uint8Array; seed: Uint8Array };
 /** Falcon attached-signature API. */
 export type FalconAttached = CryptoKeys & {
   /** Key lengths plus the 48-byte sampler-seed hook for signing. */
@@ -2292,7 +2293,7 @@ function genFalcon(opts: FalconOpts): Falcon {
     sk: Uint8Array,
     msg: Uint8Array,
     maxLen: number,
-    rnd: FalconRandom = randomBytes
+    coins: SignCoins
   ): SignatureRaw => {
     // Algorithm 10: Sign(m, sk, [β²]), (Page 39)
     // Require: A message m, a secret key sk, a bound [β²]
@@ -2315,16 +2316,10 @@ function genFalcon(opts: FalconOpts): Falcon {
     // 12: return sig = (r, s)
     abytes(msg, undefined, 'msg');
     abytes(sk, secretKeyCoder.bytesLen, 'secretKey');
-    // One RNG stream drives both the public 40-byte nonce and the 48-byte sampler seed, so
-    // deterministic rnd hooks make signatures deterministic for fixed secretKey/message inputs.
-    const nonce = rnd(40);
-    // Keep these raw 40-byte checks in sync with NONCELEN: Falcon's r <- {0,1}^320 nonce
-    // feeds HashToPoint(r || m) and the public signature framing, so callback bugs must fail fast.
-    abytes(nonce, 40, 'nonce');
+    // The provider runs after the msg/secretKey checks above and returns the public 40-byte
+    // nonce r and the sampler seed, in that order.
+    const { nonce, seed } = coins(sk, msg);
     const hm = HashToPoint(nonce, msg); // 2: c ← HashToPoint(r||m, q, n)
-    const seed = rnd(48);
-    // Falcon implementations here use a fixed 48-byte sampler seed; reject callback bugs up front.
-    abytes(seed, 48, 'seed');
     try {
       const [f, g, F] = secretKeyCoder.decode(sk);
       try {
@@ -2416,30 +2411,96 @@ function genFalcon(opts: FalconOpts): Falcon {
   // Falcon takes a sampler callback the other schemes do not, and rejects `context`
   // with its own message; both stay in the accepted set so the specific errors fire.
   const FALCON_SIG_OPT_KEYS = [...SIG_OPT_KEYS, 'random'] as const;
-  // Noble exposes a 48-byte sampler-seed hook,
-  // but Falcon still samples/encodes a separate 40-byte nonce per signature.
-  const getRnd = (opts: FalconSigOpts = {}): FalconRandom => {
+  // Domain separator for the hedged signing stream below.
+  const SIGN_DERIVE_LABEL = Uint8Array.from('noble-falcon-sign-v1', (c) => c.charCodeAt(0));
+  // Deterministic Falcon (Lazar-Peikert, github.com/algorand/falcon) fixed salt, version 0:
+  //   salt_version || logn || "FALCON_DET" || zero padding to 40 bytes
+  const DET_SALT_VERSION = 0;
+  const DET_SALT = new Uint8Array(NONCELEN);
+  DET_SALT.set([DET_SALT_VERSION, logn]);
+  DET_SALT.set(
+    Uint8Array.from('FALCON_DET', (c) => c.charCodeAt(0)),
+    2
+  );
+  // Reads the nonce first and the sampler seed second: KAT streams depend on that order.
+  // Keep the raw 40-byte check in sync with NONCELEN: Falcon's r <- {0,1}^320 nonce feeds
+  // HashToPoint(r || m) and the public signature framing, so callback bugs must fail fast.
+  const coinsFromRandom =
+    (rnd: FalconRandom): SignCoins =>
+    () => {
+      const nonce = rnd(NONCELEN);
+      abytes(nonce, NONCELEN, 'nonce');
+      const seed = rnd(48);
+      // Falcon implementations here use a fixed 48-byte sampler seed; reject callback bugs up front.
+      abytes(seed, 48, 'seed');
+      return { nonce, seed };
+    };
+  // Signing randomness. The sampler coins must be secret and must never repeat across different
+  // (key, message) pairs: ffSampling is only secure with fresh per-signature coins.
+  //
+  // - default: nonce and seed come from the system CSPRNG.
+  // - `random`: raw hook that supplies both, for test-vector reproduction.
+  // - `extraEntropy: false`, unpadded: Deterministic Falcon. The nonce is the fixed salt above and
+  //   the sampler stream is SHAKE256(logn || secretKey || msg), so the output is the "salted"
+  //   form of an algorand/falcon deterministic signature and matches its KATs byte-for-byte.
+  // - `extraEntropy: bytes` (hedged), and `false` in padded mode: nonce and seed are
+  //     SHAKE256(label || logn || maxS2Len || secretKey || flag || extraEntropy || msg)
+  //   Padded mode cannot share the Deterministic Falcon salt: it rejects attempts that the unpadded
+  //   mode accepts, so one key used in both modes would sign the same hashed point twice with
+  //   different outputs. `maxS2Len` is bound here for the same reason.
+  const getCoins = (sigOpts: FalconSigOpts): SignCoins => {
     // `context` stays in the accepted set so the specific "not supported" error below
     // still fires, rather than the generic unexpected-option one.
-    opts = validateSigOpts(opts, FALCON_SIG_OPT_KEYS);
-    if (opts.context !== undefined) throw new Error('context is not supported');
-    if (opts.random !== undefined && typeof opts.random !== 'function')
-      throw new TypeError('"opts.random" expected function, got type=' + typeof opts.random);
-    if (opts.random !== undefined) return opts.random;
-    if (opts.extraEntropy === undefined) return randomBytes;
-    const seed = opts.extraEntropy === false ? new Uint8Array(48) : opts.extraEntropy;
-    abytes(seed, 48, 'opts.extraEntropy');
-    const drbg = rngAesCtrDrbg256(seed);
-    return (len = 0) => drbg.randomBytes(len);
+    const so = validateSigOpts(sigOpts, FALCON_SIG_OPT_KEYS);
+    if (so.context !== undefined) throw new Error('context is not supported');
+    if (so.random !== undefined && typeof so.random !== 'function')
+      throw new TypeError('"opts.random" expected function, got type=' + typeof so.random);
+    if (so.random !== undefined) return coinsFromRandom(so.random);
+    if (so.extraEntropy === undefined) return coinsFromRandom(randomBytes);
+    const entropy = so.extraEntropy === false ? undefined : so.extraEntropy;
+    if (entropy !== undefined) abytes(entropy, 48, 'opts.extraEntropy');
+    if (entropy === undefined && !opts.padded)
+      return (sk, msg) => {
+        // FFSampler absorbs the seed into SHAKE256, which gives SHAKE256(logn || secretKey || msg).
+        const seed = new Uint8Array(1 + sk.length + msg.length);
+        seed[0] = logn;
+        seed.set(sk, 1);
+        seed.set(msg, 1 + sk.length);
+        return { nonce: DET_SALT.slice(), seed };
+      };
+    return (sk, msg) => {
+      const h = shake256
+        .create({ dkLen: NONCELEN + 48 })
+        .update(SIGN_DERIVE_LABEL)
+        .update(Uint8Array.of(logn, opts.maxS2Len >>> 8, opts.maxS2Len & 0xff))
+        .update(sk)
+        .update(Uint8Array.of(entropy === undefined ? 0 : 1));
+      if (entropy !== undefined) h.update(entropy);
+      const stream = h.update(msg).digest();
+      h.destroy();
+      const nonce = stream.slice(0, NONCELEN);
+      const seed = stream.slice(NONCELEN);
+      cleanBytes(stream);
+      return { nonce, seed };
+    };
   };
   const checkVerOpts = (opts: VerOpts = {}) => {
     const normalized = validateVerOpts(opts);
     if (normalized.context !== undefined) throw new Error('context is not supported');
   };
+  // No seed-length check: third-party vectors seed keygen with SHAKE256 over arbitrary bytes.
+  const keygenRaw = (seed: Uint8Array) => {
+    const [f, g, F, _G, pub] = new NTRU(logn, seed).generate();
+    const sk = secretKeyCoder.encode([f, g, F]);
+    const pk = publicKeyCoder.encode(pub);
+    cleanBytes(f, g, F, _G);
+    return { publicKey: pk, secretKey: sk };
+  };
   const tests = Object.freeze({
     publicKeyCoder: Object.freeze(publicKeyCoder),
     privateKeyCoder: Object.freeze(secretKeyCoder),
     maxS2Len: opts.maxS2Len,
+    keygenRaw,
   });
   // `signRand` documents only the sampler-seed input length;
   // detached/attached signatures still include their own 40-byte nonce.
@@ -2453,12 +2514,9 @@ function genFalcon(opts: FalconOpts): Falcon {
     const randSeed = seed === undefined;
     if (randSeed) seed = randomBytes(48);
     abytes(seed!, 48, 'seed');
-    const [f, g, F, _G, pub] = new NTRU(logn, seed!).generate();
-    const sk = secretKeyCoder.encode([f, g, F]);
-    const pk = publicKeyCoder.encode(pub);
+    const res = keygenRaw(seed!);
     if (randSeed) cleanBytes(seed!);
-    cleanBytes(f, g, F, _G);
-    return { publicKey: pk, secretKey: sk };
+    return res;
   };
   const getPublicKey = (sk: Uint8Array): Uint8Array<ArrayBuffer> => {
     abytes(sk, secretKeyCoder.bytesLen, 'secretKey');
@@ -2477,7 +2535,7 @@ function genFalcon(opts: FalconOpts): Falcon {
     sk: Uint8Array,
     sigOpts: FalconSigOpts = {}
   ): Uint8Array<ArrayBuffer> => {
-    const { s2, nonce } = signRaw(sk, msg, opts.maxS2Len, getRnd(sigOpts));
+    const { s2, nonce } = signRaw(sk, msg, opts.maxS2Len, getCoins(sigOpts));
     return SignatureCoderDetached(logn).encode({ nonce, s2 });
   };
   /** Verify one detached Falcon signature.
@@ -2507,7 +2565,7 @@ function genFalcon(opts: FalconOpts): Falcon {
     keygen,
     getPublicKey,
     seal(msg: Uint8Array, sk: Uint8Array, sigOpts: FalconSigOpts = {}) {
-      const { s2, nonce } = signRaw(sk, msg, opts.maxS2Len, getRnd(sigOpts));
+      const { s2, nonce } = signRaw(sk, msg, opts.maxS2Len, getCoins(sigOpts));
       return SignatureCoder.encode({ msg, nonce, s2 });
     },
     open(sig: Uint8Array, pk: Uint8Array, verOpts: VerOpts = {}) {

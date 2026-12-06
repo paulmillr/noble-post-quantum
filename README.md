@@ -248,18 +248,26 @@ Lattice-based digital signature algorithm, submitted to NIST PQC Round 3 ([websi
 > [!WARNING]
 > Falcon signing is randomized by design. Leave signing options unset in production so every
 > signature receives a fresh 40-byte public nonce and a fresh 48-byte sampler seed from the system
-> CSPRNG. Falcon's `extraEntropy` option does not have the hedged semantics used by ML-DSA and
-> SLH-DSA:
+> CSPRNG.
 >
-> - `extraEntropy: false` seeds an AES-CTR-DRBG with 48 zero bytes. It makes signatures
->   deterministic for a fixed key and message, and reuses the same nonce and initial random stream
->   across different messages. This is outside the Falcon Round 3 randomized-hash design.
-> - A 48-byte `extraEntropy` value replaces system randomness; it is not mixed with fresh entropy.
->   Reusing a value therefore reuses the signing stream.
-> - The raw `random` callback overrides `extraEntropy` and supplies both the nonce and sampler seed.
->   It exists for test-vector reproduction and should not be used as a production randomness hook.
+> - `extraEntropy: false` makes signing deterministic. `falcon512` and `falcon1024` follow
+>   [Deterministic Falcon](https://github.com/algorand/falcon/blob/main/falcon-det.pdf): the nonce
+>   is its fixed salt and the sampler is seeded with SHAKE256(logn || secretKey || message). The
+>   result is the "salted" form of an `algorand/falcon` deterministic signature and is tested
+>   against its KATs. The padded variants have no upstream equivalent and use the hedged derivation
+>   below with no entropy.
+> - A 48-byte `extraEntropy` value is hedged: the nonce and sampler seed are derived with SHAKE256
+>   from the secret key, the message and the value, which does not replace them. Reusing a value
+>   gives deterministic signing, not a reused signing stream. This derivation is specific to this
+>   library.
+> - The raw `random` callback overrides `extraEntropy` and supplies both the nonce and sampler seed
+>   directly, with no mixing. It exists for test-vector reproduction and must not be used as a
+>   production randomness hook: sampler seeds that are public or repeated across messages can leak
+>   the secret key.
 >
-> In particular, do not copy ML-DSA examples that use `extraEntropy: false` into Falcon code.
+> Deterministic signing is only safe if every signer computes identical results: two different
+> signatures over the same key and message can enable forgeries. Do not mix library versions or
+> implementations for one key without checking that they agree.
 
 `attached.open(...)` throws when verification fails and returns a fresh copy of the embedded
 message when it succeeds. The result does not alias the attached signature or public-key buffers.
