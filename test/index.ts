@@ -3,6 +3,7 @@ import './acvp.test.ts';
 import './basic.test.ts';
 import './falcon.test.ts';
 import './hybrid.test.ts';
+import './ml-dsa.test.ts';
 import './webcrypto.test.ts';
 import './wycheproof.test.ts';
 
