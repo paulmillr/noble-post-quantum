@@ -282,6 +282,161 @@ function generateNTT() {
   assert.ok(maxFwd < 21000, `nttForward bound exceeded: ${maxFwd}`);
   assert.ok(maxInv < 16000, `nttInverse bound exceeded: ${maxInv}`);
 
+  // Interval contracts. Both kernels reduce lazily with 16-bit Montgomery reduction, and their
+  // callers in src/ml-kem.ts rely on the resulting ranges staying inside int32 and Barrett bounds:
+  // forward inputs `|a| < Q` stay within 5Q (~16,545), CBD noise `|a| <= 3` stays within ~12,582,
+  // and inverse inputs `|a| <= Q_HALF` stay within 128*Q_HALF = 212,992 and come out in [-Q+1, Q-1].
+  //
+  // instrument() routes every arithmetic step of the generated template through a hook:
+  //   (p - Math.imul((Math.imul(p, QINV) << 16) >> 16, Q)) >> 16   ->   MONT(p)
+  //   Math.imul(x, z)                                              ->   MUL(x, z)
+  //   (a + b) | 0   and   (a - b) | 0                              ->   SUM(a, b) / SUM(a, -b)
+  // Then the kernel runs on magnitude bounds (interval analysis over all inputs) and on concrete
+  // worst-case / pseudo-random polynomials with every step checked for int32 wrap-around and range.
+  const instrument = (lines) => {
+    const src = stripTypes(lines.join('\n'))
+      .replace(
+        /\((\w+) - Math\.imul\(\(Math\.imul\(\1, QINV\) << 16\) >> 16, Q\)\) >> 16/g,
+        'MONT($1)'
+      )
+      .replace(/Math\.imul\((\w+), (\w+)\)/g, 'MUL($1, $2)')
+      .replace(/\((\w+) \+ (\w+)\) \| 0/g, 'SUM($1, $2)')
+      .replace(/\((\w+) - (\w+)\) \| 0/g, 'SUM($1, -$2)');
+    assert.ok(!/Math\.imul|\| 0|>> 16/.test(src), 'instrumentation missed an arithmetic step');
+    return src;
+  };
+  const build = (lines, name, MUL, MONT, SUM) =>
+    new Function(
+      'NTT_TABLES',
+      'N',
+      'Q',
+      'QINV',
+      'F_MONT',
+      'MUL',
+      'MONT',
+      'SUM',
+      `${instrument(lines)}\nreturn ${name};`
+    )(tables, N, Q, QINV, fMont, MUL, MONT, SUM);
+
+  const INT32 = 2 ** 31;
+  // Interval analysis: coefficients are replaced by upper bounds on their magnitude.
+  // For `p = x * z` with `|m| <= 32768`, `|(p - m * Q) / 65536| <= floor((|p| + 32768 * Q) / 65536)`.
+  const analyze = (lines, name, inMax) => {
+    let peakSum = inMax;
+    let peakProd = 0;
+    let peakSub = 0;
+    const fn = build(
+      lines,
+      name,
+      (x, z) => {
+        const p = Math.abs(x) * Math.abs(z);
+        peakProd = Math.max(peakProd, p);
+        return p;
+      },
+      (p) => {
+        const sub = p + 32768 * Q;
+        peakSub = Math.max(peakSub, sub);
+        return Math.floor(sub / 65536);
+      },
+      (a, b) => {
+        const s = Math.abs(a) + Math.abs(b);
+        peakSum = Math.max(peakSum, s);
+        return s;
+      }
+    );
+    const a = new Float64Array(N).fill(inMax);
+    fn(a, 0);
+    return { peakSum, peakProd, peakSub, out: Math.max(...a) };
+  };
+
+  const fwdU = analyze(fwdLines, 'nttForward', Q - 1);
+  assert.ok(fwdU.peakProd < INT32, `nttForward: product ${fwdU.peakProd} overflows int32`);
+  assert.ok(fwdU.peakSub < INT32, `nttForward: mont sub ${fwdU.peakSub} overflows int32`);
+  assert.ok(fwdU.out < 17000, `nttForward(|in| < Q) output bound ${fwdU.out} >= 17000`);
+  const fwdCbd = analyze(fwdLines, 'nttForward', 3);
+  assert.ok(fwdCbd.out < 13000, `nttForward(|in| <= 3) output bound ${fwdCbd.out} >= 13000`);
+
+  const invHalf = analyze(invLines, 'nttInverse', Q_HALF);
+  assert.equal(
+    invHalf.peakSum,
+    128 * Q_HALF,
+    'nttInverse(|in| <= Q/2) sum bound must be 128*(Q-1)/2'
+  );
+  assert.ok(invHalf.peakProd < INT32, `nttInverse: product ${invHalf.peakProd} overflows int32`);
+  assert.ok(invHalf.peakSub < INT32, `nttInverse: mont sub ${invHalf.peakSub} overflows int32`);
+  assert.ok(invHalf.out <= Q - 1, `nttInverse(|in| <= Q/2) output bound ${invHalf.out} > Q - 1`);
+
+  // Headroom: __tests.NTT_inv feeds unsigned [0, Q - 1] inputs into nttInverse + barrettCanon.
+  const invFull = analyze(invLines, 'nttInverse', Q - 1);
+  assert.ok(
+    invFull.peakProd < INT32 && invFull.peakSub < INT32,
+    'nttInverse(|in| < Q) overflows int32'
+  );
+  assert.ok(invFull.out < 6000, `nttInverse(|in| < Q) output bound ${invFull.out} >= 6000`);
+
+  // Checked execution: verify every MUL, MONT, and SUM step on concrete worst-case & random polys.
+  let peakSeen = 0;
+  const checked = (lines, name, sumLimit) =>
+    build(
+      lines,
+      name,
+      (x, z) => {
+        const p = Math.imul(x, z);
+        assert.equal(BigInt(p), BigInt(x) * BigInt(z), `${name}: MUL(${x}, ${z}) wrapped int32`);
+        return p;
+      },
+      (p) => {
+        const m = (Math.imul(p, QINV) << 16) >> 16;
+        const diff = (p - Math.imul(m, Q)) | 0;
+        const exact = BigInt(p) - BigInt(m) * BigInt(Q);
+        assert.equal(BigInt(diff), exact, `${name}: MONT(${p}) subtraction wrapped int32`);
+        assert.equal(exact & 0xffffn, 0n, `${name}: MONT(${p}) not divisible by 2^16`);
+        const r = diff >> 16;
+        assert.equal(BigInt(r), exact >> 16n, `${name}: MONT shift mismatch`);
+        return r;
+      },
+      (a, b) => {
+        const s = a + b;
+        peakSeen = Math.max(peakSeen, Math.abs(s));
+        assert.ok(
+          Math.abs(s) <= sumLimit,
+          `${name}: lazy sum ${s} outside [-${sumLimit}, ${sumLimit}]`
+        );
+        return s | 0;
+      }
+    );
+  const chkFwd = checked(fwdLines, 'nttForward', fwdU.peakSum);
+  const chkInv = checked(invLines, 'nttInverse', invHalf.peakSum);
+  let lcg = 0x9e3779b9;
+  const rnd = () => (lcg = (Math.imul(lcg, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+  const contractPolys = (max) => {
+    const out = [];
+    for (const c of [max, -max]) {
+      out.push(new Int32Array(N).fill(c));
+      out.push(Int32Array.from({ length: N }, (_, i) => (i & 1 ? -c : c)));
+    }
+    for (let t = 0; t < 64; t++) {
+      out.push(Int32Array.from({ length: N }, () => (rnd() < 0.5 ? max : -max)));
+      out.push(Int32Array.from({ length: N }, () => Math.floor(rnd() * (2 * max + 1)) - max));
+    }
+    return out;
+  };
+  const runChecked = (chk, plain, ref, max, name) => {
+    peakSeen = 0;
+    for (const poly of contractPolys(max)) {
+      const got = poly.slice();
+      chk(got, 0);
+      const want = poly.slice();
+      plain(want, 0);
+      assert.deepEqual(got, want, `${name}: instrumented kernel diverged from generated kernel`);
+      const exact = ref(poly, zetas);
+      for (let i = 0; i < N; i++) assert.equal(modQ(got[i]), exact[i], `${name} mismatch i=${i}`);
+    }
+    return peakSeen;
+  };
+  runChecked(chkFwd, genFwd, refNTT, Q - 1, 'nttForward');
+  assert.equal(runChecked(chkInv, genInv, refINTT, Q_HALF, 'nttInverse'), invHalf.peakSum);
+
   return [
     NTT_START,
     '// Generated by test/misc/unrolled-mlkem.js from FIPS 203 Algorithms 9 & 10. Do not edit by hand.',

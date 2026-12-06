@@ -1525,3 +1525,17 @@ export const slh_dsa_sha2_256f: SphincsSigner = /* @__PURE__ */ (() =>
  */
 export const slh_dsa_sha2_256s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['256s'], SHA512_SIMPLE))();
+
+// NOTE: for tests only, don't use. Exposes the internal fast-path hash contexts and helpers so
+// test/slh-dsa.test.ts can compare them directly against plain @noble/hashes on boundary inputs.
+export const __tests: any = /* @__PURE__ */ (() =>
+  Object.freeze({
+    AddressType,
+    SHAKE_SIMPLE,
+    SHA256_SIMPLE,
+    SHA512_SIMPLE,
+    FastSHA256,
+    FastSHA512,
+    bytesToBigIntBE,
+    gen,
+  }))();

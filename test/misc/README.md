@@ -30,5 +30,12 @@ the oracle for byte-for-byte keygen / sign / verify comparison (a few hundred ke
 `unpack12Checked`), and the fused FIPS 203 `Compress_d`/`Decompress_d` + `ByteEncode_d`/
 `ByteDecode_d` coders (`d = 1, 4, 5, 10, 11`) in `src/ml-kem.ts`. It independently derives and
 asserts the FIPS 203 Appendix A `zetas` table, exhaustively verifies the Barrett canonicalizer
-and `Compress_d`/`Decompress_d` formulas, and self-checks every generated function against
-reference FIPS 203 Algorithms 9/10 and bit-by-bit encoding. Run it with `--check` or `--write`.
+and `Compress_d`/`Decompress_d` formulas, self-checks every generated function against
+reference FIPS 203 Algorithms 9/10 and bit-by-bit encoding, and proves the lazy Montgomery
+interval bounds via static interval analysis and per-step int32 wrap-around checks. Run it with
+`--check` or `--write`.
+
+`reference-mlkem.ts` and `reference-slhdsa.ts` are `src/ml-kem.ts` and `src/slh-dsa.ts` from
+before their optimized rewrites, unchanged apart from import paths. `test/ml-kem.test.ts` and
+`test/slh-dsa.test.ts` use them as byte-for-byte differential oracles. Do not optimize them or
+sync them with `src`.
