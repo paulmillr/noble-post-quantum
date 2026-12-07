@@ -81,7 +81,13 @@ function attempt<T>(fn: () => T): { ok: true; value: T } | { ok: false } {
   }
 }
 
-function supportsNativeAkp(alg: string, seedLen: number, keygen: (s: Uint8Array) => any): boolean {
+// withContext: also require sign() context support (Bun 1.4 has ML-DSA but rejects context).
+function supportsNativeAkp(
+  alg: string,
+  seedLen: number,
+  keygen: (s: Uint8Array) => any,
+  withContext = false
+): boolean {
   const nc = nodeCrypto as any;
   if (typeof nc.createPrivateKey !== 'function') return false;
   if (
@@ -93,10 +99,11 @@ function supportsNativeAkp(alg: string, seedLen: number, keygen: (s: Uint8Array)
     const seed = new Uint8Array(seedLen).fill(7);
     const keys = keygen(seed);
     const priv = alg.startsWith('SLH-DSA') ? keys.secretKey : seed;
-    nc.createPrivateKey({
+    const key = nc.createPrivateKey({
       format: 'jwk',
       key: { kty: 'AKP', alg, pub: b64(keys.publicKey), priv: b64(priv) },
     });
+    if (withContext) nc.sign(null, Uint8Array.of(1), { key, context: Uint8Array.of(2) });
     return true;
   } catch {
     return false;
@@ -227,6 +234,7 @@ describe('property', () => {
       { name: 'ML-DSA-87', impl: ml_dsa87, cTilde: 64, k: 8, omega: 75 },
     ] as const;
     const hasNative = supportsNativeAkp('ML-DSA-44', 32, (s) => ml_dsa44.keygen(s));
+    const hasNativeCtx = supportsNativeAkp('ML-DSA-44', 32, (s) => ml_dsa44.keygen(s), true);
 
     fc.assert(
       fc.property(
@@ -317,7 +325,7 @@ describe('property', () => {
           if (mutMode >= 3) eql(nobleBad, false, `${spec.name}: malformed hint encoding must fail`);
 
           // Node 24+ native ML-DSA differential oracle
-          if (hasNative) {
+          if (hasNative && (context.length === 0 || hasNativeCtx)) {
             const nKey = nativePrivate(spec.name, keys.publicKey, seed);
             const nPub = nativePublic(spec.name, keys.publicKey);
             const nOpts = context.length > 0 ? { key: nPub, context } : nPub;
@@ -352,6 +360,12 @@ describe('property', () => {
     const hasNative = supportsNativeAkp('SLH-DSA-SHA2-128f', 48, (s) =>
       slh_dsa_sha2_128f.keygen(s)
     );
+    const hasNativeCtx = supportsNativeAkp(
+      'SLH-DSA-SHA2-128f',
+      48,
+      (s) => slh_dsa_sha2_128f.keygen(s),
+      true
+    );
 
     fc.assert(
       fc.property(
@@ -384,7 +398,7 @@ describe('property', () => {
           const nobleBad = spec.impl.verify(badSig, msg, keys.publicKey, { context });
           eql(nobleBad, false);
 
-          if (hasNative) {
+          if (hasNative && (context.length === 0 || hasNativeCtx)) {
             const nKey = nativePrivate(spec.name, keys.publicKey, keys.secretKey);
             const nPub = nativePublic(spec.name, keys.publicKey);
             const nOpts = context.length > 0 ? { key: nPub, context } : nPub;
