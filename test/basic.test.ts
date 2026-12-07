@@ -8,6 +8,7 @@ import {
   shake128_32,
   shake256,
 } from '@noble/hashes/sha3.js';
+import { sha512 } from '@noble/hashes/sha2.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { deepStrictEqual as eql, notDeepStrictEqual, throws } from 'node:assert';
@@ -645,6 +646,19 @@ describe('Basic', () => {
       // The strength bound still applies on its own: SHAKE128 at its OID length is
       // 128-bit collision strength, which is not enough for ML-DSA-87.
       throws(() => ml_dsa87.prehash(wide(shake128, 32)));
+    });
+
+    it('pre-hash rejects an OID outside the NIST hash arc', () => {
+      // A strong digest with an OID FIPS 204/205 does not define must still be refused: the OID
+      // is signed into M', so a non-NIST one yields signatures no conformant verifier accepts.
+      // sha512 is used so the strength and XOF-length checks cannot be what rejects it.
+      const oid = Uint8Array.from(sha512.oid!);
+      oid[2] ^= 1; // leave the DER length intact, move off 2.16.840.1.101.3.4.2
+      const foreign = Object.assign((m: Uint8Array) => sha512(m), sha512, { oid });
+      for (const algorithm of [ml_dsa44, slh_dsa_sha2_128f])
+        throws(() => algorithm.prehash(foreign), /expected NIST hash/);
+      // Control: the genuine sha512 descriptor is accepted.
+      for (const algorithm of [ml_dsa44, slh_dsa_sha2_128f]) algorithm.prehash(sha512);
     });
 
     it('prehash checks the actual digest length before signing or verifying', () => {

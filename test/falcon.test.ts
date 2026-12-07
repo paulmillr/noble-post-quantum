@@ -556,6 +556,45 @@ describe('Falcon', () => {
       deepStrictEqual(subarrayCalls > 0, true);
     }
   });
+  it('attached/open names the decoder check that rejected a malformed container', () => {
+    // open() folds every decode failure into 'invalid signature', so these inputs would be
+    // rejected even if the check under test were gone (a later codec step or the norm check
+    // would catch them instead). Pinning `cause` makes each assertion depend on its own check.
+    const scheme = falcon.falcon512;
+    const { publicKey } = scheme.keygen(new Uint8Array(48).fill(1));
+    const openCause = (sig: Uint8Array) => {
+      try {
+        scheme.attached.open(sig, publicKey);
+      } catch (error) {
+        deepStrictEqual((error as Error).message, 'invalid signature');
+        return ((error as Error).cause as Error | undefined)?.message;
+      }
+      throw new Error('attached.open accepted a malformed signature');
+    };
+    // Compressed s2 for n=512: coefficient 0 is "-0" (sign=1, low=0, terminator), all others
+    // are +0. FIPS 206 comp_decode step 9 rejects -0: accepting it gives a second encoding of
+    // the same s2, i.e. signature malleability.
+    const bits: number[] = [];
+    for (let i = 0; i < 512; i++) bits.push(i === 0 ? 1 : 0, 0, 0, 0, 0, 0, 0, 0, 1);
+    const s2 = new Uint8Array(bits.length / 8);
+    for (let i = 0; i < bits.length; i++) s2[i >> 3] |= bits[i] << (7 - (i & 7));
+    const payloadLen = 1 + s2.length;
+    const negZero = concatBytes(
+      new Uint8Array([payloadLen >> 8, payloadLen & 0xff]),
+      new Uint8Array(40),
+      new Uint8Array([0x29]),
+      s2
+    );
+    deepStrictEqual(openCause(negZero), 'negative zero encoding');
+    // Length header claims a payload longer than the whole container: the implied message
+    // length is negative and must be refused before any byte is read at that offset.
+    const tooLong = concatBytes(
+      new Uint8Array([0xff, 0xff]),
+      new Uint8Array(40),
+      Uint8Array.of(0x29, 0)
+    );
+    deepStrictEqual(openCause(tooLong), 'signature coder: wrong msg length');
+  });
   it('compressed signatures reject over-limit unary values immediately', () => {
     const scheme = falcon.falcon512;
     const { publicKey } = scheme.keygen(new Uint8Array(48).fill(1));
@@ -644,8 +683,22 @@ describe('Falcon', () => {
         // rejected instead of opening to the same message.
         const seal = padded.attached.seal(msg, secretKey, { random: rnd });
         deepStrictEqual(padded.attached.open(seal, publicKey), msg);
-        for (let cut = 1; cut <= 5; cut++)
-          throws(() => padded.attached.open(seal.subarray(0, seal.length - cut), publicKey));
+        for (let cut = 1; cut <= 5; cut++) {
+          // open() reports every failure as 'invalid signature', so pin the reason via `cause`:
+          // once the cut passes the message it must hit the container-length check, not some
+          // later codec error. Shorter cuts only change the message and fail verification.
+          let caught: (Error & { cause?: Error }) | undefined;
+          try {
+            padded.attached.open(seal.subarray(0, seal.length - cut), publicKey);
+          } catch (error) {
+            caught = error as Error & { cause?: Error };
+          }
+          deepStrictEqual(caught?.message, 'invalid signature');
+          deepStrictEqual(
+            caught?.cause?.message,
+            cut > msg.length ? 'signature coder: wrong length' : undefined
+          );
+        }
         for (const extra of [1, 5])
           throws(() => padded.attached.open(concatBytes(seal, new Uint8Array(extra)), publicKey));
         // Control: the unpadded variant rejects the same zero-append, and always has.

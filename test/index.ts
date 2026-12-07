@@ -5,6 +5,7 @@ import './falcon.test.ts';
 import './hybrid.test.ts';
 import './ml-dsa.test.ts';
 import './ml-kem.test.ts';
+import './property.test.ts';
 import './slh-dsa.test.ts';
 import './webcrypto.test.ts';
 import './wycheproof.test.ts';
