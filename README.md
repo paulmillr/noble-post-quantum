@@ -178,6 +178,14 @@ wrappers reject it: `sign` formats `M'` before the 64-byte check so it could nev
 accept a µ, and `verify` did not forward it, returning `false` for a valid
 external-mu signature.
 
+> **Note on FIPS 204 §3.6.4 (No Floating-Point Arithmetic):** In JavaScript, all `number` values
+> are IEEE 754 binary64 floats with fixed round-to-nearest-even semantics. For performance, our
+> ML-DSA NTT and matrix-vector kernels use `float64` reciprocal quotient estimates and exact-integer
+> `Float64Array` accumulators (bounded well below `2^53`), paired with exact 32-bit `Math.imul`
+> reductions and verified interval bounds (`test/misc/unrolled-mldsa.js`). Outputs match FIPS 204
+> ACVP vectors bit-for-bit, though this deviates from the literal "no floating-point arithmetic"
+> clause in FIPS 204 §3.6.4 for strict conformance audits.
+
 ### SLH-DSA / SPHINCS+ signatures
 
 ```ts
@@ -293,9 +301,10 @@ This pure JavaScript implementation does not claim constant-time execution. Java
 JIT compilers, garbage collection, floating-point operations and `bigint` arithmetic do not offer
 the execution guarantees needed for a formal constant-time claim.
 
-- ML-DSA signing uses rejection loops, early-exit norm checks and conditional arithmetic whose
-  execution depends on secret-key and per-signature state. Fresh randomized signing is the default,
-  but it does not turn the implementation into a constant-time one.
+- ML-DSA signing uses rejection loops, early-exit norm checks, floating-point reciprocal
+  reductions and conditional arithmetic whose execution depends on secret-key and per-signature
+  state. Fresh randomized signing is the default, but it does not turn the implementation into a
+  constant-time one.
 - Falcon signing uses data-dependent Gaussian and rejection sampling, floating-point operations,
   and `bigint` paths. Its timing and microarchitectural side-channel posture is materially weaker
   than a hardened native implementation. Deterministic or repeated signing randomness can make

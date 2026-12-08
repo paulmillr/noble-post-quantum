@@ -144,6 +144,14 @@ export const PARAMS: Record<string, DSAParam> = /* @__PURE__ */ (() =>
 
 // Precomputed centered NTT twiddle factors `zeta^BitRev8(i) mod± q` and their float64 reciprocals
 // `zeta / q`. Kept in a pure IIFE so PARAMS-only bundles can tree-shake all NTT tables.
+//
+// FIPS 204 §3.6.4 ("No Floating-Point Arithmetic"): in JS every `number` is an IEEE 754 binary64
+// float with fixed round-to-nearest-even semantics. For performance (~15–30% faster than pure
+// 32-bit split-word Montgomery/Solinas in JS), the NTT and matrix-vector hot paths use float64
+// reciprocal quotient estimates (`z / Q`, `1 / Q`) paired with exact 32-bit `Math.imul` reductions
+// (so a ±1 quotient estimate only shifts the lazy representative by ±Q, staying congruent mod Q
+// within the headroom verified by `test/misc/unrolled-mldsa.js`), plus exact-integer `Float64Array`
+// accumulators (`<= 63*Q^2 < 2^53`). Keep this deviation in mind for strict §3.6.4 audits.
 const NTT_TABLES = /* @__PURE__ */ (() => {
   const pows = new Int32Array(N);
   pows[0] = 1;
