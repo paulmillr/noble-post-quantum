@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import * as falcon from '../src/falcon.ts';
+import * as refFalcon from './misc/reference-falcon.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1192,6 +1193,60 @@ describe('Falcon', () => {
     };
     deepStrictEqual(BrokenSig.decode(BrokenSig.encode(SIG)), SIG);
     deepStrictEqual(falcon.falcon512.verify(BrokenSig.encode(SIG), MSG, PK), true);
+  });
+  it('mutating __tests.COMPLEX_ROOTS does not affect runtime FFT/signing', () => {
+    const seed = new Uint8Array(48).fill(9);
+    const msg = new Uint8Array([1, 2, 3, 4]);
+    const { secretKey, publicKey } = falcon.falcon512.keygen(seed);
+    const baseline = falcon.falcon512.sign(msg, secretKey, { extraEntropy: false });
+    const exported = falcon.__tests.COMPLEX_ROOTS;
+    const saved = exported.slice();
+    try {
+      exported[4] *= 1.001;
+      const sigPerturbed = falcon.falcon512.sign(msg, secretKey, { extraEntropy: false });
+      deepStrictEqual(sigPerturbed, baseline);
+      deepStrictEqual(falcon.falcon512.verify(sigPerturbed, msg, publicKey), true);
+      exported.fill(0);
+      const sigZeroed = falcon.falcon512.sign(msg, secretKey, { extraEntropy: false });
+      deepStrictEqual(sigZeroed, baseline);
+      deepStrictEqual(falcon.falcon512.verify(sigZeroed, msg, publicKey), true);
+    } finally {
+      exported.set(saved);
+    }
+  });
+  it('matches reference-falcon byte-for-byte', () => {
+    const cases = [
+      ['falcon512', falcon.falcon512, refFalcon.falcon512, 8],
+      ['falcon512padded', falcon.falcon512padded, refFalcon.falcon512padded, 4],
+      ['falcon1024', falcon.falcon1024, refFalcon.falcon1024, 4],
+      ['falcon1024padded', falcon.falcon1024padded, refFalcon.falcon1024padded, 2],
+    ] as const;
+    for (const [name, cur, ref, count] of cases) {
+      for (let i = 0; i < count; i++) {
+        const seed = shake256(new TextEncoder().encode(`diff-${name}-key-${i}`), { dkLen: 48 });
+        const msg = shake256(new TextEncoder().encode(`diff-${name}-msg-${i}`), {
+          dkLen: 17 + i * 7,
+        });
+        const ent = shake256(new TextEncoder().encode(`diff-${name}-ent-${i}`), { dkLen: 48 });
+        const kCur = cur.keygen(seed);
+        const kRef = ref.keygen(seed);
+        deepStrictEqual(kCur.secretKey, kRef.secretKey);
+        deepStrictEqual(kCur.publicKey, kRef.publicKey);
+        deepStrictEqual(cur.getPublicKey(kCur.secretKey), kRef.publicKey);
+        for (const opts of [{ extraEntropy: false as const }, { extraEntropy: ent }]) {
+          const sCur = cur.sign(msg, kCur.secretKey, opts);
+          const sRef = ref.sign(msg, kRef.secretKey, opts);
+          deepStrictEqual(sCur, sRef);
+          deepStrictEqual(cur.verify(sCur, msg, kCur.publicKey), true);
+          deepStrictEqual(ref.verify(sCur, msg, kRef.publicKey), true);
+          const aCur = cur.attached.seal(msg, kCur.secretKey, opts);
+          const aRef = ref.attached.seal(msg, kRef.secretKey, opts);
+          deepStrictEqual(aCur, aRef);
+          deepStrictEqual(cur.attached.open(aCur, kCur.publicKey), msg);
+          deepStrictEqual(ref.attached.open(aCur, kRef.publicKey), msg);
+        }
+      }
+    }
   });
 });
 

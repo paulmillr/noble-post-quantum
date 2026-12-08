@@ -35,7 +35,14 @@ reference FIPS 203 Algorithms 9/10 and bit-by-bit encoding, and proves the lazy 
 interval bounds via static interval analysis and per-step int32 wrap-around checks. Run it with
 `--check` or `--write`.
 
-`reference-mlkem.ts` and `reference-slhdsa.ts` are `src/ml-kem.ts` and `src/slh-dsa.ts` from
-before their optimized rewrites, unchanged apart from import paths. `test/ml-kem.test.ts` and
-`test/slh-dsa.test.ts` use them as byte-for-byte differential oracles. Do not optimize them or
-sync them with `src`.
+`unrolled-falcon.js` generates the compact looped Mont16 Radix-4(+2) NTT / INTT (`nttForward`,
+`nttInverse` for `q = 12289`) and the NTRU basis-check NTT (`checkNTTForward` for `q = 18433`)
+in `src/falcon.ts`. It independently derives and asserts the bit-reversed root tables for both
+`N = 512` and `N = 1024`, exhaustively verifies both Barrett reducers, self-checks every generated
+function against textbook NTT/INTT, and proves the lazy Montgomery interval bounds via static
+interval analysis. Run it with `--check` or `--write`.
+
+`reference-mlkem.ts`, `reference-slhdsa.ts`, and `reference-falcon.ts` are `src/ml-kem.ts`,
+`src/slh-dsa.ts`, and `src/falcon.ts` from before their optimized rewrites, unchanged apart from
+import paths. `test/ml-kem.test.ts`, `test/slh-dsa.test.ts`, and `test/falcon.test.ts` use them
+as byte-for-byte differential oracles. Do not optimize them or sync them with `src`.

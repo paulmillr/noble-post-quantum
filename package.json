@@ -27,10 +27,10 @@
     "check": "jsbt-check",
     "build:clean": "rm *.{js,d.ts} 2> /dev/null",
     "format": "prettier --write 'src/**/*.{js,ts}' 'test/**/*.{js,ts,mjs}'",
-    "test": "node test/misc/unrolled-mldsa.js --check && node test/misc/unrolled-mlkem.js --check && node --no-warnings test/index.ts",
+    "test": "node test/misc/unrolled-mldsa.js --check && node test/misc/unrolled-mlkem.js --check && node test/misc/unrolled-falcon.js --check && node --no-warnings test/index.ts",
     "test:bun": "bun test/index.ts",
     "test:deno": "deno --allow-env --allow-read test/index.ts",
-    "test:slow": "node test/misc/unrolled-mldsa.js --check && node test/misc/unrolled-mlkem.js --check && SLOW_TESTS=1 node test/index.ts"
+    "test:slow": "node test/misc/unrolled-mldsa.js --check && node test/misc/unrolled-mlkem.js --check && node test/misc/unrolled-falcon.js --check && SLOW_TESTS=1 node test/index.ts"
   },
   "exports": {
     ".": "./index.js",
