@@ -40,7 +40,8 @@ interval bounds via static interval analysis and per-step int32 wrap-around chec
 in `src/falcon.ts`. It independently derives and asserts the bit-reversed root tables for both
 `N = 512` and `N = 1024`, exhaustively verifies both Barrett reducers, self-checks every generated
 function against textbook NTT/INTT, and proves the lazy Montgomery interval bounds via static
-interval analysis. Run it with `--check` or `--write`.
+interval analysis. It also pins the range in which the `q = 12289` Barrett reducer is exactly
+centered and proves the verification norm stays inside it. Run it with `--check` or `--write`.
 
 `reference-mlkem.ts`, `reference-slhdsa.ts`, and `reference-falcon.ts` are `src/ml-kem.ts`,
 `src/slh-dsa.ts`, and `src/falcon.ts` from before their optimized rewrites, unchanged apart from

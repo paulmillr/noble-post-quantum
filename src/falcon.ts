@@ -1310,6 +1310,36 @@ function mergeFFTf(
 
 const ffldlTreeSize = (logn: number): number => (logn + 1) << logn;
 
+// Algorithm 8: LDL*(G) on flat [re..., im...] halves of length hn each:
+// l10 = conj(g01 / g00) and d11 = g11 - |g01|^2 / g00. g00 and g11 are self-adjoint, so only
+// their real halves enter the arithmetic and d11 keeps g11's imaginary half. The Gram inputs are
+// read-only: buildLDLTree() aliases g00 and g11 for both children of a node.
+function ldlFlat(
+  l10: Float64Array,
+  l10Off: number,
+  d11: Float64Array,
+  d11Off: number,
+  g00: Float64Array,
+  g00Off: number,
+  g01: Float64Array,
+  g01Off: number,
+  g11: Float64Array,
+  g11Off: number,
+  hn: number
+): void {
+  for (let i = 0; i < hn; i++) {
+    const invG00 = 1.0 / g00[g00Off + i];
+    const g01Re = g01[g01Off + i];
+    const g01Im = g01[g01Off + i + hn];
+    const muRe = g01Re * invG00;
+    const muIm = g01Im * invG00;
+    d11[d11Off + i] = g11[g11Off + i] - (muRe * g01Re + muIm * g01Im);
+    d11[d11Off + i + hn] = g11[g11Off + i + hn];
+    l10[l10Off + i] = muRe;
+    l10[l10Off + i + hn] = -muIm;
+  }
+}
+
 // Precompute the flat LDL* tree T for basis B in FFT form and validate every leaf sigma'.
 function buildLDLTree(
   lognTop: number,
@@ -1368,17 +1398,7 @@ function buildLDLTree(
       const n = 1 << logn;
       const hn = n >> 1;
       const d11Off = tmpOff;
-      for (let i = 0; i < hn; i++) {
-        const invG00 = 1.0 / g00Buf[g00Off + i];
-        const g01Re = g01Buf[g01Off + i];
-        const g01Im = g01Buf[g01Off + i + hn];
-        const muRe = g01Re * invG00;
-        const muIm = g01Im * invG00;
-        tmp[d11Off + i] = g11Buf[g11Off + i] - (muRe * g01Re + muIm * g01Im);
-        tmp[d11Off + i + hn] = g11Buf[g11Off + i + hn];
-        tree[tOff + i] = muRe;
-        tree[tOff + i + hn] = -muIm;
-      }
+      ldlFlat(tree, tOff, tmp, d11Off, g00Buf, g00Off, g01Buf, g01Off, g11Buf, g11Off, hn);
       const d00_0 = tmpOff + n;
       const d00_1 = d00_0 + hn;
       const d11_0 = d00_1 + hn;
@@ -2967,6 +2987,8 @@ function genFalcon(opts: FalconOpts): Falcon {
     let sq = 0 >>> 0;
     let ng = 0 >>> 0;
     for (let i = 0; i < N; i++) {
+      // The norm needs the exactly centered residue in [-6144, 6144]. barrettQ() only returns it
+      // for |v| <= 30721; test/misc/unrolled-falcon.js proves |s1[i]| + q - 1 stays below that.
       const z1 = barrettQ((s1[i] - h[i]) | 0);
       sq = (sq + (Math.imul(z1, z1) >>> 0)) >>> 0;
       ng |= sq;
@@ -3300,24 +3322,13 @@ export const __tests: any = /* @__PURE__ */ (() =>
         return f;
       },
     }),
-    ldlFFT: (
-      logn: number,
-      g00t: { re: number; im: number }[],
-      g01t: { re: number; im: number }[],
-      g11t: { re: number; im: number }[]
-    ) => {
-      const hn = 1 << (logn - 1);
-      const g00 = g00t.slice();
-      const g01 = g01t.slice();
-      const g11 = g11t.slice();
-      for (let i = 0; i < hn; i++) {
-        const inv = 1.0 / g00[i].re;
-        const muRe = g01[i].re * inv;
-        const muIm = g01[i].im * inv;
-        g11[i] = { re: g11[i].re - (muRe * g01[i].re + muIm * g01[i].im), im: g11[i].im };
-        g01[i] = { re: muRe, im: -muIm };
-      }
-      return { g00, g01, g11 };
+    // Runs the production LDL* kernel used by buildLDLTree() on flat [re..., im...] polynomials.
+    ldlFFT: (logn: number, g00: Float64Array, g01: Float64Array, g11: Float64Array) => {
+      const n = 1 << logn;
+      const l10 = new Float64Array(n);
+      const d11 = new Float64Array(n);
+      ldlFlat(l10, 0, d11, 0, g00, 0, g01, 0, g11, 0, n >> 1);
+      return { l10, d11 };
     },
     falcon512: (falcon512 as any).__test,
     falcon512padded: (falcon512padded as any).__test,

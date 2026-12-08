@@ -214,30 +214,19 @@ describe('Falcon', () => {
     deepStrictEqual(floatPoly.from(x), new Float64Array(o));
   });
   it('LDL preserves Gram matrix inputs', () => {
-    const g00 = [
-      { re: 4, im: 0 },
-      { re: 5, im: 0 },
-    ];
-    const g01 = [
-      { re: 2, im: 1 },
-      { re: -1, im: 2 },
-    ];
-    const g11 = [
-      { re: 9, im: 0 },
-      { re: 8, im: 0 },
-    ];
-    const inputs = [g00, g01, g11].map((poly) => poly.map((v) => ({ ...v })));
+    // Flat [re..., im...] layout, driven through the kernel that builds the signing LDL* tree.
+    // g00 = [4, 5], g01 = [2 + i, -1 + 2i], g11 = [9, 8].
+    const g00 = Float64Array.of(4, 5, 0, 0);
+    const g01 = Float64Array.of(2, -1, 1, 2);
+    const g11 = Float64Array.of(9, 8, 0, 0);
+    const inputs = [g00, g01, g11].map((poly) => poly.slice());
     deepStrictEqual(falcon.__tests.ldlFFT(2, g00, g01, g11), {
-      g00: inputs[0],
-      g01: [
-        { re: 0.5, im: -0.25 },
-        { re: -0.2, im: -0.4 },
-      ],
-      g11: [
-        { re: 7.75, im: 0 },
-        { re: 7, im: 0 },
-      ],
+      // l10 = conj(g01 / g00) = [0.5 - 0.25i, -0.2 - 0.4i]
+      l10: Float64Array.of(0.5, -0.2, -0.25, -0.4),
+      // d11 = g11 - |g01|^2 / g00 = [7.75, 7]
+      d11: Float64Array.of(7.75, 7, 0, 0),
     });
+    // The tree builder reuses one Gram buffer for both children, so the kernel must not write it.
     deepStrictEqual([g00, g01, g11], inputs);
   });
 
@@ -1148,6 +1137,27 @@ describe('Falcon', () => {
       throws(() => detached.sign(msg, badBasis, { random }), RangeError);
       throws(() => detached.sign(msg, badBasis, { random }), /invalid NTRU basis/);
       throws(() => detached.attached.seal(msg, badBasis, { random }), /invalid NTRU basis/);
+
+      // An exact NTRU basis (f*G - g*F = q, every coefficient in range) that is not short:
+      // f, g, F live in the 16-coefficient subring Z[x^(n/16)], so the Gram-Schmidt norms are
+      // far outside [sigma / sigma_max, sigma / sigma_min]. Decoding, the public key and the
+      // exact basis check all pass; the LDL* tree must reject it before any sample is drawn.
+      const sparse = (coeffs) => {
+        const poly = new Int8Array(n);
+        for (let i = 0; i < coeffs.length; i++) poly[i * (n / 16)] = coeffs[i];
+        return poly;
+      };
+      const notShort = privateKeyCoder.encode([
+        sparse([-6, -11, 12, 9, 15, -15, -7, -9, 9, -13, 8, 5, -10, 14, 9, 15]),
+        sparse([14, 14, -6, 0, -12, 8, -8, 3, -7, -10, -9, -12, 8, -15, -13, -3]),
+        sparse([-27, 47, -55, -69, 32, -9, -24, -49, -28, 36, 0, 16, -60, -10, -10, 43]),
+      ]);
+      deepStrictEqual(detached.getPublicKey(notShort).length, detached.lengths.publicKey);
+      const sigmaRange = (e) =>
+        e instanceof RangeError && /invalid secretKey: sampler sigma out of range/.test(e.message);
+      throws(() => detached.sign(msg, notShort, { random }), sigmaRange);
+      throws(() => detached.sign(msg, notShort, { extraEntropy: false }), sigmaRange);
+      throws(() => detached.attached.seal(msg, notShort, { random }), sigmaRange);
     }
   });
   it('falcon-sign interop', () => {

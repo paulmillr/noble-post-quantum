@@ -17,6 +17,10 @@ const Q_HALF = (Q - 1) >> 1; // 6144
 const ROOT = 7; // primitive 2048th root of unity mod 12289
 const QINV = -12287; // q * QINV === 1 (mod 2^16)
 const BARRETT_Q = 5461; // round(2^26 / 12289)
+// Largest |v| for which the Barrett reducer returns the exactly centered residue in
+// [-Q_HALF, Q_HALF]. Beyond it the result is only congruent (and within Q_HALF + 32), which is
+// fine for lazy NTT lanes but not for the verification norm in verifyRaw().
+const BARRETT_Q_EXACT = 30721;
 
 // Falcon NTRU basis-check modulus q_chk = 18433 = 9 * 2048 + 1.
 const CHECK_Q = 18433;
@@ -99,16 +103,19 @@ function refINTT(aIn, n, q, zetas, scale) {
 
 function verifyBarrett() {
   const modQ = (x) => ((x % Q) + Q) % Q;
+  let firstInexact = Infinity;
   for (let v = -300000; v <= 300000; v++) {
     const q = (Math.imul(v, BARRETT_Q) + 33554432) >> 26;
     const r = (v - Math.imul(q, Q)) | 0;
     assert.ok(Math.abs(r) <= Q_HALF + 32, `Barrett Q range failed at v=${v}: r=${r}`);
+    if (r !== cmod(v, Q)) firstInexact = Math.min(firstInexact, Math.abs(v));
     assert.equal(modQ(r), modQ(v), `Barrett Q mod failed at v=${v}`);
     // Canonicalizer into [0, Q)
     let c = r + ((r >> 31) & Q);
     c -= Q & ~((c - Q) >> 31);
     assert.equal(c, modQ(v), `Canonicalizer Q failed at v=${v}: c=${c}`);
   }
+  assert.equal(firstInexact - 1, BARRETT_Q_EXACT, 'Barrett Q exact-centering range changed');
   const modC = (x) => ((x % CHECK_Q) + CHECK_Q) % CHECK_Q;
   for (let v = -250000; v <= 250000; v++) {
     const q = (Math.imul(v, BARRETT_CHECK) + 33554432) >> 26;
@@ -446,6 +453,19 @@ function generateNTT() {
     assert.ok(inv.peakProd < INT32, `nttInverse(${n}): product ${inv.peakProd} >= 2^31`);
     assert.ok(inv.peakSub < INT32, `nttInverse(${n}): mont sub ${inv.peakSub} >= 2^31`);
     assert.ok(inv.out < 12000, `nttInverse(${n}): output ${inv.out} >= 12000`);
+
+    // verifyRaw(): s1 = nttInverse(mont16Q(nttForward(s2) * barrettQ(nttForward(h)))), then the
+    // norm uses barrettQ(s1[i] - c[i]) with c[i] in [0, Q). Prove the pointwise product fits
+    // int32, its Montgomery reduction is a covered nttInverse input, and the final Barrett input
+    // stays inside the exact-centering range, so the norm sees residues in [-Q_HALF, Q_HALF].
+    const mulMax = fwd.out * (Q_HALF + 32);
+    assert.ok(mulMax < INT32, `verifyRaw(${n}): pointwise product ${mulMax} >= 2^31`);
+    const invIn = Math.floor((mulMax + 32768 * Q) / 65536);
+    assert.ok(invIn <= 20000, `verifyRaw(${n}): nttInverse input ${invIn} > 20000`);
+    assert.ok(
+      inv.out + Q - 1 <= BARRETT_Q_EXACT,
+      `verifyRaw(${n}): Barrett input ${inv.out + Q - 1} leaves the exact-centering range`
+    );
 
     // Prove checkNTTForward for SPoly inputs |a| <= 127.
     const chk = analyze(
