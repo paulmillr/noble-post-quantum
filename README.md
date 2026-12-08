@@ -358,7 +358,7 @@ Benchmarks on Apple M5 **(operations/sec, higher is better)**:
 | ML-DSA-87         | 3500   | 1511    | 3651         | 2592B    | 4627B         |
 | SLH-DSA-SHA2-192f | 885    | 30      | 531          | 48B      | 35664B        |
 | SLH-DSA-SHA2-256f | 333    | 14      | 475          | 64B      | 49856B        |
-| Falcon1024        | 5      | 360     | 1914         | 1793B    | 1280B         |
+| Falcon1024        | 55     | 1730    | 26329        | 1793B    | 1280B         |
 
 SLH-DSA, **operations/sec**:
 
