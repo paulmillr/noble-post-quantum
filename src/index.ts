@@ -15,6 +15,9 @@ import {
   slh_dsa_shake_256f, slh_dsa_shake_256s,
 } from '@noble/post-quantum/slh-dsa.js';
 import {
+  shrincs, shrincs_b, shrincs_l, shrincs_b32,
+} from '@noble/post-quantum/shrincs.js';
+import {
   falcon512, falcon512padded, falcon1024, falcon1024padded,
 } from '@noble/post-quantum/falcon.js';
 import {

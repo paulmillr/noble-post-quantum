@@ -8,6 +8,7 @@
     "./hybrid.js": "./src/hybrid.ts",
     "./ml-dsa.js": "./src/ml-dsa.ts",
     "./ml-kem.js": "./src/ml-kem.ts",
+    "./shrincs.js": "./src/shrincs.ts",
     "./slh-dsa.js": "./src/slh-dsa.ts",
     "./utils.js": "./src/utils.ts",
     "./webcrypto.js": "./src/webcrypto.ts"

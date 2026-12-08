@@ -39,6 +39,7 @@
     "./hybrid.js": "./hybrid.js",
     "./ml-dsa.js": "./ml-dsa.js",
     "./ml-kem.js": "./ml-kem.js",
+    "./shrincs.js": "./shrincs.js",
     "./slh-dsa.js": "./slh-dsa.js",
     "./utils.js": "./utils.js",
     "./webcrypto.js": "./webcrypto.js"
