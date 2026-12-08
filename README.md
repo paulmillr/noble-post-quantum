@@ -13,7 +13,7 @@ Auditable & minimal JS implementation of post-quantum public-key cryptography.
 - 🍡 Hybrid algorithms (combining classic & post-quantum)
 
 > [!IMPORTANT]
-> NIST published draft [IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2024/NIST.IR.8547.ipd.pdf),
+> NIST published [IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2024/NIST.IR.8547.ipd.pdf),
 > which proposes prohibiting classical cryptography (RSA, DSA, ECDSA, ECDH) after 2035.
 > Australia's ASD does the same [after 2030](https://www.cyber.gov.au/resources-business-and-government/essential-cyber-security/ism/cyber-security-guidelines/guidelines-cryptography).
 > Take this into account when designing new cryptographic systems.
@@ -39,8 +39,6 @@ Auditable & minimal JS implementation of post-quantum public-key cryptography.
 ## Usage
 
 > `npm install @noble/post-quantum`
-
-> `deno add jsr:@noble/post-quantum`
 
 We support all major platforms and runtimes.
 For React Native, you may need a
@@ -80,7 +78,6 @@ import {
 - [SLH-DSA / SPHINCS+](#slh-dsa--sphincs-signatures)
 - [Falcon](#falcon-signatures)
 - [hybrid: X-Wing, KitchenSink and others](#hybrid-x-wing-kitchensink-and-others)
-- [What should I use?](#what-should-i-use)
 - [Security](#security)
 - [Contributing & testing](#contributing--testing)
 - [Speed](#speed)
@@ -112,16 +109,10 @@ Can be used as follows:
   Now, both Alice and Bob have same sharedSecret key
   without exchanging in plainText: aliceShared == bobShared.
 
-There are some concerns with regards to security: see
-[djb blog](https://blog.cr.yp.to/20231003-countcorrectly.html) and
-[mailing list](https://groups.google.com/a/list.nist.gov/g/pqc-forum/c/W2VOzy0wz_E).
-Old, incompatible version (Kyber) is not provided. Open an issue if you need it.
-
-> [!WARNING]
-> Unlike ECDH, KEM doesn't verify whether it was "Bob" who've sent the ciphertext.
-> Instead of throwing an error when the ciphertext is encrypted by a different pubkey,
-> `decapsulate` will simply return a different shared secret.
-> ML-KEM is also probabilistic and relies on quality of CSPRNG.
+Unlike ECDH, KEM doesn't verify whether it was "Bob" who've sent the ciphertext.
+Instead of throwing an error when the ciphertext is encrypted by a different pubkey,
+`decapsulate` will simply return a different shared secret.
+ML-KEM is also probabilistic and relies on quality of CSPRNG.
 
 #### webcrypto: friendly wrapper
 
@@ -236,38 +227,18 @@ const isValid3 = falcon512.verify(sig3, msg3, keys3.publicKey);
 
 Lattice-based digital signature algorithm, submitted to NIST PQC Round 3 ([website](https://falcon-sign.info/), [Round 3 submissions](https://csrc.nist.gov/projects/post-quantum-cryptography/post-quantum-cryptography-standardization/round-3-submissions)).
 
-> [!WARNING]
-> This is Falcon Round 3, not FN-DSA. FN-DSA is not final yet.
-> FN-DSA (FIPS-206) would most likely be backwards-incompatible with Falcon.
-> The implementation passes the published Round 3 KATs.
+This is Falcon Round 3, not FN-DSA. FN-DSA is not final yet.
 
 - `falcon512`, `falcon1024`: variable-length detached signatures
 - `falcon512padded`, `falcon1024padded`: fixed-length detached signatures
 - `attached.seal(...)` / `attached.open(...)`: attached-signature API for Round 3 vectors and interop
 
-> [!WARNING]
-> Falcon signing is randomized by design. Leave signing options unset in production so every
-> signature receives a fresh 40-byte public nonce and a fresh 48-byte sampler seed from the system
-> CSPRNG.
->
-> - `extraEntropy: false` makes signing deterministic. `falcon512` and `falcon1024` follow
->   [Deterministic Falcon](https://github.com/algorand/falcon/blob/main/falcon-det.pdf): the nonce
->   is its fixed salt and the sampler is seeded with SHAKE256(logn || secretKey || message). The
->   result is the "salted" form of an `algorand/falcon` deterministic signature and is tested
->   against its KATs. The padded variants have no upstream equivalent and use the hedged derivation
->   below with no entropy.
-> - A 48-byte `extraEntropy` value is hedged: the nonce and sampler seed are derived with SHAKE256
->   from the secret key, the message and the value, which does not replace them. Reusing a value
->   gives deterministic signing, not a reused signing stream. This derivation is specific to this
->   library.
-> - The raw `random` callback overrides `extraEntropy` and supplies both the nonce and sampler seed
->   directly, with no mixing. It exists for test-vector reproduction and must not be used as a
->   production randomness hook: sampler seeds that are public or repeated across messages can leak
->   the secret key.
->
-> Deterministic signing is only safe if every signer computes identical results: two different
-> signatures over the same key and message can enable forgeries. Do not mix library versions or
-> implementations for one key without checking that they agree.
+Falcon signing is randomized by design. Leave signing options unset in production so every
+signature receives a fresh 40-byte public nonce and a fresh 48-byte sampler seed from the system
+CSPRNG.
+
+`extraEntropy: false` makes signing deterministic. `falcon512` and `falcon1024` follow
+[Deterministic Falcon](https://github.com/algorand/falcon/blob/main/falcon-det.pdf)
 
 `attached.open(...)` throws when verification fails and returns a fresh copy of the embedded
 message when it succeeds. The result does not alias the attached signature or public-key buffers.
@@ -304,39 +275,6 @@ The current `ml_kem*` presets are tested against these work-in-progress specific
 - [irtf-cfrg-hybrid-kems-12](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-hybrid-kems-12)
 - [irtf-cfrg-concrete-hybrid-kems-03](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-concrete-hybrid-kems-03)
 - [connolly-cfrg-xwing-kem-10](https://datatracker.ietf.org/doc/html/draft-connolly-cfrg-xwing-kem-10)
-
-`QSF(...)` is the legacy API name for the construction now called the C2PRI combiner. It derives
-the final secret from `ssPQ || ssT || ctT || ekT || label`; omitting the PQ ciphertext and
-encapsulation key is intentional and relies on the PQ KEM's C2PRI property. The `QSF_*` presets
-retain older draft labels and vectors for compatibility, so they do not implement the current
-concrete preset encodings. They are also unrelated to the separate universal-combiner example in
-NIST SP 800-227.
-
-### What should I use?
-
-|         | Speed  | Key size    | Sig / CT size | Created in | Popularized in | Post-quantum? |
-| ------- | ------ | ----------- | ------------- | ---------- | -------------- | ------------- |
-| RSA     | Normal | 256B - 2KB  | 256B - 2KB    | 1970s      | 1990s          | No            |
-| ECC     | Normal | 32 - 256B   | 48 - 128B     | 1980s      | 2010s          | No            |
-| ML-KEM  | Fast   | 0.8 - 1.6KB | 0.8 - 1.6KB   | 1990s      | 2020s          | Yes           |
-| ML-DSA  | Normal | 1.3 - 2.5KB | 2.5 - 4.5KB   | 1990s      | 2020s          | Yes           |
-| SLH-DSA | Slow   | 32 - 128B   | 17 - 50KB     | 1970s      | 2020s          | Yes           |
-| FN-DSA  | Slow   | 0.9 - 1.8KB | 0.6 - 1.2KB   | 1990s      | 2020s          | Yes           |
-
-ML-KEM is a KEM, not a signature scheme: its last column is ciphertext (CT) size.
-We suggest using ECC + ML-KEM for key agreement, ECC + SLH-DSA for signatures.
-
-ML-KEM and ML-DSA are lattice-based. SLH-DSA is hash-based, which means it is built on top of older, more conservative primitives. NIST guidance for security levels:
-
-- Category 3 (~AES-192): ML-KEM-768, ML-DSA-65, SLH-DSA-192
-- Category 5 (~AES-256): ML-KEM-1024, ML-DSA-87, SLH-DSA-256
-
-NIST recommends cat-3+, while Australian [ASD only allows cat-5 after 2030](https://www.cyber.gov.au/resources-business-and-government/essential-cyber-security/ism/cyber-security-guidelines/guidelines-cryptography).
-
-It's also useful to check out draft [NIST SP 800-131Ar3](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-131Ar3.ipd.pdf)
-for "Transitioning the Use of Cryptographic Algorithms and Key Lengths".
-
-For [hashes](https://github.com/paulmillr/noble-hashes), use SHA512 or SHA3-512 (not SHA256); and for [ciphers](https://github.com/paulmillr/noble-ciphers) ensure AES-256 or ChaCha.
 
 ## Security
 
@@ -401,57 +339,30 @@ Browsers have had weaknesses in the past - and could again - but implementing a 
 
 Noble is the fastest JS implementation of post-quantum algorithms.
 
-There is experimental [git branch](https://github.com/paulmillr/noble-post-quantum/tree/awasm),
-which uses WASM-based [awasm-noble](https://github.com/paulmillr/awasm-noble) for hashing.
-It has 80% faster ML-KEM, 30% faster ML-DSA, 2.3x faster SLH-DSA-SHA256, 15x faster SLH-DSA-SHAKE.
-Try it out.
+Benchmarks on Apple M5 **(operations/sec, higher is better)**:
 
-Benchmarks on Apple M4 (operations/sec, **higher is better**):
+| Primitive         | Keygen | Sign / Encaps | Verification | Pubkey size | Sig / CT size |
+| ----------------- | ------ | ------- | ------------ | -------- | ------------- |
+| ML-KEM-768        | 21471  | 20017   |              | 1184B    | 1088B         |
+| ML-KEM-1024       | 13787  | 13307   |              | 1568B    | 1568B         |
+| ML-DSA-65         | 5611   | 4618    | 6358         | 1952B    | 3309B         |
+| ML-DSA-87         | 3500   | 1511    | 3651         | 2592B    | 4627B         |
+| SLH-DSA-SHA2-192f | 885    | 30      | 531          | 48B      | 35664B        |
+| SLH-DSA-SHA2-256f | 333    | 14      | 475          | 64B      | 49856B        |
+| Falcon1024        | 5      | 360     | 1914         | 1793B    | 1280B         |
 
-| Primitive         | Keygen | Signing | Verification | Shared secret |
-| ----------------- | ------ | ------- | ------------ | ------------- |
-| ML-KEM-768        | 4661   |         |              | 4089          |
-| ML-DSA-65         | 719    | 294     | 610          |               |
-| Falcon512         | 14     | 749     | 2160         |               |
-| SLH-DSA-SHA2-192f | 321    | 11       | 198          |               |
-| Pre-quantum x/ed25519 | 12648  | 6157    | 1255         | 1981          |
+SLH-DSA, **operations/sec**:
 
-SLH-DSA (`s` variants have 2x shorter signatures; SHAKE is very slow):
-
-|            | keygen | sign   | verify |
-| ---------- | ------ | ------ | ------ |
-| sha2_128f  | 2ms    | 47ms   | 3ms    |
-| shake_128f | 10ms   | 237ms  | 14ms   |
-| sha2_192f  | 3.2ms  | 93ms   | 5.1ms  |
-| shake_192f | 15ms   | 396ms  | 21ms   |
-| sha2_256f  | 8.5ms  | 187ms  | 5.2ms  |
-| shake_256f | 40ms   | 813ms  | 22ms   |
-| sha2_128s  | 140ms  | 1068ms | 1.1ms  |
-| shake_128s | 673ms  | 5114ms | 5.2ms  |
-| sha2_192s  | 209ms  | 2114ms | 1.9ms  |
-| shake_192s | 974ms  | 8779ms | 7.1ms  |
-| sha2_256s  | 137ms  | 1941ms | 2.7ms  |
-| shake_256s | 645ms  | 7689ms | 11ms   |
-
-Key and signature sizes:
-
-| Variant | Public key | Secret key | Signature / Ciphertext |
-|---|---:|---:|---:|
-| ML-KEM-512 | 800 | 1632 | 768 |
-| ML-KEM-768 | 1184 | 2400 | 1088 |
-| ML-KEM-1024 | 1568 | 3168 | 1568 |
-| ML-DSA-44 | 1312 | 2560 | 2420 |
-| ML-DSA-65 | 1952 | 4032 | 3309 |
-| ML-DSA-87 | 2592 | 4896 | 4627 |
-| Falcon512 | 897 | 1281 | 666 |
-| Falcon1024 | 1793 | 2305 | 1280 |
-| SLH-DSA-128f | 32 | 64 | 17088 |
-| SLH-DSA-128s | 32 | 64 | 7856 |
-| SLH-DSA-192f | 48 | 96 | 35664 |
-| SLH-DSA-192s | 48 | 96 | 16224 |
-| SLH-DSA-256f | 64 | 128 | 49856 |
-| SLH-DSA-256s | 64 | 128 | 29792 |
-
+|            | keygen | sign | verify |
+| ---------- | ------ | ---- | ------ |
+| sha2_192f  | 885    | 30   | 531    |
+| shake_192f | 203    | 8    | 143    |
+| sha2_192s  | 14     | 1    | 1405   |
+| shake_192s | 3.1    | 0.34 | 412    |
+| sha2_256f  | 333    | 14   | 475    |
+| shake_256f | 75     | 3.73 | 139    |
+| sha2_256s  | 20     | 1.25 | 930    |
+| shake_256s | 4.6    | 0.38 | 279    |
 
 ## License
 

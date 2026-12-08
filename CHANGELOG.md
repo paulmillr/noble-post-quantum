@@ -1,5 +1,45 @@
 # Changelog for noble-post-quantum
 
+## 0.8.0 (2026-12-08)
+
+1. Massive speed-up of ML-KEM, ML-DSA and SLH-DSA: up to 15x!
+2. **TypeScript 5.7+ is required**. Inputs are typed as `Uint8Array`, outputs as `Uint8Array<ArrayBuffer>`.
+   Internal use of `TArg` / `TRet` was dropped; the types remain exported.
+3. Falcon: `extraEntropy: false` now produces [Deterministic Falcon](https://github.com/algorand/falcon)
+   signatures, tested against `algorand/falcon` KATs. A 48-byte `extraEntropy` is now hedged
+   (mixed with the secret key and message) instead of replacing system randomness.
+   Signatures made with `extraEntropy` differ from 0.7.
+4. Fix many minor issues (nothing high-severity). Reported by Anthropic.
+
+ML-KEM and ML-DSA NTTs, polynomial coders and compression are now unrolled. The unrolled code is generated
+reproducibly by `test/misc/unrolled-mlkem.js` and `test/misc/unrolled-mldsa.js`, which also prove
+the lazy-reduction bounds, so the source stays auditable.
+
+- ml-kem768: 5x keygen (217 → 43 µs), 5.4x encapsulate (246 → 46 µs), 4x decapsulate (228 → 57 µs)
+- ml-dsa65: 8.1x keygen (1363 → 167 µs), 15.6x sign (3161 → 202 µs), 10.8x verify (1573 → 145 µs)
+- slh-dsa-sha2-192f: 2.3x keygen (2.3 → 1 ms), 2.2x sign (66 → 30 ms), 2.2x verify (3.8 → 1.8 ms)
+- slh-dsa-shake-192f: 3.8x sign (445 → 116 ms), 3.9x verify (24 → 6.1 ms)
+- ml-kem768 + x25519: 1.9x keygen (402 → 209 µs), 1.4x decapsulate (1078 → 770 µs)
+- falcon512: 1.2x sign (1291 → 1066 µs), 1.8x verify (402 → 218 µs)
+
+### Other changes
+
+- ML-DSA, SLH-DSA, `combineSigners`: `verify()` now throws on wrong-length signatures
+  instead of returning `false`. Correctly-sized invalid signatures still return `false`.
+- Falcon: restart the signing PRNG stream on every attempt, matching reference `prng_init`.
+  Cap signing at 1024 attempts.
+- Falcon: secret key import verifies the NTRU equation and rejects non-invertible `f`
+- ML-KEM: prepared keys throw after `clean()`; decapsulation works from a single input snapshot
+- ML-DSA: `verify()` decodes an owned copy of the signature
+- Hybrid: keygen secret keys no longer alias the caller's seed; child `verify()` must return a boolean
+- Options: accept class instances, null-prototype and cross-realm objects. Keys inherited from
+  `Object.prototype` are ignored, keys inherited from other prototypes throw, exotic built-ins are rejected
+- Pre-hash: digest length is checked against the hash `outputLen`
+- XOF: reject `blockLen: 0`, which made rejection samplers loop forever
+- WebCrypto: concurrent `isSupported()` calls share one probe; provider outputs are validated
+- Upgraded noble dependencies to 2.5.0
+- Added independent ACVP reproducibility references by @ceocxx in [#51](https://github.com/paulmillr/noble-post-quantum/pull/51)
+
 ## 0.7.1 (2026-08-27)
 
 - Added `@noble/post-quantum/gwebcrypto.js`, an async noble-style wrapper around the experimental built-in WebCrypto implementations of ML-KEM-512, ML-KEM-768, ML-KEM-1024, and ML-KEM-768 + X25519. It supports deterministic raw-seed key generation, public-key derivation, encapsulation, decapsulation, and a memoized `isSupported()` probe that performs a complete round trip instead of checking method presence alone.
