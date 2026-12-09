@@ -3248,18 +3248,18 @@ function genFalcon(opts: FalconOpts): Falcon {
   // on-chain verifiers), like ML-DSA `internal` + `externalMu`. Public API above is unchanged.
   const INTERNAL_MAX_ITERATIONS = 1000;
   const INTERNAL_SIGN_OPT_KEYS = ['random', 'maxIterations'] as const;
-  const checkHashPoint = (hashPoint: TArg<Uint16Array>): void => {
+  const checkHashPoint = (hashPoint: Uint16Array): void => {
     if (!(hashPoint instanceof Uint16Array) || hashPoint.length !== N)
       throw new Error(`hashPoint: expected Uint16Array(${N})`);
     for (let i = 0; i < N; i++)
       if (hashPoint[i] >= Q) throw new Error('hashPoint: coefficient out of range');
   };
-  const internal: TRet<FalconInternal> = Object.freeze({
+  const internal: FalconInternal = Object.freeze({
     sign(
-      hashPoint: TArg<Uint16Array>,
-      sk: TArg<Uint8Array>,
-      signOpts: TArg<FalconInternalSignOpts> = {}
-    ): TRet<Int16Array> {
+      hashPoint: Uint16Array,
+      sk: Uint8Array,
+      signOpts: FalconInternalSignOpts = {}
+    ): Int16Array {
       const internalOpts = checkOptKeys(signOpts, INTERNAL_SIGN_OPT_KEYS);
       if (internalOpts.random !== undefined && typeof internalOpts.random !== 'function')
         throw new TypeError(
@@ -3278,45 +3278,106 @@ function genFalcon(opts: FalconOpts): Falcon {
       const seed =
         internalOpts.random === undefined
           ? shake256.create({ dkLen: 48 }).update(sk).update(modqCoder().encode(hm)).digest()
-          : (internalOpts.random as FalconRandom)(48);
+          : internalOpts.random(48);
       abytes(seed, 48, 'seed');
       try {
         const [f, g, F] = secretKeyCoder.decode(sk);
         try {
+          // The sampling loop of signRaw, without HashToPoint and compression.
           const G = completePrivate(f, g, F);
-          const b00 = floatPoly.FFT(floatPoly.convSmall(g));
-          const b01 = floatPoly.FFT(floatPoly.neg(floatPoly.convSmall(f)));
-          const b10 = floatPoly.FFT(floatPoly.convSmall(G));
-          const b11 = floatPoly.FFT(floatPoly.neg(floatPoly.convSmall(F)));
-          const sampler = new FFSampler(logn, seed, b00, b01, b10, b11);
+          const hn = N >> 1;
+          const b00 = new Float64Array(N);
+          const b01 = new Float64Array(N);
+          const b10 = new Float64Array(N);
+          const b11 = new Float64Array(N);
+          const t0t = new Float64Array(N);
+          const t0f = new Float64Array(N);
+          const t1f = new Float64Array(N);
+          const z0 = new Float64Array(N);
+          const z1 = new Float64Array(N);
+          const t2 = new Float64Array(N);
+          const t3 = new Float64Array(N);
           const s2 = new Int16Array(N);
+          let sampler: FFSampler | undefined;
           try {
-            for (let iteration = 0; iteration < maxIterations; iteration++) {
-              const { t0, t1 } = sampler.sample(hm);
-              const t2 = floatPoly.add(floatPoly.mul(t0, b00), floatPoly.mul(t1, b10));
-              const t3 = floatPoly.mul(t0, b01);
-              const t4 = floatPoly.iFFT(t2);
-              const t5 = floatPoly.iFFT(floatPoly.add(floatPoly.mul(t1, b11), t3));
-              const hn = N >> 1;
+            for (let i = 0; i < N; i++) {
+              b00[i] = g[i];
+              b01[i] = -f[i];
+              b10[i] = G[i];
+              b11[i] = -F[i];
+              t0t[i] = hm[i];
+            }
+            flatFFT(b00, logn);
+            flatFFT(b01, logn);
+            flatFFT(b10, logn);
+            flatFFT(b11, logn);
+            flatFFT(t0t, logn);
+            for (let i = 0; i < hn; i++) {
+              const aRe = t0t[i];
+              const aIm = t0t[i + hn];
+              const r11 = b11[i];
+              const i11 = b11[i + hn];
+              t0f[i] = (aRe * r11 - aIm * i11) * F_INV_Q;
+              t0f[i + hn] = (aRe * i11 + aIm * r11) * F_INV_Q;
+              const r01 = b01[i];
+              const i01 = b01[i + hn];
+              t1f[i] = (aRe * r01 - aIm * i01) * F_MINUS_INV_Q;
+              t1f[i + hn] = (aRe * i01 + aIm * r01) * F_MINUS_INV_Q;
+            }
+            t0t.fill(0);
+            sampler = new FFSampler(logn, seed, b00, b01, b10, b11);
+            for (let attempt = 0; attempt < maxIterations; attempt++) {
+              sampler.sampleInto(t0f, t1f, z0, z1);
+              // t2 = b00*z0 + b10*z1, t3 = b11*z1 + b01*z0
+              for (let i = 0; i < hn; i++) {
+                const z0r = z0[i];
+                const z0i = z0[i + hn];
+                const z1r = z1[i];
+                const z1i = z1[i + hn];
+                const r00 = b00[i];
+                const i00 = b00[i + hn];
+                const r10 = b10[i];
+                const i10 = b10[i + hn];
+                t2[i] = z0r * r00 - z0i * i00 + (z1r * r10 - z1i * i10);
+                t2[i + hn] = z0r * i00 + z0i * r00 + (z1r * i10 + z1i * r10);
+                const r01 = b01[i];
+                const i01 = b01[i + hn];
+                const r11 = b11[i];
+                const i11 = b11[i + hn];
+                t3[i] = z1r * r11 - z1i * i11 + (z0r * r01 - z0i * i01);
+                t3[i + hn] = z1r * i11 + z1i * r11 + (z0r * i01 + z0i * r01);
+              }
+              flatIFFT(t2, logn);
+              flatIFFT(t3, logn);
               let sqn = 0;
               for (let i = 0; i < hn; i++) {
-                sqn += (hm[i] - (Math.round(t4[i].re) | 0)) ** 2;
-                sqn += (hm[hn + i] - (Math.round(t4[i].im) | 0)) ** 2;
-                const z = -Math.round(t5[i].re);
+                sqn += (hm[i] - (Math.round(t2[i]) | 0)) ** 2;
+                sqn += (hm[hn + i] - (Math.round(t2[hn + i]) | 0)) ** 2;
+                const z = -Math.round(t3[i]);
                 sqn += z * z;
                 s2[i] = z & 0xffff;
-                const z2 = -Math.round(t5[i].im);
+                const z2 = -Math.round(t3[hn + i]);
                 sqn += z2 * z2;
                 s2[i + hn] = z2 & 0xffff;
               }
-              cleanCPoly(t0, t1, t2, t3, t4, t5);
-              if (sqn <= L2BOUND[logn]) return s2.slice() as TRet<Int16Array>;
+              if (!(sqn <= L2BOUND[logn])) continue;
+              return s2.slice();
             }
             throw new Error('internal.sign: no short signature found within the iteration cap');
           } finally {
             cleanBytes(s2);
-            sampler.destroy();
-            cleanCPoly(b00, b01, b10, b11);
+            sampler?.destroy();
+            z0.fill(0);
+            z1.fill(0);
+            t2.fill(0);
+            t3.fill(0);
+            t0t.fill(0);
+            t0f.fill(0);
+            t1f.fill(0);
+            b00.fill(0);
+            b01.fill(0);
+            b10.fill(0);
+            b11.fill(0);
             cleanBytes(G);
           }
         } finally {
@@ -3326,15 +3387,37 @@ function genFalcon(opts: FalconOpts): Falcon {
         cleanBytes(seed);
       }
     },
-    verify(s2: TArg<Int16Array>, hashPoint: TArg<Uint16Array>, pk: TArg<Uint8Array>): boolean {
+    verify(s2: Int16Array, hashPoint: Uint16Array, pk: Uint8Array): boolean {
       checkHashPoint(hashPoint);
       if (!(s2 instanceof Int16Array) || s2.length !== N)
         throw new Error(`s2: expected Int16Array(${N})`);
       abytes(pk, publicKeyCoder.bytesLen, 'publicKey');
-      const h = intPoly.toMontgomery(intPoly.ntt(publicKeyCoder.decode(pk)));
-      const s1 = intPoly.intt(intPoly.mul(intPoly.ntt(signedCoder.decode(s2 as Int16Array)), h));
-      intPoly.sub(s1, hashPoint as IPoly);
-      return intPoly.isShort(signedCoder.encode(s1), s2 as Int16Array);
+      // The computation of verifyRaw, with the caller's hash point instead of HashToPoint.
+      if (pk[0] !== logn) throw new Error(`wrong tag: expected ${logn}, got 0x${pk[0]}`);
+      const h = new Int32Array(N);
+      decodePK14Into(pk, 1, h);
+      // The NTT below is proven only for |input| <= q - 1 (test/misc/unrolled-falcon.js). The
+      // public verify only gets decoded s2 (|s2[i]| <= 2047), but here the caller gives any s2.
+      // A coefficient of q or more, in absolute value, is never part of a short s2.
+      for (let i = 0; i < N; i++) if (s2[i] >= Q || s2[i] <= -Q) return false;
+      nttForward(h, N);
+      const s1 = new Int32Array(N);
+      for (let i = 0; i < N; i++) s1[i] = s2[i];
+      nttForward(s1, N);
+      for (let i = 0; i < N; i++) s1[i] = mont16Q(Math.imul(s1[i], barrettQ(h[i])));
+      nttInverse(s1, N, fR2Mont, z1fR2Mont);
+      let sq = 0 >>> 0;
+      let ng = 0 >>> 0;
+      for (let i = 0; i < N; i++) {
+        const z1 = barrettQ((s1[i] - hashPoint[i]) | 0);
+        sq = (sq + (Math.imul(z1, z1) >>> 0)) >>> 0;
+        ng |= sq;
+        const z2 = s2[i];
+        sq = (sq + (Math.imul(z2, z2) >>> 0)) >>> 0;
+        ng |= sq;
+      }
+      if (ng & 0x80000000) sq = 0xffffffff;
+      return sq <= L2BOUND[logn];
     },
   });
   const res = {

@@ -1322,6 +1322,64 @@ describe('Falcon internal (external hash point)', () => {
     const seed = shake256(concatBytes(secretKey, pack14(hp)), { dkLen: 48 });
     deepStrictEqual(falcon.falcon512.internal.sign(hp, secretKey, { random: () => seed }), a);
   });
+  // HashToPoint of the Falcon specification (Algorithm 3), written here by hand: SHAKE256 of
+  // nonce || msg, read as 16-bit big-endian words; a word below 5q gives the coefficient word % q.
+  const hashToPoint = (nonce, msg, n) => {
+    const xof = shake256.create().update(nonce).update(msg);
+    const out = new Uint16Array(n);
+    for (let i = 0; i < n;) {
+      const [hi, lo] = xof.xof(2);
+      const word = (hi << 8) | lo;
+      if (word < 5 * Q) out[i++] = word % Q;
+    }
+    return out;
+  };
+  // Decompress of the Falcon specification (Algorithm 18), written here by hand: for each
+  // coefficient, a sign bit, the 7 low bits, then the high part in unary (zeros ended by a one).
+  const decompress = (bytes, n) => {
+    const out = new Int16Array(n);
+    let pos = 0;
+    const bit = () => {
+      const b = (bytes[pos >> 3] >> (7 - (pos & 7))) & 1;
+      pos++;
+      return b;
+    };
+    for (let i = 0; i < n; i++) {
+      const sign = bit();
+      let v = 0;
+      for (let j = 0; j < 7; j++) v = (v << 1) | bit();
+      while (bit() === 0) v += 128;
+      out[i] = sign ? -v : v;
+    }
+    return out;
+  };
+  it('internal matches the public sign and verify for the same point and seed', () => {
+    const msg = new Uint8Array([1, 2, 3]);
+    const nonce = new Uint8Array(40).fill(5);
+    const seed = new Uint8Array(48).fill(6);
+    // The public sign asks `random` for the 40-byte nonce first, then for the 48-byte seed.
+    const random = (len) => (len === 40 ? nonce : seed).slice();
+    const sig = falcon.falcon512.sign(msg, secretKey, { random });
+    // Detached signature: 1 header byte, the 40-byte nonce, then the compressed s2.
+    deepStrictEqual(sig.subarray(1, 41), nonce);
+    const s2 = decompress(sig.subarray(41), 512);
+    const hp = hashToPoint(nonce, msg, 512);
+    deepStrictEqual(falcon.falcon512.internal.verify(s2, hp, publicKey), true);
+    // Same point and same seed: the copied sampling loop must give the same s2 as signRaw.
+    const s2Internal = falcon.falcon512.internal.sign(hp, secretKey, {
+      random: () => seed.slice(),
+    });
+    deepStrictEqual(s2Internal, s2);
+  });
+  it('verify returns false, without throwing, for an s2 coefficient out of (-q, q)', () => {
+    const hp = point(512);
+    const s2 = falcon.falcon512.internal.sign(hp, secretKey);
+    for (const v of [Q, -Q, 32767, -32768]) {
+      const bad = s2.slice();
+      bad[0] = v;
+      deepStrictEqual(falcon.falcon512.internal.verify(bad, hp, publicKey), false);
+    }
+  });
   it('sign does not modify the hash point', () => {
     const hp = point(512);
     const copy = hp.slice();
