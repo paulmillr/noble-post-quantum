@@ -13,8 +13,8 @@ Auditable & minimal JS implementation of post-quantum public-key cryptography.
 - 🍡 Hybrid algorithms (combining classic & post-quantum)
 
 > [!IMPORTANT]
-> NIST published [IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2024/NIST.IR.8547.ipd.pdf),
-> which proposes prohibiting classical cryptography (RSA, DSA, ECDSA, ECDH) after 2035.
+> NIST published final [IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf) in Oct 2026:
+> classical public-key cryptography (RSA, DSA, ECDSA, EdDSA, ECDH) is deprecated after 2030 and disallowed after 2035.
 > Australia's ASD does the same [after 2030](https://www.cyber.gov.au/resources-business-and-government/essential-cyber-security/ism/cyber-security-guidelines/guidelines-cryptography).
 > Take this into account when designing new cryptographic systems.
 
@@ -341,6 +341,18 @@ We rely on the built-in
 which is considered a cryptographically secure PRNG.
 
 Browsers have had weaknesses in the past - and could again - but implementing a userspace CSPRNG is even worse, as there’s no reliable userspace source of high-quality entropy.
+
+## Contributing & testing
+
+`npm install && npm run build && npm test` will build the code and run tests.
+
+`npm test` also runs the `test/misc/unrolled-*.js` generators with `--check`, which ensures the
+generated NTT and coder kernels in `src` are in sync with their spec-derived templates.
+Slow large-input and extended differential tests are available separately: `npm run test:slow`.
+Bun and Deno runs: `npm run test:bun`, `npm run test:deno`.
+
+See [paulmillr.com/noble](https://paulmillr.com/noble/) for useful resources, articles,
+documentation and demos related to the library.
 
 ## Speed
 
