@@ -275,7 +275,10 @@ const isValid4 = falcon512.internal.verify(s2, hashPoint, keys3.publicKey);
 like ML-DSA `internal` + `externalMu`. They exist for protocols that replace the SHAKE256
 hash-to-point, such as on-chain verifiers using a VM-friendly hash. A signature is also valid for
 points close to the signed one: the hash point must come from a cryptographic hash, never from raw
-or attacker-chosen input. This API may change or be removed once FN-DSA (FIPS-206) is out.
+or attacker-chosen input. `internal.sign` is deterministic: its 48-byte sampler seed is
+SHAKE256(secretKey || hash point packed like a public key), so signing the same point again gives
+the same s2. Two different s2 for one point would leak key material. The `random` option replaces
+this seed, for tests only. This API may change or be removed once FN-DSA (FIPS-206) is out.
 
 ### hybrid: X-Wing, KitchenSink and others
 

@@ -1,5 +1,6 @@
 import { rngAesCtrDrbg256 } from '@noble/ciphers/aes.js';
 import { reverseBits } from '@noble/curves/abstract/fft.js';
+import { shake256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual, notDeepStrictEqual, throws } from 'node:assert';
@@ -1013,6 +1014,33 @@ describe('Falcon internal (external hash point)', () => {
     deepStrictEqual(a, b);
     deepStrictEqual(calls, [48, 48]);
     notDeepStrictEqual(falcon.falcon512.internal.sign(point(512), secretKey), a);
+  });
+  // The hash point packed like the body of a Falcon public key: 14 bits per coefficient, most
+  // significant bit first. Written here by hand, apart from the coders of src/falcon.ts.
+  const pack14 = (poly) => {
+    const out = new Uint8Array((poly.length * 14) / 8);
+    let acc = 0;
+    let bits = 0;
+    let pos = 0;
+    for (const c of poly) {
+      acc = (acc << 14) | c;
+      bits += 14;
+      while (bits >= 8) {
+        bits -= 8;
+        out[pos++] = (acc >> bits) & 0xff;
+      }
+      acc &= (1 << bits) - 1;
+    }
+    return out;
+  };
+  it('sign without opts.random derives its seed from the secret key and the hash point', () => {
+    const hp = point(512);
+    const a = falcon.falcon512.internal.sign(hp, secretKey);
+    // Same key and same point: same s2. Two different s2 for one point would leak key material.
+    deepStrictEqual(falcon.falcon512.internal.sign(hp, secretKey), a);
+    // The seed is SHAKE256(secretKey || packed hash point), 48 bytes.
+    const seed = shake256(concatBytes(secretKey, pack14(hp)), { dkLen: 48 });
+    deepStrictEqual(falcon.falcon512.internal.sign(hp, secretKey, { random: () => seed }), a);
   });
   it('sign does not modify the hash point', () => {
     const hp = point(512);

@@ -1292,7 +1292,10 @@ export type FalconAttached = CryptoKeys & {
 };
 /** Options of `internal.sign`. */
 export type FalconInternalSignOpts = {
-  /** Source of the 48-byte sampler seed. Default: `randomBytes`. For tests only. */
+  /**
+   * Source of the 48-byte sampler seed. For tests only. Default: SHAKE256(secretKey || hash point
+   * packed like a public key), so the same key and point give the same s2.
+   */
   random?: FalconRandom;
   /** Maximum number of sampling attempts before throwing. Default: 1000. */
   maxIterations?: number;
@@ -1302,11 +1305,14 @@ export type FalconInternalSignOpts = {
  * hash-to-point (e.g. on-chain verifiers). Same idea as ML-DSA `internal` + `externalMu`.
  * A signature is also valid for any point close to the signed one (s1 only has to stay short):
  * the caller's hash-to-point must be a cryptographic hash, never a raw or attacker-chosen point.
+ * Signing is deterministic: the sampler seed comes from the secret key and the hash point. Two
+ * different signatures of one point would leak key material, so signing a point again must give
+ * the same s2.
  * May change or be removed once FN-DSA (FIPS-206) is out.
  */
 export type FalconInternal = {
   /**
-   * Signs a hash point.
+   * Signs a hash point. Deterministic: the same key and point give the same s2.
    * @param hashPoint N coefficients in [0, q), output of the caller's hash-to-point.
    * @param secretKey Falcon secret key bytes.
    * @param opts Optional internal signing options.
@@ -2532,9 +2538,15 @@ function genFalcon(opts: FalconOpts): TRet<Falcon> {
         throw new TypeError('"opts.maxIterations" expected non-negative integer');
       checkHashPoint(hashPoint);
       abytes(sk, secretKeyCoder.bytesLen, 'secretKey');
-      const rnd = (internalOpts.random ?? randomBytes) as FalconRandom;
       const hm = Uint16Array.from(hashPoint) as IPoly;
-      const seed = rnd(48);
+      // Default seed: SHAKE256(secretKey || hash point packed like a public key), 48 bytes. So the
+      // same key and point always give the same s2. Two different s2 for one point would leak key
+      // material: their difference is a short pair (s1, s2) with s2·h = s1 mod q, the relation
+      // f·h = g of the secret key.
+      const seed =
+        internalOpts.random === undefined
+          ? shake256.create({ dkLen: 48 }).update(sk).update(modqCoder().encode(hm)).digest()
+          : (internalOpts.random as FalconRandom)(48);
       abytes(seed, 48, 'seed');
       try {
         const [f, g, F] = secretKeyCoder.decode(sk);
