@@ -253,9 +253,12 @@ message when it succeeds. The result does not alias the attached signature or pu
 Detached `verify(...)` returns `false` for an invalid signature.
 
 ```ts
+import { falcon512 } from '@noble/post-quantum/falcon.js';
+const keys4 = falcon512.keygen();
 // hashPoint: Uint16Array of N coefficients mod q, computed by the caller's own hash-to-point
-const s2 = falcon512.internal.sign(hashPoint, keys3.secretKey); // raw s2, Int16Array
-const isValid4 = falcon512.internal.verify(s2, hashPoint, keys3.publicKey);
+const hashPoint = new Uint16Array(512);
+const s2 = falcon512.internal.sign(hashPoint, keys4.secretKey); // raw s2, Int16Array
+const isValid4 = falcon512.internal.verify(s2, hashPoint, keys4.publicKey);
 ```
 
 `internal.sign` / `internal.verify` work on an externally computed hash point and the raw s2,
@@ -263,9 +266,12 @@ like ML-DSA `internal` + `externalMu`. They exist for protocols that replace the
 hash-to-point, such as on-chain verifiers using a VM-friendly hash. A signature is also valid for
 points close to the signed one: the hash point must come from a cryptographic hash, never from raw
 or attacker-chosen input. `internal.sign` is deterministic: its 48-byte sampler seed is
-SHAKE256(secretKey || hash point packed like a public key), so signing the same point again gives
-the same s2. Two different s2 for one point would leak key material. The `random` option replaces
-this seed, for tests only. This API may change or be removed once FN-DSA (FIPS-206) is out.
+SHAKE256("noble-falcon-internal-v1" || secretKey || hash point packed like a public key), so signing
+the same point again gives the same s2. Two different s2 for one point would leak key material. The
+`random` option replaces this seed, for tests only. Unlike `sign`, `internal.sign` skips the
+compressed-length check: the raw s2 may not fit the scheme's signature encoding, and padded
+variants give the same s2 as unpadded ones. This API may change or be removed once FN-DSA
+(FIPS-206) is out.
 
 ### hybrid: X-Wing, KitchenSink and others
 

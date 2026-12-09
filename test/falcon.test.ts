@@ -9,6 +9,7 @@ import { createReadStream, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import * as falcon from '../src/falcon.ts';
 import * as refFalcon from './misc/reference-falcon.ts';
 
@@ -1318,9 +1319,15 @@ describe('Falcon internal (external hash point)', () => {
     const a = falcon.falcon512.internal.sign(hp, secretKey);
     // Same key and same point: same s2. Two different s2 for one point would leak key material.
     deepStrictEqual(falcon.falcon512.internal.sign(hp, secretKey), a);
-    // The seed is SHAKE256(secretKey || packed hash point), 48 bytes.
-    const seed = shake256(concatBytes(secretKey, pack14(hp)), { dkLen: 48 });
+    // Padded and unpadded variants sign the same raw s2 for the same key and point.
+    deepStrictEqual(falcon.falcon512padded.internal.sign(hp, secretKey), a);
+    // The seed is SHAKE256("noble-falcon-internal-v1" || secretKey || packed hash point), 48 bytes.
+    const label = new TextEncoder().encode('noble-falcon-internal-v1');
+    const seed = shake256(concatBytes(label, secretKey, pack14(hp)), { dkLen: 48 });
+    const seedCopy = seed.slice();
     deepStrictEqual(falcon.falcon512.internal.sign(hp, secretKey, { random: () => seed }), a);
+    // Caller-owned seed buffer returned by opts.random must not be mutated.
+    deepStrictEqual(seed, seedCopy);
   });
   // HashToPoint of the Falcon specification (Algorithm 3), written here by hand: SHAKE256 of
   // nonce || msg, read as 16-bit big-endian words; a word below 5q gives the coefficient word % q.
@@ -1371,7 +1378,7 @@ describe('Falcon internal (external hash point)', () => {
     });
     deepStrictEqual(s2Internal, s2);
   });
-  it('verify returns false, without throwing, for an s2 coefficient out of (-q, q)', () => {
+  it('verify returns false, without throwing, for an s2 coefficient out of (-q, q) or overflowing norm', () => {
     const hp = point(512);
     const s2 = falcon.falcon512.internal.sign(hp, secretKey);
     for (const v of [Q, -Q, 32767, -32768]) {
@@ -1379,34 +1386,175 @@ describe('Falcon internal (external hash point)', () => {
       bad[0] = v;
       deepStrictEqual(falcon.falcon512.internal.verify(bad, hp, publicKey), false);
     }
+    // Every coefficient inside (-q, q), saturating the uint32 norm accumulator (ng & 0x80000000).
+    for (const v of [Q - 1, -(Q - 1)]) {
+      deepStrictEqual(
+        falcon.falcon512.internal.verify(new Int16Array(512).fill(v), hp, publicKey),
+        false
+      );
+    }
+    const keys1024 = falcon.falcon1024.keygen(new Uint8Array(48).fill(3));
+    const hp1024 = point(1024);
+    for (const v of [Q - 1, -(Q - 1)]) {
+      deepStrictEqual(
+        falcon.falcon1024.internal.verify(new Int16Array(1024).fill(v), hp1024, keys1024.publicKey),
+        false
+      );
+    }
   });
-  it('sign does not modify the hash point', () => {
+  it('verify returns false, without throwing, for malformed or non-canonical public keys', () => {
     const hp = point(512);
-    const copy = hp.slice();
-    falcon.falcon512.internal.sign(hp, secretKey);
-    deepStrictEqual(hp, copy);
+    const s2 = falcon.falcon512.internal.sign(hp, secretKey);
+    const badTag = publicKey.slice();
+    badTag[0] ^= 1;
+    deepStrictEqual(falcon.falcon512.internal.verify(s2, hp, badTag), false);
+    const badCoeff = publicKey.slice();
+    badCoeff[1] = 0xff;
+    badCoeff[2] = 0xff;
+    deepStrictEqual(falcon.falcon512.internal.verify(s2, hp, badCoeff), false);
   });
-  it('sign throws when the iteration cap is exhausted', () => {
+  it('sign and verify do not modify their inputs', () => {
+    const hp = point(512);
+    const hpCopy = hp.slice();
+    const skCopy = secretKey.slice();
+    const pkCopy = publicKey.slice();
+    const s2 = falcon.falcon512.internal.sign(hp, secretKey);
+    deepStrictEqual(hp, hpCopy);
+    deepStrictEqual(secretKey, skCopy);
+    const s2Copy = s2.slice();
+    deepStrictEqual(falcon.falcon512.internal.verify(s2, hp, publicKey), true);
+    deepStrictEqual(s2, s2Copy);
+    deepStrictEqual(hp, hpCopy);
+    deepStrictEqual(publicKey, pkCopy);
+  });
+  it('sign rejects invalid and non-short secret keys', () => {
+    const hp = point(512);
+    const { privateKeyCoder } = coders(falcon.falcon512);
+    const f = new Int8Array(512);
+    const g = new Int8Array(512);
+    const F = new Int8Array(512);
+    g[0] = 1;
+    throws(() => falcon.falcon512.internal.sign(hp, privateKeyCoder.encode([f, g, F])), RangeError);
+    const [validF, validG, validBigF] = privateKeyCoder.decode(secretKey);
+    validBigF.fill(0);
     throws(
-      () => falcon.falcon512.internal.sign(point(512), secretKey, { maxIterations: 0 }),
-      /iteration cap/
+      () => falcon.falcon512.internal.sign(hp, privateKeyCoder.encode([validF, validG, validBigF])),
+      /invalid NTRU basis/
     );
+    const sparse = (coeffs) => {
+      const poly = new Int8Array(512);
+      for (let i = 0; i < coeffs.length; i++) poly[i * 32] = coeffs[i];
+      return poly;
+    };
+    const notShort = privateKeyCoder.encode([
+      sparse([-6, -11, 12, 9, 15, -15, -7, -9, 9, -13, 8, 5, -10, 14, 9, 15]),
+      sparse([14, 14, -6, 0, -12, 8, -8, 3, -7, -10, -9, -12, 8, -15, -13, -3]),
+      sparse([-27, 47, -55, -69, 32, -9, -24, -49, -28, 36, 0, 16, -60, -10, -10, 43]),
+    ]);
+    throws(() => falcon.falcon512.internal.sign(hp, notShort), /sampler sigma out of range/);
+  });
+  it('accepts cross-realm and subclass typed arrays without invoking Symbol.iterator', () => {
+    const hp = point(512);
+    const expected = falcon.falcon512.internal.sign(hp, secretKey);
+    const foreignHp = runInNewContext(`Uint16Array.from([${Array.from(hp).join(',')}])`);
+    const foreignS2 = runInNewContext(`Int16Array.from([${Array.from(expected).join(',')}])`);
+    deepStrictEqual(falcon.falcon512.internal.sign(foreignHp, secretKey), expected);
+    deepStrictEqual(falcon.falcon512.internal.verify(foreignS2, foreignHp, publicKey), true);
+
+    class SubU16 extends Uint16Array {
+      [Symbol.iterator]() {
+        throw new Error('should not iterate');
+      }
+    }
+    class SubI16 extends Int16Array {
+      [Symbol.iterator]() {
+        throw new Error('should not iterate');
+      }
+    }
+    const subHp = new SubU16(hp);
+    const subS2 = new SubI16(expected);
+    deepStrictEqual(falcon.falcon512.internal.sign(subHp, secretKey), expected);
+    deepStrictEqual(falcon.falcon512.internal.verify(subS2, subHp, publicKey), true);
+  });
+  it('ignores Object.prototype pollution in internal.sign options', () => {
+    const hp = point(512);
+    const baseline = falcon.falcon512.internal.sign(hp, secretKey);
+    let calls = 0;
+    const prev = Object.getOwnPropertyDescriptor(Object.prototype, 'random');
+    Object.defineProperty(Object.prototype, 'random', {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: (len = 0) => {
+        calls++;
+        return new Uint8Array(len).fill(7);
+      },
+    });
+    try {
+      deepStrictEqual(falcon.falcon512.internal.sign(hp, secretKey), baseline);
+    } finally {
+      if (prev === undefined) delete (Object.prototype as any).random;
+      else Object.defineProperty(Object.prototype, 'random', prev);
+    }
+    deepStrictEqual(calls, 0);
+  });
+  it('error messages name the wrong type and print tags as two-digit hex', () => {
+    const hp = point(512);
+    const s2 = falcon.falcon512.internal.sign(hp, secretKey);
+    throws(() => falcon.falcon512.internal.sign(Array.from(hp) as any, secretKey), /got Array$/);
+    throws(() => falcon.falcon512.internal.sign(null as any, secretKey), /got null$/);
+    throws(
+      () => falcon.falcon512.internal.sign(new Uint8Array(512) as any, secretKey),
+      /got Uint8Array$/
+    );
+    throws(
+      () => falcon.falcon512.internal.sign(new Proxy(hp, {}), secretKey),
+      /got non-TypedArray object$/
+    );
+    throws(
+      () => falcon.falcon512.internal.verify(new Uint16Array(512) as any, hp, publicKey),
+      /got Uint16Array$/
+    );
+    const badSk = secretKey.slice();
+    badSk[0] = 0;
+    throws(
+      () => falcon.falcon512.sign(new Uint8Array(1), badSk),
+      /wrong tag: expected 0x59, got 0x00$/
+    );
+    deepStrictEqual(falcon.falcon512.internal.verify(s2, hp, publicKey), true);
   });
   it('rejects malformed inputs and options', () => {
     const hp = point(512);
     const bad = hp.slice();
     bad[3] = Q;
-    throws(() => falcon.falcon512.internal.sign(hp.slice(1), secretKey));
-    throws(() => falcon.falcon512.internal.sign(bad, secretKey));
-    throws(() => falcon.falcon512.internal.sign(Array.from(hp), secretKey));
-    throws(() => falcon.falcon512.internal.sign(hp, secretKey.slice(1)));
-    throws(() => falcon.falcon512.internal.sign(hp, secretKey, { extraEntropy: false }));
-    throws(() => falcon.falcon512.internal.sign(hp, secretKey, { random: 1 }));
-    throws(() => falcon.falcon512.internal.sign(hp, secretKey, { maxIterations: -1 }));
+    const fakeU16 = new Uint8Array(512);
+    Object.defineProperty(fakeU16, Symbol.toStringTag, { value: 'Uint16Array' });
+    const fakeI16 = new Uint8Array(512);
+    Object.defineProperty(fakeI16, Symbol.toStringTag, { value: 'Int16Array' });
+    throws(() => falcon.falcon512.internal.sign(hp.slice(1), secretKey), RangeError);
+    throws(() => falcon.falcon512.internal.sign(bad, secretKey), RangeError);
+    throws(() => falcon.falcon512.internal.sign(Array.from(hp) as any, secretKey), TypeError);
+    throws(() => falcon.falcon512.internal.sign(fakeU16 as any, secretKey), TypeError);
+    throws(() => falcon.falcon512.internal.sign(new Proxy(hp, {}), secretKey), TypeError);
+    throws(() => falcon.falcon512.internal.sign(hp, secretKey.slice(1)), RangeError);
+    throws(() => falcon.falcon512.internal.sign(hp, secretKey, null as any), TypeError);
+    throws(
+      () => falcon.falcon512.internal.sign(hp, secretKey, { extraEntropy: false } as any),
+      TypeError
+    );
+    throws(
+      () => falcon.falcon512.internal.sign(hp, secretKey, { maxIterations: 10 } as any),
+      TypeError
+    );
+    throws(() => falcon.falcon512.internal.sign(hp, secretKey, { random: 1 } as any), TypeError);
     const s2 = falcon.falcon512.internal.sign(hp, secretKey);
-    throws(() => falcon.falcon512.internal.verify(s2.slice(1), hp, publicKey));
-    throws(() => falcon.falcon512.internal.verify(s2, bad, publicKey));
-    throws(() => falcon.falcon512.internal.verify(s2, hp, publicKey.slice(1)));
+    throws(() => falcon.falcon512.internal.verify(s2.slice(1), hp, publicKey), RangeError);
+    throws(() => falcon.falcon512.internal.verify(Array.from(s2) as any, hp, publicKey), TypeError);
+    throws(() => falcon.falcon512.internal.verify(fakeI16 as any, hp, publicKey), TypeError);
+    throws(() => falcon.falcon512.internal.verify(new Proxy(s2, {}), hp, publicKey), TypeError);
+    throws(() => falcon.falcon512.internal.verify(s2, bad, publicKey), RangeError);
+    throws(() => falcon.falcon512.internal.verify(s2, hp.slice(1), publicKey), RangeError);
+    throws(() => falcon.falcon512.internal.verify(s2, hp, publicKey.slice(1)), RangeError);
   });
 });
 
