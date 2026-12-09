@@ -6,6 +6,7 @@
     "./_crystals.js": "./src/_crystals.ts",
     "./falcon.js": "./src/falcon.ts",
     "./hybrid.js": "./src/hybrid.ts",
+    "./lean-sphincs.js": "./src/lean-sphincs.ts",
     "./ml-dsa.js": "./src/ml-dsa.ts",
     "./ml-kem.js": "./src/ml-kem.ts",
     "./slh-dsa.js": "./src/slh-dsa.ts",
