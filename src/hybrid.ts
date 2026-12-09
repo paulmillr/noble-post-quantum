@@ -481,7 +481,7 @@ function combineKeys(
  *   32,
  *   32,
  *   expandSeedXof(shake256),
- *   (_pk, _ct, sharedSecrets) => sharedSecrets[0],
+ *   (_pk, _ct, sharedSecrets) => sharedSecrets[0].slice(),
  *   ml_kem768,
  *   ml_kem768
  * );

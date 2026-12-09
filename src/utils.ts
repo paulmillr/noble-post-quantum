@@ -796,6 +796,7 @@ export function checkHash(hash: CHash, requiredStrength: number = 0): void {
  * @returns Domain-separated prehash payload.
  * @throws If the hash returns a value other than a byte array. {@link TypeError}
  * @throws On wrong argument ranges or values. {@link RangeError}
+ * @throws If the hash OID is not under the NIST hash algorithm arc. {@link Error}
  * @example
  * Build the domain-separated prehash payload for external hashing.
  * ```ts

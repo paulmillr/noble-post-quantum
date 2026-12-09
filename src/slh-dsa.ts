@@ -107,7 +107,7 @@ export const PARAMS: Record<string, SphincsOpts> = /* @__PURE__ */ (() =>
 
 // FIPS 205 `ADRS.setTypeAndClear(...)` selectors. Local names shorten the spec labels
 // (`WOTS_HASH` -> `WOTS`, `TREE` -> `HASHTREE`, `FORS_ROOTS` -> `FORSPK`).
-const AddressType = {
+const AddressType = /* @__PURE__ */ Object.freeze({
   WOTS: 0,
   WOTSPK: 1,
   HASHTREE: 2,
@@ -115,7 +115,7 @@ const AddressType = {
   FORSPK: 4,
   WOTSPRF: 5,
   FORSPRF: 6,
-} as const;
+} as const);
 
 /** Address byte array of size `ADDR_BYTES`. */
 export type ADRS = Uint8Array;
@@ -1037,7 +1037,8 @@ const genShake =
     };
   };
 
-const SHAKE_SIMPLE = /* @__PURE__ */ (() => ({ isCompressed: false, getContext: genShake() }))();
+const SHAKE_SIMPLE = /* @__PURE__ */ (() =>
+  Object.freeze({ isCompressed: false, getContext: genShake() }))();
 
 /**
  * SLH-DSA-SHAKE-128f: Table 2 row `n=16, h=66, d=22, h'=3, a=6, k=33, lg w=4, m=34`;
@@ -1457,14 +1458,16 @@ const genSha =
     };
   };
 
-const SHA256_SIMPLE = /* @__PURE__ */ (() => ({
-  isCompressed: true,
-  getContext: genSha(sha256),
-}))();
-const SHA512_SIMPLE = /* @__PURE__ */ (() => ({
-  isCompressed: true,
-  getContext: genSha(sha512, (pubSeed, N) => new FastSHA512(pubSeed, N)),
-}))();
+const SHA256_SIMPLE = /* @__PURE__ */ (() =>
+  Object.freeze({
+    isCompressed: true,
+    getContext: genSha(sha256),
+  }))();
+const SHA512_SIMPLE = /* @__PURE__ */ (() =>
+  Object.freeze({
+    isCompressed: true,
+    getContext: genSha(sha512, (pubSeed, N) => new FastSHA512(pubSeed, N)),
+  }))();
 
 /**
  * SLH-DSA-SHA2-128f: Table 2 row `n=16, h=66, d=22, h'=3, a=6, k=33, lg w=4, m=34`;
