@@ -859,9 +859,9 @@ export const ml_kem768_x25519: KEM = /* @__PURE__ */ (() =>
  * Internal SEC 1-style KEM wrapper for NIST curves.
  * `nseed` is only the rejection-sampling byte budget for deriving one nonzero scalar:
  * current presets use `128` bytes for P-256 and `48` bytes for P-384.
- * `decapsulate()` returns the uncompressed shared point body `x || y` without the `0x04`
- * prefix, not the SEC 1 `x_P`-only primitive output, because current hybrid combiners hash
- * both coordinates.
+ * `decapsulate()` returns only the x coordinate, the SEC 1 `x_P` ECDH primitive output: the
+ * compressed shared point without its `0x02` / `0x03` prefix. This is the value the CFRG
+ * concrete hybrid KEM combiners hash.
  */
 function nistCurveKem(curve: ECDSA, scalarLen: number, elemLen: number, nseed: number): KEM {
   const Fn = curve.Point.Fn;
