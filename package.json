@@ -37,6 +37,7 @@
     "./_crystals.js": "./_crystals.js",
     "./falcon.js": "./falcon.js",
     "./hybrid.js": "./hybrid.js",
+    "./lean-sphincs.js": "./lean-sphincs.js",
     "./ml-dsa.js": "./ml-dsa.js",
     "./ml-kem.js": "./ml-kem.js",
     "./slh-dsa.js": "./slh-dsa.js",

@@ -3,6 +3,7 @@ import './acvp.test.ts';
 import './basic.test.ts';
 import './falcon.test.ts';
 import './hybrid.test.ts';
+import './lean-sphincs.test.ts';
 import './ml-dsa.test.ts';
 import './ml-kem.test.ts';
 import './property.test.ts';
