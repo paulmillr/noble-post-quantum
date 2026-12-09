@@ -325,13 +325,21 @@ describe('WebCrypto', () => {
       eql(noble.verify(sig, msg, nobleKeys.publicKey), true);
       eql(await web.verify(sig, msg, generated.publicKey), true);
       eql(await web.verify(noble.sign(msg, nobleKeys.secretKey), msg, generated.publicKey), true);
-      const sigCtx = await web.sign(msg, generated.secretKey, { context });
-      eql(noble.verify(sigCtx, msg, nobleKeys.publicKey, { context }), true);
-      eql(await web.verify(sigCtx, msg, generated.publicKey, { context }), true);
-      eql(await web.verify(sigCtx, msg, generated.publicKey), false);
-      eql(await web.verify(sig, msg, generated.publicKey, { context }), false);
-      const nobleCtx = noble.sign(msg, nobleKeys.secretKey, { context });
-      eql(await web.verify(nobleCtx, msg, generated.publicKey, { context }), true);
+      // Some runtimes (Deno) implement ML-DSA but reject a non-empty context.
+      let sigCtx: Uint8Array | undefined;
+      try {
+        sigCtx = await web.sign(msg, generated.secretKey, { context });
+      } catch (error) {
+        if (!(error instanceof Error && error.name === 'NotSupportedError')) throw error;
+      }
+      if (sigCtx !== undefined) {
+        eql(noble.verify(sigCtx, msg, nobleKeys.publicKey, { context }), true);
+        eql(await web.verify(sigCtx, msg, generated.publicKey, { context }), true);
+        eql(await web.verify(sigCtx, msg, generated.publicKey), false);
+        eql(await web.verify(sig, msg, generated.publicKey, { context }), false);
+        const nobleCtx = noble.sign(msg, nobleKeys.secretKey, { context });
+        eql(await web.verify(nobleCtx, msg, generated.publicKey, { context }), true);
+      }
       // Tampered signature and message.
       const tampered = sig.slice();
       tampered[0] ^= 1;

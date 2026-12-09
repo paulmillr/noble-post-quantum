@@ -133,7 +133,10 @@ export type WebCryptoMLKEM = WebCryptoKEM & { webCryptoName: MLKEMName };
 
 /** Signing and verification options accepted by the WebCrypto signer wrappers. */
 export type WebCryptoSignOpts = {
-  /** Domain-separation context, up to 255 bytes. Must match between `sign` and `verify`. */
+  /**
+   * Domain-separation context, up to 255 bytes. Must match between `sign` and `verify`.
+   * Some runtimes reject a non-empty context and throw `NotSupportedError`.
+   */
   context?: Uint8Array;
 };
 
