@@ -1260,6 +1260,156 @@ describe('Falcon', () => {
   });
 });
 
+describe('Falcon internal (external hash point)', () => {
+  const Q = 12289;
+  // Deterministic points: the caller's hash-to-point is out of scope here.
+  const point = (n, shift = 0) => Uint16Array.from({ length: n }, (_, i) => (i * 7919 + shift) % Q);
+  const variants = [
+    ['falcon512', falcon.falcon512, 512],
+    ['falcon512padded', falcon.falcon512padded, 512],
+    ['falcon1024', falcon.falcon1024, 1024],
+    ['falcon1024padded', falcon.falcon1024padded, 1024],
+  ];
+  for (const [name, scheme, n] of variants) {
+    it(`${name}: sign/verify round trip, rejected for another point`, () => {
+      const { secretKey, publicKey } = scheme.keygen(new Uint8Array(48).fill(1));
+      const hp = point(n);
+      const s2 = scheme.internal.sign(hp, secretKey);
+      deepStrictEqual(s2.length, n);
+      deepStrictEqual(scheme.internal.verify(s2, hp, publicKey), true);
+      // A distant point (shift ~q/2 per coefficient): Falcon accepts points close to the signed one
+      // (s1 only has to stay short), so the caller's hash-to-point must be a real hash.
+      deepStrictEqual(scheme.internal.verify(s2, point(n, (Q - 1) / 2), publicKey), false);
+    });
+  }
+  const { secretKey, publicKey } = falcon.falcon512.keygen(new Uint8Array(48).fill(2));
+  it('sign is deterministic with opts.random, drawn once for 48 bytes', () => {
+    const calls = [];
+    const random = (len) => {
+      calls.push(len);
+      return new Uint8Array(len).fill(7);
+    };
+    const a = falcon.falcon512.internal.sign(point(512), secretKey, { random });
+    const b = falcon.falcon512.internal.sign(point(512), secretKey, { random });
+    deepStrictEqual(a, b);
+    deepStrictEqual(calls, [48, 48]);
+    notDeepStrictEqual(falcon.falcon512.internal.sign(point(512), secretKey), a);
+  });
+  // The hash point packed like the body of a Falcon public key: 14 bits per coefficient, most
+  // significant bit first. Written here by hand, apart from the coders of src/falcon.ts.
+  const pack14 = (poly) => {
+    const out = new Uint8Array((poly.length * 14) / 8);
+    let acc = 0;
+    let bits = 0;
+    let pos = 0;
+    for (const c of poly) {
+      acc = (acc << 14) | c;
+      bits += 14;
+      while (bits >= 8) {
+        bits -= 8;
+        out[pos++] = (acc >> bits) & 0xff;
+      }
+      acc &= (1 << bits) - 1;
+    }
+    return out;
+  };
+  it('sign without opts.random derives its seed from the secret key and the hash point', () => {
+    const hp = point(512);
+    const a = falcon.falcon512.internal.sign(hp, secretKey);
+    // Same key and same point: same s2. Two different s2 for one point would leak key material.
+    deepStrictEqual(falcon.falcon512.internal.sign(hp, secretKey), a);
+    // The seed is SHAKE256(secretKey || packed hash point), 48 bytes.
+    const seed = shake256(concatBytes(secretKey, pack14(hp)), { dkLen: 48 });
+    deepStrictEqual(falcon.falcon512.internal.sign(hp, secretKey, { random: () => seed }), a);
+  });
+  // HashToPoint of the Falcon specification (Algorithm 3), written here by hand: SHAKE256 of
+  // nonce || msg, read as 16-bit big-endian words; a word below 5q gives the coefficient word % q.
+  const hashToPoint = (nonce, msg, n) => {
+    const xof = shake256.create().update(nonce).update(msg);
+    const out = new Uint16Array(n);
+    for (let i = 0; i < n;) {
+      const [hi, lo] = xof.xof(2);
+      const word = (hi << 8) | lo;
+      if (word < 5 * Q) out[i++] = word % Q;
+    }
+    return out;
+  };
+  // Decompress of the Falcon specification (Algorithm 18), written here by hand: for each
+  // coefficient, a sign bit, the 7 low bits, then the high part in unary (zeros ended by a one).
+  const decompress = (bytes, n) => {
+    const out = new Int16Array(n);
+    let pos = 0;
+    const bit = () => {
+      const b = (bytes[pos >> 3] >> (7 - (pos & 7))) & 1;
+      pos++;
+      return b;
+    };
+    for (let i = 0; i < n; i++) {
+      const sign = bit();
+      let v = 0;
+      for (let j = 0; j < 7; j++) v = (v << 1) | bit();
+      while (bit() === 0) v += 128;
+      out[i] = sign ? -v : v;
+    }
+    return out;
+  };
+  it('internal matches the public sign and verify for the same point and seed', () => {
+    const msg = new Uint8Array([1, 2, 3]);
+    const nonce = new Uint8Array(40).fill(5);
+    const seed = new Uint8Array(48).fill(6);
+    // The public sign asks `random` for the 40-byte nonce first, then for the 48-byte seed.
+    const random = (len) => (len === 40 ? nonce : seed).slice();
+    const sig = falcon.falcon512.sign(msg, secretKey, { random });
+    // Detached signature: 1 header byte, the 40-byte nonce, then the compressed s2.
+    deepStrictEqual(sig.subarray(1, 41), nonce);
+    const s2 = decompress(sig.subarray(41), 512);
+    const hp = hashToPoint(nonce, msg, 512);
+    deepStrictEqual(falcon.falcon512.internal.verify(s2, hp, publicKey), true);
+    // Same point and same seed: the copied sampling loop must give the same s2 as signRaw.
+    const s2Internal = falcon.falcon512.internal.sign(hp, secretKey, {
+      random: () => seed.slice(),
+    });
+    deepStrictEqual(s2Internal, s2);
+  });
+  it('verify returns false, without throwing, for an s2 coefficient out of (-q, q)', () => {
+    const hp = point(512);
+    const s2 = falcon.falcon512.internal.sign(hp, secretKey);
+    for (const v of [Q, -Q, 32767, -32768]) {
+      const bad = s2.slice();
+      bad[0] = v;
+      deepStrictEqual(falcon.falcon512.internal.verify(bad, hp, publicKey), false);
+    }
+  });
+  it('sign does not modify the hash point', () => {
+    const hp = point(512);
+    const copy = hp.slice();
+    falcon.falcon512.internal.sign(hp, secretKey);
+    deepStrictEqual(hp, copy);
+  });
+  it('sign throws when the iteration cap is exhausted', () => {
+    throws(
+      () => falcon.falcon512.internal.sign(point(512), secretKey, { maxIterations: 0 }),
+      /iteration cap/
+    );
+  });
+  it('rejects malformed inputs and options', () => {
+    const hp = point(512);
+    const bad = hp.slice();
+    bad[3] = Q;
+    throws(() => falcon.falcon512.internal.sign(hp.slice(1), secretKey));
+    throws(() => falcon.falcon512.internal.sign(bad, secretKey));
+    throws(() => falcon.falcon512.internal.sign(Array.from(hp), secretKey));
+    throws(() => falcon.falcon512.internal.sign(hp, secretKey.slice(1)));
+    throws(() => falcon.falcon512.internal.sign(hp, secretKey, { extraEntropy: false }));
+    throws(() => falcon.falcon512.internal.sign(hp, secretKey, { random: 1 }));
+    throws(() => falcon.falcon512.internal.sign(hp, secretKey, { maxIterations: -1 }));
+    const s2 = falcon.falcon512.internal.sign(hp, secretKey);
+    throws(() => falcon.falcon512.internal.verify(s2.slice(1), hp, publicKey));
+    throws(() => falcon.falcon512.internal.verify(s2, bad, publicKey));
+    throws(() => falcon.falcon512.internal.verify(s2, hp, publicKey.slice(1)));
+  });
+});
+
 // should.opts.FAST = false;
 
 it.runWhen(import.meta.url);

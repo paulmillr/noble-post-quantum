@@ -18,6 +18,7 @@ import { shake256 } from '@noble/hashes/sha3.js';
 import {
   baswap64If,
   type BytesCoderLen,
+  checkOptKeys,
   cleanBytes,
   copyBytes,
   type Coder,
@@ -1482,10 +1483,50 @@ export type FalconAttached = CryptoKeys & {
    */
   open(sig: Uint8Array, publicKey: Uint8Array, opts?: VerOpts): Uint8Array<ArrayBuffer>;
 };
+/** Options of `internal.sign`. */
+export type FalconInternalSignOpts = {
+  /**
+   * Source of the 48-byte sampler seed. For tests only. Default: SHAKE256(secretKey || hash point
+   * packed like a public key), so the same key and point give the same s2.
+   */
+  random?: FalconRandom;
+  /** Maximum number of sampling attempts before throwing. Default: 1000. */
+  maxIterations?: number;
+};
+/**
+ * Falcon on an externally computed hash point, for protocols that replace the SHAKE256
+ * hash-to-point (e.g. on-chain verifiers). Same idea as ML-DSA `internal` + `externalMu`.
+ * A signature is also valid for any point close to the signed one (s1 only has to stay short):
+ * the caller's hash-to-point must be a cryptographic hash, never a raw or attacker-chosen point.
+ * Signing is deterministic: the sampler seed comes from the secret key and the hash point. Two
+ * different signatures of one point would leak key material, so signing a point again must give
+ * the same s2.
+ * May change or be removed once FN-DSA (FIPS-206) is out.
+ */
+export type FalconInternal = {
+  /**
+   * Signs a hash point. Deterministic: the same key and point give the same s2.
+   * @param hashPoint N coefficients in [0, q), output of the caller's hash-to-point.
+   * @param secretKey Falcon secret key bytes.
+   * @param opts Optional internal signing options.
+   * @returns Raw signed s2 polynomial (uncompressed).
+   */
+  sign(hashPoint: Uint16Array, secretKey: Uint8Array, opts?: FalconInternalSignOpts): Int16Array;
+  /**
+   * Checks a raw s2 polynomial against a hash point.
+   * @param s2 Raw signed s2 polynomial.
+   * @param hashPoint N coefficients in [0, q).
+   * @param publicKey Falcon public key bytes.
+   * @returns Whether s2 is a valid signature of the hash point.
+   */
+  verify(s2: Int16Array, hashPoint: Uint16Array, publicKey: Uint8Array): boolean;
+};
 /** Falcon detached-signature API with an attached-signature helper. */
 export type Falcon = Signer & {
   /** Attached-signature helper for the same Falcon parameter set. */
   attached: FalconAttached;
+  /** Sign / verify an externally computed hash point. */
+  internal: FalconInternal;
 };
 
 // 26-bit Float64-exact NTT primes (p = k * 2048 + 1 < 2^26, so p^2 < 2^52 < 2^53)
@@ -3203,6 +3244,182 @@ function genFalcon(opts: FalconOpts): Falcon {
       }
     },
   });
+  // Sign / verify an externally computed hash point (e.g. a VM-friendly hash-to-point used by
+  // on-chain verifiers), like ML-DSA `internal` + `externalMu`. Public API above is unchanged.
+  const INTERNAL_MAX_ITERATIONS = 1000;
+  const INTERNAL_SIGN_OPT_KEYS = ['random', 'maxIterations'] as const;
+  const checkHashPoint = (hashPoint: Uint16Array): void => {
+    if (!(hashPoint instanceof Uint16Array) || hashPoint.length !== N)
+      throw new Error(`hashPoint: expected Uint16Array(${N})`);
+    for (let i = 0; i < N; i++)
+      if (hashPoint[i] >= Q) throw new Error('hashPoint: coefficient out of range');
+  };
+  const internal: FalconInternal = Object.freeze({
+    sign(
+      hashPoint: Uint16Array,
+      sk: Uint8Array,
+      signOpts: FalconInternalSignOpts = {}
+    ): Int16Array {
+      const internalOpts = checkOptKeys(signOpts, INTERNAL_SIGN_OPT_KEYS);
+      if (internalOpts.random !== undefined && typeof internalOpts.random !== 'function')
+        throw new TypeError(
+          '"opts.random" expected function, got type=' + typeof internalOpts.random
+        );
+      const maxIterations = internalOpts.maxIterations ?? INTERNAL_MAX_ITERATIONS;
+      if (!Number.isSafeInteger(maxIterations) || maxIterations < 0)
+        throw new TypeError('"opts.maxIterations" expected non-negative integer');
+      checkHashPoint(hashPoint);
+      abytes(sk, secretKeyCoder.bytesLen, 'secretKey');
+      const hm = Uint16Array.from(hashPoint) as IPoly;
+      // Default seed: SHAKE256(secretKey || hash point packed like a public key), 48 bytes. So the
+      // same key and point always give the same s2. Two different s2 for one point would leak key
+      // material: their difference is a short pair (s1, s2) with s2·h = s1 mod q, the relation
+      // f·h = g of the secret key.
+      const seed =
+        internalOpts.random === undefined
+          ? shake256.create({ dkLen: 48 }).update(sk).update(modqCoder().encode(hm)).digest()
+          : internalOpts.random(48);
+      abytes(seed, 48, 'seed');
+      try {
+        const [f, g, F] = secretKeyCoder.decode(sk);
+        try {
+          // The sampling loop of signRaw, without HashToPoint and compression.
+          const G = completePrivate(f, g, F);
+          const hn = N >> 1;
+          const b00 = new Float64Array(N);
+          const b01 = new Float64Array(N);
+          const b10 = new Float64Array(N);
+          const b11 = new Float64Array(N);
+          const t0t = new Float64Array(N);
+          const t0f = new Float64Array(N);
+          const t1f = new Float64Array(N);
+          const z0 = new Float64Array(N);
+          const z1 = new Float64Array(N);
+          const t2 = new Float64Array(N);
+          const t3 = new Float64Array(N);
+          const s2 = new Int16Array(N);
+          let sampler: FFSampler | undefined;
+          try {
+            for (let i = 0; i < N; i++) {
+              b00[i] = g[i];
+              b01[i] = -f[i];
+              b10[i] = G[i];
+              b11[i] = -F[i];
+              t0t[i] = hm[i];
+            }
+            flatFFT(b00, logn);
+            flatFFT(b01, logn);
+            flatFFT(b10, logn);
+            flatFFT(b11, logn);
+            flatFFT(t0t, logn);
+            for (let i = 0; i < hn; i++) {
+              const aRe = t0t[i];
+              const aIm = t0t[i + hn];
+              const r11 = b11[i];
+              const i11 = b11[i + hn];
+              t0f[i] = (aRe * r11 - aIm * i11) * F_INV_Q;
+              t0f[i + hn] = (aRe * i11 + aIm * r11) * F_INV_Q;
+              const r01 = b01[i];
+              const i01 = b01[i + hn];
+              t1f[i] = (aRe * r01 - aIm * i01) * F_MINUS_INV_Q;
+              t1f[i + hn] = (aRe * i01 + aIm * r01) * F_MINUS_INV_Q;
+            }
+            t0t.fill(0);
+            sampler = new FFSampler(logn, seed, b00, b01, b10, b11);
+            for (let attempt = 0; attempt < maxIterations; attempt++) {
+              sampler.sampleInto(t0f, t1f, z0, z1);
+              // t2 = b00*z0 + b10*z1, t3 = b11*z1 + b01*z0
+              for (let i = 0; i < hn; i++) {
+                const z0r = z0[i];
+                const z0i = z0[i + hn];
+                const z1r = z1[i];
+                const z1i = z1[i + hn];
+                const r00 = b00[i];
+                const i00 = b00[i + hn];
+                const r10 = b10[i];
+                const i10 = b10[i + hn];
+                t2[i] = z0r * r00 - z0i * i00 + (z1r * r10 - z1i * i10);
+                t2[i + hn] = z0r * i00 + z0i * r00 + (z1r * i10 + z1i * r10);
+                const r01 = b01[i];
+                const i01 = b01[i + hn];
+                const r11 = b11[i];
+                const i11 = b11[i + hn];
+                t3[i] = z1r * r11 - z1i * i11 + (z0r * r01 - z0i * i01);
+                t3[i + hn] = z1r * i11 + z1i * r11 + (z0r * i01 + z0i * r01);
+              }
+              flatIFFT(t2, logn);
+              flatIFFT(t3, logn);
+              let sqn = 0;
+              for (let i = 0; i < hn; i++) {
+                sqn += (hm[i] - (Math.round(t2[i]) | 0)) ** 2;
+                sqn += (hm[hn + i] - (Math.round(t2[hn + i]) | 0)) ** 2;
+                const z = -Math.round(t3[i]);
+                sqn += z * z;
+                s2[i] = z & 0xffff;
+                const z2 = -Math.round(t3[hn + i]);
+                sqn += z2 * z2;
+                s2[i + hn] = z2 & 0xffff;
+              }
+              if (!(sqn <= L2BOUND[logn])) continue;
+              return s2.slice();
+            }
+            throw new Error('internal.sign: no short signature found within the iteration cap');
+          } finally {
+            cleanBytes(s2);
+            sampler?.destroy();
+            z0.fill(0);
+            z1.fill(0);
+            t2.fill(0);
+            t3.fill(0);
+            t0t.fill(0);
+            t0f.fill(0);
+            t1f.fill(0);
+            b00.fill(0);
+            b01.fill(0);
+            b10.fill(0);
+            b11.fill(0);
+            cleanBytes(G);
+          }
+        } finally {
+          cleanBytes(f, g, F);
+        }
+      } finally {
+        cleanBytes(seed);
+      }
+    },
+    verify(s2: Int16Array, hashPoint: Uint16Array, pk: Uint8Array): boolean {
+      checkHashPoint(hashPoint);
+      if (!(s2 instanceof Int16Array) || s2.length !== N)
+        throw new Error(`s2: expected Int16Array(${N})`);
+      abytes(pk, publicKeyCoder.bytesLen, 'publicKey');
+      // The computation of verifyRaw, with the caller's hash point instead of HashToPoint.
+      if (pk[0] !== logn) throw new Error(`wrong tag: expected ${logn}, got 0x${pk[0]}`);
+      const h = new Int32Array(N);
+      decodePK14Into(pk, 1, h);
+      // The NTT below is proven only for |input| <= q - 1 (test/misc/unrolled-falcon.js). The
+      // public verify only gets decoded s2 (|s2[i]| <= 2047), but here the caller gives any s2.
+      // A coefficient of q or more, in absolute value, is never part of a short s2.
+      for (let i = 0; i < N; i++) if (s2[i] >= Q || s2[i] <= -Q) return false;
+      nttForward(h, N);
+      const s1 = new Int32Array(N);
+      for (let i = 0; i < N; i++) s1[i] = s2[i];
+      nttForward(s1, N);
+      for (let i = 0; i < N; i++) s1[i] = mont16Q(Math.imul(s1[i], barrettQ(h[i])));
+      nttInverse(s1, N, fR2Mont, z1fR2Mont);
+      let sq = 0 >>> 0;
+      let ng = 0 >>> 0;
+      for (let i = 0; i < N; i++) {
+        const z1 = barrettQ((s1[i] - hashPoint[i]) | 0);
+        sq = (sq + (Math.imul(z1, z1) >>> 0)) >>> 0;
+        ng |= sq;
+        const z2 = s2[i];
+        sq = (sq + (Math.imul(z2, z2) >>> 0)) >>> 0;
+        ng |= sq;
+      }
+      if (ng & 0x80000000) sq = 0xffffffff;
+      return sq <= L2BOUND[logn];
+    },
+  });
   const res = {
     info,
     lengths,
@@ -3211,6 +3428,7 @@ function genFalcon(opts: FalconOpts): Falcon {
     getPublicKey,
     sign,
     verify,
+    internal,
   };
   (res as any).__test = tests;
   return Object.freeze(res);
