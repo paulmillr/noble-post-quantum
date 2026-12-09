@@ -8,9 +8,14 @@ import {
   shake128_32,
   shake256,
 } from '@noble/hashes/sha3.js';
+import { sha512 } from '@noble/hashes/sha2.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
+import { ed25519 } from '@noble/curves/ed25519.js';
 import { deepStrictEqual as eql, notDeepStrictEqual, throws } from 'node:assert';
-import { genCrystals } from '../src/_crystals.ts';
+import { runInNewContext } from 'node:vm';
+import { falcon512 } from '../src/falcon.ts';
+import { ecSigner } from '../src/hybrid.ts';
+import { genCrystals, XOF128, XOF256 } from '../src/_crystals.ts';
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '../src/ml-dsa.ts';
 import { ml_kem1024, ml_kem512, ml_kem768 } from '../src/ml-kem.ts';
 import { slh_dsa_sha2_128f, slh_dsa_shake_128f } from '../src/slh-dsa.ts';
@@ -21,12 +26,32 @@ import {
   getMessagePrehash,
   randomBytes,
   SIG_OPT_KEYS,
+  splitCoder,
   validateOpts,
   validateSigOpts,
   validateVerOpts,
   VER_OPT_KEYS,
   vecCoder,
 } from '../src/utils.ts';
+
+// A caller-owned view that detects decoding through the original input. Use a valid value so
+// these checks exercise the normal verification and decapsulation paths without timing a race.
+function sharedInput(bytes: Uint8Array): Uint8Array {
+  // Some runtimes (e.g. browsers without cross-origin isolation) do not expose SharedArrayBuffer;
+  // the overridden subarray below still detects decoding through the caller-owned view.
+  const buffer =
+    typeof SharedArrayBuffer !== 'undefined'
+      ? new SharedArrayBuffer(bytes.length + 2)
+      : new ArrayBuffer(bytes.length + 2);
+  const view = new Uint8Array(buffer, 1, bytes.length);
+  view.set(bytes);
+  Object.defineProperty(view, 'subarray', {
+    value() {
+      throw new Error('decoded caller-owned input');
+    },
+  });
+  return view;
+}
 
 describe('Basic', () => {
   it('utils validator constructors', () => {
@@ -51,6 +76,75 @@ describe('Basic', () => {
     throws(() => c.encode([1]), RangeError);
     throws(() => getMessage(new Uint8Array([1]), new Uint8Array(256)), RangeError);
     throws(() => getMessagePrehash(sha3_256, new Uint8Array([1]), new Uint8Array(256)), RangeError);
+  });
+  it('length/count arguments require non-negative safe integers', () => {
+    const byte = {
+      bytesLen: 1,
+      encode: (n: number) => Uint8Array.of(n),
+      decode: (b: Uint8Array) => b[0] || 0,
+    };
+    for (const [bad, cls] of [
+      ['2', TypeError],
+      [null, TypeError],
+      [2n, TypeError],
+      [NaN, RangeError],
+      [1.5, RangeError],
+      [-1, RangeError],
+      [2 ** 53, RangeError],
+    ] as const) {
+      throws(() => randomBytes(bad as any), cls);
+      throws(() => vecCoder(byte, bad as any), cls);
+      throws(() => vecCoder({ ...byte, bytesLen: bad as any }, 2), cls);
+      throws(() => splitCoder('x', 1, bad as any), cls);
+      throws(() => splitCoder('x', { ...byte, bytesLen: bad as any }), cls);
+      throws(() => XOF128(new Uint8Array(32), bad as any), cls);
+      throws(() => XOF256(new Uint8Array(32), bad as any), cls);
+    }
+    throws(() => XOF128(new Uint8Array(32), 0), RangeError);
+    eql(splitCoder('x', 1, 0, 2).bytesLen, 3);
+    eql(vecCoder(byte, 0).bytesLen, 0);
+    eql(XOF128(new Uint8Array(32), 168).get(0, 0)().length, 168);
+  });
+  it('options bags reject null and non-boolean flags', () => {
+    const msg = Uint8Array.of(1, 2, 3);
+    const keys = ml_dsa44.keygen(new Uint8Array(32));
+    const sig = ml_dsa44.sign(msg, keys.secretKey);
+    const slhKeys = slh_dsa_shake_128f.keygen(new Uint8Array(48));
+    const slhSig = slh_dsa_shake_128f.sign(msg, slhKeys.secretKey);
+    for (const [signer, k, s] of [
+      [ml_dsa44, keys, sig],
+      [ml_dsa44.prehash(sha3_256), keys, ml_dsa44.prehash(sha3_256).sign(msg, keys.secretKey)],
+      [ml_dsa44.internal, keys, ml_dsa44.internal.sign(msg, keys.secretKey)],
+      [slh_dsa_shake_128f, slhKeys, slhSig],
+      [
+        slh_dsa_shake_128f.internal,
+        slhKeys,
+        slh_dsa_shake_128f.internal.sign(msg, slhKeys.secretKey),
+      ],
+    ] as const) {
+      // `undefined` means defaults; `null` is never an options bag.
+      eql(signer.verify(s, msg, k.publicKey, undefined), true);
+      throws(() => signer.sign(msg, k.secretKey, null as any), TypeError);
+      throws(() => signer.verify(s, msg, k.publicKey, null as any), TypeError);
+      throws(() => signer.sign(msg, k.secretKey, 1 as any), TypeError);
+      throws(() => signer.verify(s, msg, k.publicKey, 'x' as any), TypeError);
+      throws(() => signer.sign(msg, k.secretKey, { extraEntropy: null } as any), TypeError);
+      throws(() => signer.sign(msg, k.secretKey, { extraEntropy: true } as any), TypeError);
+    }
+    for (const signer of [ml_dsa44, ml_dsa44.prehash(sha3_256), slh_dsa_shake_128f]) {
+      const s = signer === slh_dsa_shake_128f ? slhSig : sig;
+      const k = signer === slh_dsa_shake_128f ? slhKeys : keys;
+      throws(() => signer.sign(msg, k.secretKey, { context: null } as any), TypeError);
+      throws(() => signer.verify(s, msg, k.publicKey, { context: null } as any), TypeError);
+    }
+    const mu = new Uint8Array(64);
+    for (const externalMu of [null, 0, 1, 'true', {}]) {
+      throws(() => ml_dsa44.internal.sign(mu, keys.secretKey, { externalMu } as any), TypeError);
+      throws(
+        () => ml_dsa44.internal.verify(sig, mu, keys.publicKey, { externalMu } as any),
+        TypeError
+      );
+    }
   });
   it('getMask wide 32-bit edges', () => {
     eql(getMask(31), 0x7fffffff);
@@ -275,6 +369,61 @@ describe('Basic', () => {
       publicKey.set(pkCopy);
     }
   });
+  it('ML-KEM prepared public key throws after clean()', () => {
+    for (const kem of [ml_kem512, ml_kem768, ml_kem1024]) {
+      const { publicKey, secretKey } = kem.keygen();
+      const prepared = kem.prepare(publicKey);
+      const { cipherText } = prepared.encapsulate();
+      prepared.clean();
+      throws(() => prepared.encapsulate(), /used after clean/);
+      throws(() => prepared.decapsulate(cipherText, secretKey), /used after clean/);
+      prepared.clean(); // idempotent
+    }
+  });
+  it('ML-KEM snapshots public keys and ciphertexts in the one-shot and prepared APIs', () => {
+    for (const kem of [ml_kem512, ml_kem768, ml_kem1024]) {
+      const { publicKey, secretKey } = kem.keygen(new Uint8Array(64));
+      const msg = new Uint8Array(32);
+      const expected = kem.encapsulate(publicKey, msg);
+      const sharedKey = sharedInput(publicKey);
+      eql(kem.encapsulate(sharedKey, msg), expected);
+      const prepared = kem.prepare(sharedKey);
+      try {
+        eql(prepared.encapsulate(msg), expected);
+        const shared = sharedInput(expected.cipherText);
+        eql(kem.decapsulate(shared, secretKey), expected.sharedSecret);
+        eql(prepared.decapsulate(shared, secretKey), expected.sharedSecret);
+      } finally {
+        prepared.clean();
+      }
+    }
+  });
+  it('ML-KEM returns an exact-size shared-secret buffer on every path', () => {
+    for (const kem of [ml_kem512, ml_kem768, ml_kem1024]) {
+      const { publicKey, secretKey } = kem.keygen(new Uint8Array(64));
+      const prepared = kem.prepare(publicKey);
+      try {
+        const msg = new Uint8Array(32);
+        const { cipherText, sharedSecret } = kem.encapsulate(publicKey, msg);
+        const bad = cipherText.slice();
+        bad[0] ^= 1;
+        for (const secret of [
+          sharedSecret,
+          prepared.encapsulate(msg).sharedSecret,
+          kem.decapsulate(cipherText, secretKey),
+          prepared.decapsulate(cipherText, secretKey),
+          kem.decapsulate(bad, secretKey),
+          prepared.decapsulate(bad, secretKey),
+        ]) {
+          eql(secret.byteLength, 32);
+          eql(secret.buffer.byteLength, 32);
+          eql(secret.byteOffset, 0);
+        }
+      } finally {
+        prepared.clean();
+      }
+    }
+  });
   it('ML-KEM implicit rejection returns J(z || cipherText)', () => {
     for (const kem of [ml_kem512, ml_kem768, ml_kem1024]) {
       const seed = randomBytes(64);
@@ -294,6 +443,17 @@ describe('Basic', () => {
       eql(rejected, expected);
       // Implicit rejection is deterministic
       eql(kem.decapsulate(bad, secretKey), rejected);
+    }
+  });
+  it('ML-DSA decodes an owned signature during verification', () => {
+    const msg = Uint8Array.of(1, 2, 3);
+    for (const dsa of [ml_dsa44, ml_dsa65, ml_dsa87]) {
+      const { publicKey, secretKey } = dsa.keygen(new Uint8Array(32));
+      for (const signer of [dsa, dsa.internal, dsa.prehash(sha3_512)]) {
+        const sig = sharedInput(signer.sign(msg, secretKey, { extraEntropy: false }));
+        eql(signer.verify(sig, msg, publicKey), true);
+        eql(signer.verify(sig, Uint8Array.of(4), publicKey), false);
+      }
     }
   });
   it('ML-DSA externalMu requires 64-byte mu', () => {
@@ -375,25 +535,31 @@ describe('Basic', () => {
         badPad[hintStart + OMEGA - 1] = 1; // padding region [totalHints, OMEGA) must be zero
         eql(dsa.verify(badPad, msg, publicKey), false);
       }
-      // Wrong length → false, not throw
-      eql(dsa.verify(sig.subarray(0, sig.length - 1), msg, publicKey), false);
+      // Wrong length is misuse: RangeError, not false. Wrong type stays TypeError.
+      throws(() => dsa.verify(sig.subarray(0, sig.length - 1), msg, publicKey), RangeError);
+      throws(() => dsa.internal.verify(new Uint8Array(sig.length + 1), msg, publicKey), RangeError);
+      throws(() => dsa.verify(sig, msg, publicKey.subarray(1)), RangeError);
+      throws(() => dsa.internal.verify(new Uint16Array(1) as any, msg, publicKey), TypeError);
     }
   });
-  it('SLH-DSA verify returns false on wrong-length signature', () => {
-    // FIPS 205 Algorithm 20 step 1 and ml-dsa behavior: malformed signature *length* is a
-    // verification failure (false), not a thrown type error.
+  it('SLH-DSA verify throws on wrong-length signature', () => {
+    // Like ml-dsa: a wrong signature/publicKey *length* is misuse (RangeError), while a
+    // correctly-sized signature that fails verification returns false.
     for (const slh of [slh_dsa_sha2_128f, slh_dsa_shake_128f]) {
       const { publicKey, secretKey } = slh.keygen();
       const msg = new Uint8Array([1, 2, 3]);
       const sig = slh.sign(msg, secretKey);
       eql(slh.verify(sig, msg, publicKey), true);
-      eql(slh.verify(sig.subarray(0, sig.length - 1), msg, publicKey), false);
+      const bad = sig.slice();
+      bad[0] ^= 1;
+      eql(slh.verify(bad, msg, publicKey), false);
+      throws(() => slh.verify(sig.subarray(0, sig.length - 1), msg, publicKey), RangeError);
       const longer = new Uint8Array(sig.length + 1);
       longer.set(sig);
-      eql(slh.verify(longer, msg, publicKey), false);
-      eql(slh.verify(new Uint8Array(0), msg, publicKey), false);
-      eql(slh.internal.verify(new Uint8Array(0), msg, publicKey), false);
-      // Wrong-length byte encodings are verification failures; a non-byte API argument is misuse.
+      throws(() => slh.verify(longer, msg, publicKey), RangeError);
+      throws(() => slh.verify(new Uint8Array(0), msg, publicKey), RangeError);
+      throws(() => slh.internal.verify(new Uint8Array(0), msg, publicKey), RangeError);
+      throws(() => slh.verify(sig, msg, publicKey.subarray(1)), RangeError);
       throws(() => slh.verify(new Uint16Array() as any, msg, publicKey), TypeError);
       throws(() => slh.internal.verify(new Uint16Array() as any, msg, publicKey), TypeError);
     }
@@ -482,6 +648,31 @@ describe('Basic', () => {
       throws(() => ml_dsa87.prehash(wide(shake128, 32)));
     });
 
+    it('pre-hash rejects an OID outside the NIST hash arc', () => {
+      // A strong digest with an OID FIPS 204/205 does not define must still be refused: the OID
+      // is signed into M', so a non-NIST one yields signatures no conformant verifier accepts.
+      // sha512 is used so the strength and XOF-length checks cannot be what rejects it.
+      const oid = Uint8Array.from(sha512.oid!);
+      oid[2] ^= 1; // leave the DER length intact, move off 2.16.840.1.101.3.4.2
+      const foreign = Object.assign((m: Uint8Array) => sha512(m), sha512, { oid });
+      for (const algorithm of [ml_dsa44, slh_dsa_sha2_128f])
+        throws(() => algorithm.prehash(foreign), /expected NIST hash/);
+      // Control: the genuine sha512 descriptor is accepted.
+      for (const algorithm of [ml_dsa44, slh_dsa_sha2_128f]) algorithm.prehash(sha512);
+    });
+
+    it('prehash checks the actual digest length before signing or verifying', () => {
+      const msg = Uint8Array.of(1, 2, 3);
+      const hash = Object.assign((m: Uint8Array) => shake256(m), shake256, { outputLen: 64 });
+      throws(() => getMessagePrehash(hash, msg), /hash\(msg\).*length 64/);
+      for (const algorithm of [ml_dsa87, slh_dsa_sha2_128f]) {
+        const signer = algorithm.prehash(hash);
+        const { publicKey, secretKey } = signer.keygen();
+        throws(() => signer.sign(msg, secretKey), /hash\(msg\).*length 64/);
+        throws(() => signer.verify(new Uint8Array(0), msg, publicKey), /hash\(msg\).*length 64/);
+      }
+    });
+
     it('externalMu is internal-only, and says so instead of being ignored', () => {
       const keys = ml_dsa65.keygen();
       const mu = new Uint8Array(64).fill(7);
@@ -522,11 +713,12 @@ describe('Basic', () => {
       eql(ml_dsa65.verify(pubSig, msg, keys.publicKey), false);
     });
 
-    it('copies enumerable own option properties', () => {
+    it('reads known options as own properties', () => {
       const keys = ml_dsa44.keygen(new Uint8Array(32));
       const msg = new Uint8Array([1, 2, 3]);
-      // Class/inherited options are rejected: silently ignoring them is unsafe, while consuming
-      // them would make shared-prototype pollution a cryptographic control surface.
+      // Known options inherited from a non-Object.prototype prototype (here a class getter) are
+      // rejected: silently ignoring them is unsafe, while consuming them would make shared-prototype
+      // pollution a cryptographic control surface.
       class DeterministicOpts {
         get extraEntropy() {
           return false as const;
@@ -535,10 +727,10 @@ describe('Basic', () => {
       const inherited = new DeterministicOpts();
       throws(() => ml_dsa44.sign(msg, keys.secretKey, inherited));
 
-      // Like noble-hashes checkOpts(), non-enumerable properties are not part of the option bag.
+      // Own known options are honoured even when non-enumerable.
       const hidden = {};
       Object.defineProperty(hidden, 'extraEntropy', { value: false });
-      eql(validateSigOpts(hidden).extraEntropy, undefined);
+      eql(validateSigOpts(hidden).extraEntropy, false);
 
       // Null-prototype bags and their enumerable own values remain supported.
       const nullProto = Object.create(null);
@@ -548,7 +740,7 @@ describe('Basic', () => {
         ml_dsa44.sign(msg, keys.secretKey, nullProto)
       );
 
-      // Object.assign snapshots an enumerable accessor exactly once before later validation/use.
+      // An own accessor is read exactly once before later validation/use.
       let getterCalls = 0;
       const accessor = {};
       Object.defineProperty(accessor, 'extraEntropy', {
@@ -561,17 +753,29 @@ describe('Basic', () => {
       eql(validateSigOpts(accessor).extraEntropy, false);
       eql(getterCalls, 1);
 
-      // Inherited/custom-prototype keys are rejected; hidden keys never enter the snapshot.
+      // Unknown keys are only checked as enumerable own properties; inherited unknown keys are not
+      // read at all. Unknown keys this call site does not accept never enter the snapshot.
       const inheritedTypo = Object.create({ ctx: new Uint8Array([1]) });
-      throws(() => ml_dsa44.sign(msg, keys.secretKey, inheritedTypo));
+      eql(ml_dsa44.sign(msg, keys.secretKey, inheritedTypo).length, ml_dsa44.lengths.signature);
+      throws(() => ml_dsa44.sign(msg, keys.secretKey, { ctx: new Uint8Array([1]) } as any));
       const inheritedNullProto = Object.create(null);
-      inheritedNullProto.ctx = new Uint8Array([1]);
-      throws(() => ml_dsa44.sign(msg, keys.secretKey, Object.create(inheritedNullProto)));
+      inheritedNullProto.context = new Uint8Array([1]);
+      throws(
+        () => ml_dsa44.sign(msg, keys.secretKey, Object.create(inheritedNullProto)),
+        TypeError
+      );
       const hiddenExternalMu = {};
       Object.defineProperty(hiddenExternalMu, 'externalMu', { value: true });
       eql((validateSigOpts(hiddenExternalMu) as any).externalMu, undefined);
+      // internal.sign does not know `context`, so an inherited one is never read; an inherited
+      // known key (externalMu) still throws.
       const inheritedContext = Object.create({ context: new Uint8Array([1]) });
-      throws(() => ml_dsa44.internal.sign(msg, keys.secretKey, inheritedContext));
+      eql(
+        ml_dsa44.internal.sign(msg, keys.secretKey, inheritedContext).length,
+        ml_dsa44.lengths.signature
+      );
+      const inheritedMu = Object.create({ externalMu: false });
+      throws(() => ml_dsa44.internal.sign(msg, keys.secretKey, inheritedMu), TypeError);
     });
 
     it('ignores Object.prototype pollution in signing options and internals', () => {
@@ -658,6 +862,200 @@ describe('Basic', () => {
       eql(Object.isFrozen(VER_OPT_KEYS), true);
       throws(() => (SIG_OPT_KEYS as unknown as string[]).push('ctx'));
       throws(() => (VER_OPT_KEYS as unknown as string[]).push('ctx'));
+    });
+  });
+
+  describe('Options bags: own-property rule', () => {
+    const withPoison = (key: string, value: unknown, run: () => void) => {
+      const previous = Object.getOwnPropertyDescriptor(Object.prototype, key);
+      Object.defineProperty(Object.prototype, key, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value,
+      });
+      try {
+        run();
+      } finally {
+        if (previous === undefined) delete (Object.prototype as any)[key];
+        else Object.defineProperty(Object.prototype, key, previous);
+      }
+    };
+    const nullProto = (o: Record<string, unknown>) => Object.assign(Object.create(null), o);
+    const msg = new Uint8Array([1, 2, 3]);
+    const ctx = new Uint8Array([5]);
+
+    it('validateOpts accepts any ordinary object, rejects arrays, views and exotic built-ins', () => {
+      class Opts {}
+      validateOpts(new Opts());
+      validateOpts(Object.create(null));
+      validateOpts(Object.create({}));
+      validateOpts(runInNewContext('({})'));
+      validateOpts(new Proxy({}, {}));
+      for (const o of [
+        new Date(),
+        new Map(),
+        new Set(),
+        /x/,
+        new Error('x'),
+        Promise.resolve(),
+        Object(1),
+        Object('s'),
+        new ArrayBuffer(1),
+        (function () {
+          return arguments;
+        })(),
+        runInNewContext('new Map()'),
+      ])
+        throws(() => validateOpts(o as any), TypeError);
+      throws(() => validateOpts(null as any), TypeError);
+      throws(() => validateOpts([] as any), TypeError);
+      throws(() => validateOpts(new Uint8Array(1) as any), TypeError);
+      throws(() => validateOpts(new Uint16Array(1) as any), TypeError);
+      throws(() => validateOpts(new DataView(new ArrayBuffer(1)) as any), TypeError);
+      throws(() => validateOpts(runInNewContext('new Uint8Array(1)')), TypeError);
+    });
+
+    it('ML-DSA sign/verify (context, extraEntropy)', () => {
+      const keys = ml_dsa44.keygen(new Uint8Array(32));
+      const def = ml_dsa44.sign(msg, keys.secretKey, { extraEntropy: false });
+      const withCtx = ml_dsa44.sign(msg, keys.secretKey, { extraEntropy: false, context: ctx });
+      // (a) pollution is ignored on both sign and verify
+      withPoison('context', ctx, () => {
+        eql(ml_dsa44.sign(msg, keys.secretKey, { extraEntropy: false }), def);
+        eql(ml_dsa44.verify(def, msg, keys.publicKey), true);
+        eql(ml_dsa44.verify(def, msg, keys.publicKey, {}), true);
+      });
+      withPoison('extraEntropy', new Uint8Array(32).fill(1), () => {
+        eql(ml_dsa44.sign(msg, keys.secretKey, { extraEntropy: false }), def);
+      });
+      // (b) known key inherited from a custom prototype throws
+      throws(() => ml_dsa44.sign(msg, keys.secretKey, Object.create({ context: ctx })), TypeError);
+      throws(
+        () => ml_dsa44.verify(def, msg, keys.publicKey, Object.create({ context: ctx })),
+        TypeError
+      );
+      throws(
+        () => ml_dsa44.sign(msg, keys.secretKey, Object.create({ extraEntropy: false })),
+        TypeError
+      );
+      // (c) class instance with own fields is honoured
+      class Opts {
+        extraEntropy = false as const;
+        context = ctx;
+      }
+      eql(ml_dsa44.sign(msg, keys.secretKey, new Opts()), withCtx);
+      class VerOpts {
+        context = ctx;
+      }
+      eql(ml_dsa44.verify(withCtx, msg, keys.publicKey, new VerOpts()), true);
+      // (d) cross-realm object
+      const vmOpts = runInNewContext('({ extraEntropy: false, context: new Uint8Array([5]) })');
+      // A foreign-realm Uint8Array is still bytes to abytes (checked via ArrayBuffer.isView).
+      eql(ml_dsa44.sign(msg, keys.secretKey, vmOpts), withCtx);
+      eql(ml_dsa44.verify(withCtx, msg, keys.publicKey, runInNewContext('({})')), false);
+      // (e) null-prototype object
+      eql(
+        ml_dsa44.sign(msg, keys.secretKey, nullProto({ extraEntropy: false, context: ctx })),
+        withCtx
+      );
+      eql(ml_dsa44.verify(withCtx, msg, keys.publicKey, nullProto({ context: ctx })), true);
+    });
+
+    it('ML-DSA internal (externalMu)', () => {
+      const keys = ml_dsa44.keygen(new Uint8Array(32));
+      const M = getMessage(msg);
+      const def = ml_dsa44.internal.sign(M, keys.secretKey, { extraEntropy: false });
+      withPoison('externalMu', true, () => {
+        eql(ml_dsa44.internal.sign(M, keys.secretKey, { extraEntropy: false }), def);
+        eql(ml_dsa44.internal.verify(def, M, keys.publicKey, {}), true);
+      });
+      throws(
+        () => ml_dsa44.internal.verify(def, M, keys.publicKey, Object.create({ externalMu: true })),
+        TypeError
+      );
+      class Opts {
+        externalMu = false;
+      }
+      eql(ml_dsa44.internal.verify(def, M, keys.publicKey, new Opts()), true);
+      eql(
+        ml_dsa44.internal.verify(
+          def,
+          M,
+          keys.publicKey,
+          runInNewContext('({ externalMu: false })')
+        ),
+        true
+      );
+      eql(ml_dsa44.internal.verify(def, M, keys.publicKey, nullProto({ externalMu: false })), true);
+    });
+
+    it('SLH-DSA sign/verify (context, extraEntropy)', () => {
+      const slh = slh_dsa_sha2_128f;
+      const keys = slh.keygen(new Uint8Array(slh.lengths.seed!));
+      const def = slh.sign(msg, keys.secretKey, { extraEntropy: false });
+      const withCtx = slh.sign(msg, keys.secretKey, { extraEntropy: false, context: ctx });
+      withPoison('context', ctx, () => {
+        eql(slh.sign(msg, keys.secretKey, { extraEntropy: false }), def);
+        eql(slh.verify(def, msg, keys.publicKey), true);
+      });
+      throws(
+        () => slh.sign(msg, keys.secretKey, Object.create({ extraEntropy: false })),
+        TypeError
+      );
+      class Opts {
+        extraEntropy = false as const;
+        context = ctx;
+      }
+      eql(slh.sign(msg, keys.secretKey, new Opts()), withCtx);
+      eql(
+        slh.verify(
+          withCtx,
+          msg,
+          keys.publicKey,
+          runInNewContext('({ context: new Uint8Array([5]) })')
+        ),
+        true
+      );
+      eql(slh.verify(withCtx, msg, keys.publicKey, nullProto({ context: ctx })), true);
+    });
+
+    it('Falcon sign (random, extraEntropy)', () => {
+      const keys = falcon512.keygen(new Uint8Array(48).fill(3));
+      const rnd = (len = 0) => new Uint8Array(len).fill(7);
+      const fixed = falcon512.sign(msg, keys.secretKey, { random: rnd });
+      const det = falcon512.sign(msg, keys.secretKey, { extraEntropy: false });
+      withPoison('random', rnd, () => {
+        eql(falcon512.sign(msg, keys.secretKey, { extraEntropy: false }), det);
+      });
+      throws(() => falcon512.sign(msg, keys.secretKey, Object.create({ random: rnd })), TypeError);
+      class Opts {
+        random = rnd;
+      }
+      eql(falcon512.sign(msg, keys.secretKey, new Opts()), fixed);
+      eql(falcon512.sign(msg, keys.secretKey, runInNewContext('({ extraEntropy: false })')), det);
+      eql(falcon512.sign(msg, keys.secretKey, nullProto({ random: rnd })), fixed);
+      eql(falcon512.verify(det, msg, keys.publicKey, nullProto({})), true);
+    });
+
+    it('hybrid ecSigner (context, extraEntropy)', () => {
+      const signer = ecSigner(ed25519);
+      const keys = signer.keygen(new Uint8Array(32).fill(1));
+      const def = signer.sign(msg, keys.secretKey);
+      // Pollute `extraEntropy`, not `context`: the installed @noble/curves ed25519.sign reads its
+      // own options bag and is outside this wrapper's control.
+      withPoison('extraEntropy', ctx, () => {
+        eql(signer.sign(msg, keys.secretKey, {}), def);
+        eql(signer.verify(def, msg, keys.publicKey, {}), true);
+      });
+      throws(() => signer.sign(msg, keys.secretKey, Object.create({ context: ctx })), TypeError);
+      // Own unsupported option is honoured (and therefore rejected) whatever the bag's prototype.
+      class Opts {
+        context = ctx;
+      }
+      throws(() => signer.sign(msg, keys.secretKey, new Opts()), /context/);
+      eql(signer.sign(msg, keys.secretKey, runInNewContext('({})')), def);
+      eql(signer.verify(def, msg, keys.publicKey, nullProto({})), true);
     });
   });
 });

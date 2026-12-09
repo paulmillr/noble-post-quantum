@@ -272,6 +272,15 @@ describe('Hybrids', () => {
     );
     eql(kem.decapsulate(encapsulated.cipherText, kemKeys.secretKey), encapsulated.sharedSecret);
   });
+  it('combineKeys/getPublicKey-rejects-missing-secret-key', () => {
+    // keygen() accepts an omitted seed (random key pair); getPublicKey must not inherit that path.
+    const signer = combineSigners(32, expandSeedXof(shake256), ecSigner(ed25519), ml_dsa44);
+    for (const lib of [MLKEM768X25519, MLKEM768P256, KitchenSinkMLKEM768X25519, signer]) {
+      throws(() => lib.getPublicKey(undefined as any), TypeError);
+      throws(() => (lib.getPublicKey as any)(), TypeError);
+      throws(() => lib.getPublicKey(new Uint8Array(31)), RangeError);
+    }
+  });
   it('combineKeys/getPublicKey-detached-root-cleanup', () => {
     const root = Uint8Array.of(7, 8, 9, 10);
     let captured: Uint8Array | undefined;
@@ -692,6 +701,29 @@ describe('Hybrids', () => {
     const seed = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
     throws(() => _ecdhKem(x25519, true).keygen(seed), /allowZeroKey requires a Weierstrass curve/);
   });
+  it('_ecdhKem/x25519/ignores Object.prototype.publicKeyHasPrefix', () => {
+    const seed = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+    const rand = Uint8Array.from({ length: 64 }, (_, i) => 255 - i);
+    const keys = MLKEM768X25519.keygen(seed);
+    const expected = MLKEM768X25519.encapsulate(keys.publicKey, rand);
+    // x25519.lengths has no own `publicKeyHasPrefix`; a polluted prototype must not truncate ss.
+    const previous = Object.getOwnPropertyDescriptor(Object.prototype, 'publicKeyHasPrefix');
+    Object.defineProperty(Object.prototype, 'publicKeyHasPrefix', {
+      configurable: true,
+      writable: true,
+      value: true,
+    });
+    try {
+      eql(MLKEM768X25519.encapsulate(keys.publicKey, rand), expected);
+      eql(MLKEM768X25519.decapsulate(expected.cipherText, keys.secretKey), expected.sharedSecret);
+      const raw = _ecdhKem(x25519);
+      const rawKeys = raw.keygen(seed);
+      eql(raw.encapsulate(rawKeys.publicKey, seed).sharedSecret.length, 32);
+    } finally {
+      if (previous) Object.defineProperty(Object.prototype, 'publicKeyHasPrefix', previous);
+      else delete (Object.prototype as any).publicKeyHasPrefix;
+    }
+  });
   it('_ecdhKem/x25519/rand-immutability', () => {
     const cases = [
       ['_ecdhKem(x25519)', _ecdhKem(x25519), Uint8Array.from({ length: 32 }, (_, i) => i + 65)],
@@ -770,17 +802,60 @@ describe('Hybrids', () => {
     const seed = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
     throws(() => ecSigner(ed25519, true).keygen(seed), /allowZeroKey requires a Weierstrass curve/);
   });
-  it('combineSigners/verify returns false on wrong-length signature', () => {
+  it('hybrid verify requires synchronous boolean results from signers and curves', () => {
+    const signer = ecSigner(ed25519);
+    const msg = Uint8Array.of(1, 2, 3);
+    const { secretKey, publicKey } = signer.keygen(new Uint8Array(32));
+    const sig = signer.sign(msg, secretKey);
+    for (const result of [Promise.resolve(true), 1, null]) {
+      const verify = () => result as unknown as boolean;
+      const combined = combineSigners(undefined, (seed) => seed, { ...signer, verify });
+      throws(() => combined.verify(sig, msg, publicKey), /signers\[0\].verify\(\).*boolean/);
+      const wrapped = ecSigner({ ...ed25519, verify });
+      throws(() => wrapped.verify(sig, msg, publicKey), /curve.verify\(\).*boolean/);
+    }
+  });
+  it('expandSeedXof validates the requested length', () => {
+    const expand = expandSeedXof(shake256);
+    eql(expand(new Uint8Array(32), 0).length, 0);
+    for (const bad of ['32', null, 32n])
+      throws(() => expand(new Uint8Array(32), bad as any), TypeError);
+    for (const bad of [NaN, 1.5, -1, 2 ** 53])
+      throws(() => expand(new Uint8Array(32), bad as any), RangeError);
+  });
+  it('combineSigners/ecSigner options bags reject null', () => {
+    const combined = combineSigners(32, expandSeedXof(shake256), ecSigner(ed25519), ml_dsa44);
+    const keys = combined.keygen(Uint8Array.from({ length: 32 }, (_, i) => i + 1));
+    const msg = new Uint8Array([1, 2, 3]);
+    const sig = combined.sign(msg, keys.secretKey, undefined);
+    eql(combined.verify(sig, msg, keys.publicKey, undefined), true);
+    throws(() => combined.sign(msg, keys.secretKey, null as any), TypeError);
+    throws(() => combined.verify(sig, msg, keys.publicKey, null as any), TypeError);
+    const ec = ecSigner(ed25519);
+    const ecKeys = ec.keygen(new Uint8Array(32));
+    const ecSig = ec.sign(msg, ecKeys.secretKey);
+    throws(() => ec.sign(msg, ecKeys.secretKey, null as any), TypeError);
+    throws(() => ec.verify(ecSig, msg, ecKeys.publicKey, null as any), TypeError);
+    for (const bad of [null, 0, 1, 'true']) {
+      throws(() => ecSigner(ed25519, bad as any), TypeError);
+      throws(() => _ecdhKem(x25519, bad as any), TypeError);
+    }
+  });
+  it('combineSigners/verify throws on wrong-length signature', () => {
     const combined = combineSigners(32, expandSeedXof(shake256), ecSigner(ed25519), ml_dsa44);
     const keys = combined.keygen(Uint8Array.from({ length: 32 }, (_, i) => i + 1));
     const msg = new Uint8Array([1, 2, 3]);
     const sig = combined.sign(msg, keys.secretKey);
     eql(combined.verify(sig, msg, keys.publicKey), true);
-    eql(combined.verify(sig.subarray(0, sig.length - 1), msg, keys.publicKey), false);
+    const bad = sig.slice();
+    bad[bad.length - 1] ^= 1;
+    eql(combined.verify(bad, msg, keys.publicKey), false);
+    throws(() => combined.verify(sig.subarray(0, sig.length - 1), msg, keys.publicKey), RangeError);
     const longer = new Uint8Array(sig.length + 1);
     longer.set(sig);
-    eql(combined.verify(longer, msg, keys.publicKey), false);
-    eql(combined.verify(new Uint8Array(0), msg, keys.publicKey), false);
+    throws(() => combined.verify(longer, msg, keys.publicKey), RangeError);
+    throws(() => combined.verify(new Uint8Array(0), msg, keys.publicKey), RangeError);
+    throws(() => combined.verify(sig, msg, keys.publicKey.subarray(1)), RangeError);
     throws(() => combined.verify(new Uint16Array(1) as any, msg, keys.publicKey), TypeError);
     // A signature-length failure must not hide a malformed aggregate public key.
     throws(() => combined.verify(new Uint8Array(), msg, new Uint8Array()), /publicKey/);
@@ -795,6 +870,18 @@ describe('Hybrids', () => {
       seed.fill(0);
       eql(keys.secretKey, skCopy);
       eql(kem.decapsulate(cipherText, keys.secretKey), sharedSecret);
+    }
+  });
+  it('ecSigner/_ecdhKem keygen secretKey is detached from caller seed', () => {
+    // Edwards/Montgomery curve.keygen(seed) returns the seed buffer itself as secretKey
+    for (const kg of [ecSigner(ed25519), _ecdhKem(x25519), ecSigner(p256), _ecdhKem(p256)]) {
+      const seed = Uint8Array.from({ length: kg.lengths.seed! }, (_, i) => i + 3);
+      const keys = kg.keygen(seed);
+      const skCopy = keys.secretKey.slice();
+      // Mutating the caller's seed after keygen must not change the returned secretKey
+      seed.fill(0);
+      eql(keys.secretKey, skCopy);
+      eql(kg.getPublicKey(keys.secretKey), keys.publicKey);
     }
   });
   it('methods work when destructured (no this-dependence)', () => {

@@ -8,15 +8,14 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
-import { abool } from '@noble/curves/utils.js';
-import { shake256 } from '@noble/hashes/sha3.js';
-import type { CHash } from '@noble/hashes/utils.js';
-import { genCrystals, type XOF, XOF128, XOF256 } from './_crystals.ts';
+import { keccakP } from '@noble/hashes/sha3.js';
+import { abool, type CHash, swap32IfBE } from '@noble/hashes/utils.js';
 import {
   abytes,
-  type BytesCoderLen,
   checkHash,
+  checkOptKeys,
   cleanBytes,
+  copyBytes,
   type CryptoKeys,
   equalBytes,
   getMessage,
@@ -24,13 +23,8 @@ import {
   randomBytes,
   type Signer,
   type SigOpts,
-  splitCoder,
-  type TArg,
-  type TRet,
   validateSigOpts,
   validateVerOpts,
-  checkOptKeys,
-  vecCoder,
   type VerOpts,
 } from './utils.ts';
 
@@ -58,10 +52,7 @@ const INTERNAL_SIG_OPT_KEYS = /* @__PURE__ */ Object.freeze([
 ] as const);
 const INTERNAL_VER_OPT_KEYS = /* @__PURE__ */ Object.freeze(['externalMu'] as const);
 
-function validateInternalOpts<T extends TArg<DSAInternalOpts>>(
-  opts: T,
-  allowed: readonly string[]
-): T {
+function validateInternalOpts<T extends DSAInternalOpts>(opts: T, allowed: readonly string[]): T {
   const normalized = checkOptKeys(opts, allowed);
   if (normalized.externalMu !== undefined) abool(normalized.externalMu, 'opts.externalMu');
   return normalized;
@@ -71,47 +62,45 @@ function validateInternalOpts<T extends TArg<DSAInternalOpts>>(
 export type DSAInternal = CryptoKeys & {
   lengths: Signer['lengths'];
   sign: (
-    msg: TArg<Uint8Array>,
-    secretKey: TArg<Uint8Array>,
-    opts?: TArg<Omit<SigOpts, 'context'> & DSAInternalOpts>
-  ) => TRet<Uint8Array>;
-  verify: (
-    sig: TArg<Uint8Array>,
-    msg: TArg<Uint8Array>,
-    pubKey: TArg<Uint8Array>,
-    opts?: TArg<DSAInternalOpts>
-  ) => boolean;
+    msg: Uint8Array,
+    secretKey: Uint8Array,
+    opts?: Omit<SigOpts, 'context'> & DSAInternalOpts
+  ) => Uint8Array<ArrayBuffer>;
+  verify: (sig: Uint8Array, msg: Uint8Array, pubKey: Uint8Array, opts?: DSAInternalOpts) => boolean;
 };
 /** Public ML-DSA signer surface. */
 export type DSA = Signer & {
-  internal: TRet<DSAInternal>;
+  internal: DSAInternal;
   securityLevel: number;
   /**
    * HashML-DSA (FIPS 204 §5.4) variant which signs a pre-hashed message.
    * @param hash - Approved hash, checked against the parameter set security level.
    * @returns Signer which pre-hashes `msg` before formatting `M'`.
    */
-  prehash: (hash: TArg<CHash>) => TRet<Signer>;
+  prehash: (hash: CHash) => Signer;
 };
 
 // Constants
 // FIPS 204 fixes ML-DSA over R = Z[X]/(X^256 + 1), so every polynomial has 256 coefficients.
 const N = 256;
-// 2**23 − 2**13 + 1, 23 bits: multiply will be 46. We have enough precision in JS to avoid bigints
+// q = 2**23 − 2**13 + 1 = 8380417 (23 bits).
 const Q = 8380417;
+const Q_HALF = 4190208; // (Q - 1) / 2
 // FIPS 204 §2.5 / Table 1 fixes zeta = 1753 as the 512th root of unity used by ML-DSA's NTT.
 const ROOT_OF_UNITY = 1753;
-// f = 256**−1 mod q, pow(256, -1, q) = 8347681 (python3)
+// f = 256**−1 mod q = 8347681; centered representative is f - q = -32736.
 const F = 8347681;
+const F_S = -32736; // F - Q
 // FIPS 204 Table 1 / §7.4 fixes d = 13 dropped low bits for Power2Round on t.
 const D = 13;
+const T0_BIAS = 4096; // 1 << (D - 1)
+const GAMMA1_17 = 131072; // 1 << 17
+const GAMMA1_19 = 524288; // 1 << 19
 // FIPS 204 Table 1 fixes gamma2 to (q-1)/88 for ML-DSA-44 and (q-1)/32 for ML-DSA-65/87;
 // §7.4 then uses alpha = 2*gamma2 for Decompose / MakeHint / UseHint.
 // Dilithium is kinda parametrized over GAMMA2, but everything will break with any other value.
 const GAMMA2_1 = Math.floor((Q - 1) / 88) | 0;
 const GAMMA2_2 = Math.floor((Q - 1) / 32) | 0;
-
-type XofGet = ReturnType<ReturnType<XOF>['get']>;
 
 /** Various lattice params. */
 /** Public ML-DSA parameter-set description. */
@@ -153,94 +142,703 @@ export const PARAMS: Record<string, DSAParam> = /* @__PURE__ */ (() =>
     }),
   } as const))();
 
-// NOTE: there is a lot cases where negative numbers used (with smod instead of mod).
-type Poly = Int32Array;
-const newPoly = (n: number): TRet<Int32Array> => new Int32Array(n) as TRet<Int32Array>;
+// Precomputed centered NTT twiddle factors `zeta^BitRev8(i) mod± q` and their float64 reciprocals
+// `zeta / q`. Kept in a pure IIFE so PARAMS-only bundles can tree-shake all NTT tables.
+//
+// FIPS 204 §3.6.4 ("No Floating-Point Arithmetic"): in JS every `number` is an IEEE 754 binary64
+// float with fixed round-to-nearest-even semantics. For performance (~15–30% faster than pure
+// 32-bit split-word Montgomery/Solinas in JS), the NTT and matrix-vector hot paths use float64
+// reciprocal quotient estimates (`z / Q`, `1 / Q`) paired with exact 32-bit `Math.imul` reductions
+// (so a ±1 quotient estimate only shifts the lazy representative by ±Q, staying congruent mod Q
+// within the headroom verified by `test/misc/unrolled-mldsa.js`), plus exact-integer `Float64Array`
+// accumulators (`<= 63*Q^2 < 2^53`). Keep this deviation in mind for strict §3.6.4 audits.
+const NTT_TABLES = /* @__PURE__ */ (() => {
+  const pows = new Int32Array(N);
+  pows[0] = 1;
+  for (let i = 1; i < N; i++) pows[i] = (pows[i - 1] * ROOT_OF_UNITY) % Q;
+  const zetasS = new Int32Array(N);
+  const zetasF = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    let brv = 0;
+    for (let b = 0, x = i; b < 8; b++, x >>= 1) brv = (brv << 1) | (x & 1);
+    const z = pows[brv];
+    const zs = z > Q_HALF ? z - Q : z;
+    zetasS[i] = zs;
+    zetasF[i] = zs / Q;
+  }
+  // Fold inverse-NTT normalization `F = 256^-1 mod q` into the last stage's twiddle `zeta[1]`.
+  const z1Raw = pows[128]; // BitRev8(1) = 128
+  const z1fRaw = (z1Raw * F) % Q;
+  const z1fS = z1fRaw > Q_HALF ? z1fRaw - Q : z1fRaw;
+  return { zetasS, zetasF, z1fS, z1fF: z1fS / Q, invQ: 1 / Q, fF: F_S / Q };
+})();
 
-// Shared CRYSTALS helper in the ML-DSA branch: non-Kyber mode, 8-bit bit-reversal,
-// and Int32Array polys because ordinary-form coefficients can be negative / centered.
-const crystals = /* @__PURE__ */ genCrystals({
-  N,
-  Q,
-  F,
-  ROOT_OF_UNITY,
-  newPoly,
-  isKyber: false,
-  brvBits: 8,
-});
+// Radix-4 lazy NTT / INTT (FIPS 204 Algorithms 41 & 42) in place on `a[off .. off+255]`.
+// Reduction uses exact 32-bit `Math.imul` paired with a float64 reciprocal quotient estimate:
+// `t = imul(b, z) - imul((b * (z / Q)) | 0, Q)`.
+// Forward NTT: inputs `|a[j]| < Q` stay within `[-9Q, 9Q]` across 8 lazy stages (zero `% Q`).
+// Inverse NTT: inputs `|a[j]| <= Q` stay within `256*Q < 2^31`; pass 4 folds `F = 256^-1 mod q`
+// directly into both outputs, returning coefficients in `[-Q, Q]`.
+// BEGIN generated ML-DSA NTT
+// Generated by test/misc/unrolled-mldsa.js from FIPS 204 Algorithms 41 & 42. Do not edit by hand.
+// prettier-ignore
+function nttForward(a: Int32Array, off: number): void {
+  const { zetasS, zetasF } = NTT_TABLES;
+  let k = 0;
+  for (let len = 128; len >= 2; len >>= 2) {
+    const half = len >> 1, step = len << 1;
+    for (let start = 0; start < N; start += step) {
+      const z0 = zetasS[++k], z0F = zetasF[k], k1 = k << 1;
+      const z1 = zetasS[k1], z1F = zetasF[k1], z2 = zetasS[k1 + 1], z2F = zetasF[k1 + 1];
+      for (let j = off + start, end = off + start + half; j < end; j++) {
+        const j1 = j + half, j2 = j + len, j3 = j2 + half;
+        const x0 = a[j], x1 = a[j1], x2 = a[j2], x3 = a[j3];
+        const t2 = (Math.imul(x2, z0) - Math.imul((x2 * z0F) | 0, Q)) | 0;
+        const t3 = (Math.imul(x3, z0) - Math.imul((x3 * z0F) | 0, Q)) | 0;
+        const y0 = (x0 + t2) | 0, y2 = (x0 - t2) | 0, y1 = (x1 + t3) | 0, y3 = (x1 - t3) | 0;
+        const u1 = (Math.imul(y1, z1) - Math.imul((y1 * z1F) | 0, Q)) | 0;
+        const u3 = (Math.imul(y3, z2) - Math.imul((y3 * z2F) | 0, Q)) | 0;
+        a[j] = (y0 + u1) | 0; a[j1] = (y0 - u1) | 0;
+        a[j2] = (y2 + u3) | 0; a[j3] = (y2 - u3) | 0;
+      }
+    }
+    k += N / len;
+  }
+}
 
-const id = <T>(n: T): T => n;
-type IdNum = (n: number) => number;
-
-// compress()/verify() must be compatible in both directions:
-// wrap the shared d-bit packer with the FIPS 204 SimpleBitPack / BitPack coefficient maps.
-// malformed-input rejection only happens through the optional verify hook.
-const polyCoder = (d: number, compress: IdNum = id, verify: IdNum = id) =>
-  crystals.bitsCoder(d, {
-    encode: (i: number) => compress(verify(i)),
-    decode: (i: number) => verify(compress(i)),
-  });
-
-// Mutates `a` in place; callers must pass same-length polynomials.
-// NOTE: conditional-reduction variants (as in ml-kem) were measured performance-neutral here —
-// int32 `%` with 23-bit Q is already cheap — so the simpler mod() form is kept for audit.
-const polyAdd = (a_: TArg<Poly>, b_: TArg<Poly>): TRet<Poly> => {
-  const a = a_ as Poly;
-  const b = b_ as Poly;
-  for (let i = 0; i < a.length; i++) a[i] = crystals.mod(a[i] + b[i]);
-  return a as TRet<Poly>;
-};
-// Mutates `a` in place; callers must pass same-length polynomials.
-const polySub = (a_: TArg<Poly>, b_: TArg<Poly>): TRet<Poly> => {
-  const a = a_ as Poly;
-  const b = b_ as Poly;
-  for (let i = 0; i < a.length; i++) a[i] = crystals.mod(a[i] - b[i]);
-  return a as TRet<Poly>;
-};
-
-// Mutates `p` in place and assumes it is a decoded `t1`-range polynomial.
-const polyShiftl = (p_: TArg<Poly>): TRet<Poly> => {
-  const p = p_ as Poly;
-  for (let i = 0; i < N; i++) p[i] <<= D;
-  return p as TRet<Poly>;
-};
-
-const polyChknorm = (p_: TArg<Poly>, B: number): boolean => {
-  const p = p_ as Poly;
-  // FIPS 204 Algorithms 7 and 8 express the same centered-norm check with explicit inequalities.
-  for (let i = 0; i < N; i++) if (Math.abs(crystals.smod(p[i])) >= B) return true;
-  return false;
-};
-
-// Both inputs must already be in NTT / `T_q` form.
-const MultiplyNTTs = (a_: TArg<Poly>, b_: TArg<Poly>): TRet<Poly> => {
-  const a = a_ as Poly;
-  const b = b_ as Poly;
-  // NOTE: we don't use montgomery reduction in code, since it requires 64 bit ints,
-  // which is not available in JS. mod(a[i] * b[i]) is ok, since Q is 23 bit,
-  // which means a[i] * b[i] is 46 bit, which is safe to use in JS. (number is 53 bits).
-  // Barrett reduction is slower than mod :(
-  const c = newPoly(N);
-  for (let i = 0; i < a.length; i++) c[i] = crystals.mod(a[i] * b[i]);
-  return c as TRet<Poly>;
-};
-
-// Return poly in NTT representation
-function RejNTTPoly(xof_: TArg<XofGet>): TRet<Poly> {
-  const xof = xof_ as XofGet;
-  // Samples a polynomial ∈ Tq. xof() must return byte lengths divisible by 3.
-  const r = newPoly(N);
-  // NOTE: we can represent 3xu24 as 4xu32, but it doesn't improve perf :(
-  for (let j = 0; j < N;) {
-    const b = xof();
-    if (b.length % 3) throw new Error('RejNTTPoly: unaligned block');
-    for (let i = 0; j < N && i <= b.length - 3; i += 3) {
-      // FIPS 204 Algorithm 14 clears the top bit of b2 before forming the 23-bit candidate.
-      const t = (b[i + 0] | (b[i + 1] << 8) | (b[i + 2] << 16)) & 0x7fffff; // 3 bytes
-      if (t < Q) r[j++] = t;
+// prettier-ignore
+function nttInverse(a: Int32Array, off: number): void {
+  const { zetasS, zetasF, z1fS, z1fF, fF } = NTT_TABLES;
+  for (let len = 1; len < 64; len <<= 2) {
+    const dbl = len << 1, step = len << 2;
+    for (let start = 0, kp = 128 / len - 1; start < N; start += step, kp--) {
+      const kR = kp << 1, kL = kR + 1;
+      const zL = zetasS[kL], zLF = zetasF[kL], zR = zetasS[kR], zRF = zetasF[kR];
+      const zP = zetasS[kp], zPF = zetasF[kp];
+      for (let j = off + start, end = off + start + len; j < end; j++) {
+        const j1 = j + len, j2 = j + dbl, j3 = j2 + len;
+        const x0 = a[j], x1 = a[j1], x2 = a[j2], x3 = a[j3];
+        const y0 = (x0 + x1) | 0, d0 = (x1 - x0) | 0;
+        const y1 = (Math.imul(d0, zL) - Math.imul((d0 * zLF) | 0, Q)) | 0;
+        const y2 = (x2 + x3) | 0, d1 = (x3 - x2) | 0;
+        const y3 = (Math.imul(d1, zR) - Math.imul((d1 * zRF) | 0, Q)) | 0;
+        a[j] = (y0 + y2) | 0;
+        const d2 = (y2 - y0) | 0;
+        a[j2] = (Math.imul(d2, zP) - Math.imul((d2 * zPF) | 0, Q)) | 0;
+        a[j1] = (y1 + y3) | 0;
+        const d3 = (y3 - y1) | 0;
+        a[j3] = (Math.imul(d3, zP) - Math.imul((d3 * zPF) | 0, Q)) | 0;
+      }
     }
   }
-  return r as TRet<Poly>;
+  // Final fused pair (len = 64, 128) with normalization factor F folded into outputs.
+  const zL = zetasS[3], zLF = zetasF[3], zR = zetasS[2], zRF = zetasF[2];
+  for (let j = off, end = off + 64; j < end; j++) {
+    const j1 = j + 64, j2 = j + 128, j3 = j + 192;
+    const x0 = a[j], x1 = a[j1], x2 = a[j2], x3 = a[j3];
+    const y0 = (x0 + x1) | 0, d0 = (x1 - x0) | 0;
+    const y1 = (Math.imul(d0, zL) - Math.imul((d0 * zLF) | 0, Q)) | 0;
+    const y2 = (x2 + x3) | 0, d1 = (x3 - x2) | 0;
+    const y3 = (Math.imul(d1, zR) - Math.imul((d1 * zRF) | 0, Q)) | 0;
+    const s0 = (y0 + y2) | 0, d2 = (y2 - y0) | 0;
+    a[j] = (Math.imul(s0, F_S) - Math.imul((s0 * fF) | 0, Q)) | 0;
+    a[j2] = (Math.imul(d2, z1fS) - Math.imul((d2 * z1fF) | 0, Q)) | 0;
+    const s1 = (y1 + y3) | 0, d3 = (y3 - y1) | 0;
+    a[j1] = (Math.imul(s1, F_S) - Math.imul((s1 * fF) | 0, Q)) | 0;
+    a[j3] = (Math.imul(d3, z1fS) - Math.imul((d3 * z1fF) | 0, Q)) | 0;
+  }
+}
+// END generated ML-DSA NTT
+
+// Pointwise NTT multiplication into `dst`. Inputs may be lazy (`|a|, |b| <= 9Q`,
+// so `|a*b| <= 81Q^2 < 2^53`). Output coefficients are guaranteed in `[-Q, Q]`.
+function mulNTTInto(dst: Int32Array, a: Int32Array, aOff: number, b: Int32Array): void {
+  const { invQ } = NTT_TABLES;
+  for (let i = 0; i < N; i++) {
+    const ai = a[aOff + i];
+    const bi = b[i];
+    const q = (ai * bi * invQ) | 0;
+    dst[i] = (Math.imul(ai, bi) - Math.imul(q, Q)) | 0;
+  }
+}
+
+// Branchless centered-norm check for polynomials already centered in `(-Q/2, Q/2]`.
+// Scans all N coefficients with no early exit inside a polynomial.
+function polyChknormCentered(p: Int32Array, off: number, B: number): boolean {
+  let bad = 0;
+  for (let i = off; i < off + N; i++) {
+    const v = p[i];
+    const m = v >> 31;
+    const abs = (v ^ m) - m;
+    bad |= (B - 1 - abs) >> 31;
+  }
+  return bad !== 0;
+}
+
+// Center lazy coefficients in place: `[-Q, Q]` (NTT^-1 output) -> `[-Q/2, Q/2]`.
+// Branchless: one conditional `+Q`, then one conditional `-Q`.
+function polyCenter(p: Int32Array): void {
+  for (let c = 0; c < N; c++) {
+    let t = p[c];
+    t = (t + ((t >> 31) & Q)) | 0;
+    p[c] = (t - (((Q_HALF - t) >> 31) & Q)) | 0;
+  }
+}
+
+// `(t1, t0) ← Power2Round((t + s2) mod q)`: FIPS 204 Algorithm 35 with d = 13, one polynomial.
+// `t` is lazy NTT^-1 output in `[-Q, Q]` and `s2` is in `[-ETA, ETA]`, so the sum spans
+// `[-Q-ETA, Q+ETA]`. It can sit just below `-Q`, where one conditional `+Q` leaves it negative
+// and Power2Round returns `t1 = 0` instead of 1023: a wrong public key for roughly one seed in
+// 10^4 to 10^5. Canonicalizing takes two conditional `+Q` steps, then one conditional `-Q`.
+// `t0` may alias `t`: every coefficient is read before it is written.
+function power2RoundInto(
+  t1: Int32Array,
+  t0: Int32Array,
+  t: Int32Array,
+  s2: Int32Array,
+  s2Off: number
+): void {
+  for (let c = 0; c < N; c++) {
+    let v = (t[c] + s2[s2Off + c]) | 0;
+    v = (v + ((v >> 31) & Q)) | 0;
+    v = (v + ((v >> 31) & Q)) | 0;
+    v = (v - (((Q - 1 - v) >> 31) & Q)) | 0;
+    const r1 = (v + 4095) >> D;
+    t1[c] = r1;
+    t0[c] = v - (r1 << D);
+  }
+}
+
+// Specialized FIPS 204 polynomial bit-packers (direct buffer offsets, zero intermediate allocs).
+// BEGIN generated ML-DSA bit-packers
+// Generated by test/misc/unrolled-mldsa.js from FIPS 204 BitPack. Do not edit by hand.
+// prettier-ignore
+function packT1(out: Uint8Array, outOff: number, p: Int32Array): void {
+  for (let i = 0; i < 64; i++) {
+    const j = i << 2, o = outOff + i * 5;
+    const t0 = p[j], t1 = p[j + 1], t2 = p[j + 2], t3 = p[j + 3];
+    out[o] = t0;
+    out[o + 1] = (t0 >> 8) | (t1 << 2);
+    out[o + 2] = (t1 >> 6) | (t2 << 4);
+    out[o + 3] = (t2 >> 4) | (t3 << 6);
+    out[o + 4] = t3 >> 2;
+  }
+}
+
+// prettier-ignore
+function unpackT1(out: Int32Array, src: Uint8Array, srcOff: number): void {
+  for (let i = 0; i < 64; i++) {
+    const j = i << 2, o = srcOff + i * 5;
+    const b0 = src[o], b1 = src[o + 1], b2 = src[o + 2], b3 = src[o + 3], b4 = src[o + 4];
+    out[j] = (b0 | ((b1 & 0x3) << 8));
+    out[j + 1] = ((b1 >> 2) | ((b2 & 0xf) << 6));
+    out[j + 2] = ((b2 >> 4) | ((b3 & 0x3f) << 4));
+    out[j + 3] = ((b3 >> 6) | (b4 << 2));
+  }
+}
+
+// prettier-ignore
+function packT0(out: Uint8Array, outOff: number, p: Int32Array): void {
+  for (let i = 0; i < 32; i++) {
+    const j = i << 3, o = outOff + i * 13;
+    const t0 = T0_BIAS - p[j], t1 = T0_BIAS - p[j + 1], t2 = T0_BIAS - p[j + 2], t3 = T0_BIAS - p[j + 3], t4 = T0_BIAS - p[j + 4], t5 = T0_BIAS - p[j + 5], t6 = T0_BIAS - p[j + 6], t7 = T0_BIAS - p[j + 7];
+    out[o] = t0;
+    out[o + 1] = (t0 >> 8) | (t1 << 5);
+    out[o + 2] = t1 >> 3;
+    out[o + 3] = (t1 >> 11) | (t2 << 2);
+    out[o + 4] = (t2 >> 6) | (t3 << 7);
+    out[o + 5] = t3 >> 1;
+    out[o + 6] = (t3 >> 9) | (t4 << 4);
+    out[o + 7] = t4 >> 4;
+    out[o + 8] = (t4 >> 12) | (t5 << 1);
+    out[o + 9] = (t5 >> 7) | (t6 << 6);
+    out[o + 10] = t6 >> 2;
+    out[o + 11] = (t6 >> 10) | (t7 << 3);
+    out[o + 12] = t7 >> 5;
+  }
+}
+
+// prettier-ignore
+function unpackT0(out: Int32Array, outOff: number, src: Uint8Array, srcOff: number): void {
+  for (let i = 0; i < 32; i++) {
+    const j = outOff + (i << 3), o = srcOff + i * 13;
+    const b0 = src[o], b1 = src[o + 1], b2 = src[o + 2], b3 = src[o + 3], b4 = src[o + 4], b5 = src[o + 5], b6 = src[o + 6], b7 = src[o + 7], b8 = src[o + 8], b9 = src[o + 9], b10 = src[o + 10], b11 = src[o + 11], b12 = src[o + 12];
+    out[j] = T0_BIAS - (b0 | ((b1 & 0x1f) << 8));
+    out[j + 1] = T0_BIAS - ((b1 >> 5) | (b2 << 3) | ((b3 & 0x3) << 11));
+    out[j + 2] = T0_BIAS - ((b3 >> 2) | ((b4 & 0x7f) << 6));
+    out[j + 3] = T0_BIAS - ((b4 >> 7) | (b5 << 1) | ((b6 & 0xf) << 9));
+    out[j + 4] = T0_BIAS - ((b6 >> 4) | (b7 << 4) | ((b8 & 0x1) << 12));
+    out[j + 5] = T0_BIAS - ((b8 >> 1) | ((b9 & 0x3f) << 7));
+    out[j + 6] = T0_BIAS - ((b9 >> 6) | (b10 << 2) | ((b11 & 0x7) << 10));
+    out[j + 7] = T0_BIAS - ((b11 >> 3) | (b12 << 5));
+  }
+}
+
+// prettier-ignore
+function packEta2(out: Uint8Array, outOff: number, p: Int32Array, pOff: number): void {
+  for (let i = 0; i < 32; i++) {
+    const j = pOff + (i << 3), o = outOff + i * 3;
+    const t0 = 2 - p[j], t1 = 2 - p[j + 1], t2 = 2 - p[j + 2], t3 = 2 - p[j + 3], t4 = 2 - p[j + 4], t5 = 2 - p[j + 5], t6 = 2 - p[j + 6], t7 = 2 - p[j + 7];
+    out[o] = t0 | (t1 << 3) | (t2 << 6);
+    out[o + 1] = (t2 >> 2) | (t3 << 1) | (t4 << 4) | (t5 << 7);
+    out[o + 2] = (t5 >> 1) | (t6 << 2) | (t7 << 5);
+  }
+}
+
+// prettier-ignore
+function unpackEta2(out: Int32Array, outOff: number, src: Uint8Array, srcOff: number): void {
+  for (let i = 0; i < 32; i++) {
+    const j = outOff + (i << 3), o = srcOff + i * 3;
+    const b0 = src[o], b1 = src[o + 1], b2 = src[o + 2];
+    const t0 = b0 & 0x7, t1 = ((b0 >> 3)) & 0x7, t2 = ((b0 >> 6) | ((b1 & 0x1) << 2)), t3 = ((b1 >> 1)) & 0x7, t4 = ((b1 >> 4)) & 0x7, t5 = ((b1 >> 7) | ((b2 & 0x3) << 1)), t6 = ((b2 >> 2)) & 0x7, t7 = b2 >> 5;
+    if ((t0 | t1 | t2 | t3 | t4 | t5 | t6 | t7) > 4 && (t0 > 4 || t1 > 4 || t2 > 4 || t3 > 4 || t4 > 4 || t5 > 4 || t6 > 4 || t7 > 4)) throw new Error('malformed key s1/s2 outside of ETA range [-2, 2]');
+    out[j] = 2 - t0;
+    out[j + 1] = 2 - t1;
+    out[j + 2] = 2 - t2;
+    out[j + 3] = 2 - t3;
+    out[j + 4] = 2 - t4;
+    out[j + 5] = 2 - t5;
+    out[j + 6] = 2 - t6;
+    out[j + 7] = 2 - t7;
+  }
+}
+
+// prettier-ignore
+function packEta4(out: Uint8Array, outOff: number, p: Int32Array, pOff: number): void {
+  for (let i = 0; i < 128; i++) {
+    const j = pOff + (i << 1), o = outOff + i;
+    const t0 = 4 - p[j], t1 = 4 - p[j + 1];
+    out[o] = t0 | (t1 << 4);
+  }
+}
+
+// prettier-ignore
+function unpackEta4(out: Int32Array, outOff: number, src: Uint8Array, srcOff: number): void {
+  for (let i = 0; i < 128; i++) {
+    const j = outOff + (i << 1), o = srcOff + i;
+    const b0 = src[o];
+    const t0 = b0 & 0xf, t1 = b0 >> 4;
+    if (t0 > 8 || t1 > 8) throw new Error('malformed key s1/s2 outside of ETA range [-4, 4]');
+    out[j] = 4 - t0;
+    out[j + 1] = 4 - t1;
+  }
+}
+
+// prettier-ignore
+function packZ18(out: Uint8Array, outOff: number, p: Int32Array, pOff: number): void {
+  for (let i = 0; i < 64; i++) {
+    const j = pOff + (i << 2), o = outOff + i * 9;
+    const t0 = GAMMA1_17 - p[j], t1 = GAMMA1_17 - p[j + 1], t2 = GAMMA1_17 - p[j + 2], t3 = GAMMA1_17 - p[j + 3];
+    out[o] = t0;
+    out[o + 1] = t0 >> 8;
+    out[o + 2] = (t0 >> 16) | (t1 << 2);
+    out[o + 3] = t1 >> 6;
+    out[o + 4] = (t1 >> 14) | (t2 << 4);
+    out[o + 5] = t2 >> 4;
+    out[o + 6] = (t2 >> 12) | (t3 << 6);
+    out[o + 7] = t3 >> 2;
+    out[o + 8] = t3 >> 10;
+  }
+}
+
+// prettier-ignore
+function unpackZ18(out: Int32Array, outOff: number, src: Uint8Array, srcOff: number): void {
+  for (let i = 0; i < 64; i++) {
+    const j = outOff + (i << 2), o = srcOff + i * 9;
+    const b0 = src[o], b1 = src[o + 1], b2 = src[o + 2], b3 = src[o + 3], b4 = src[o + 4], b5 = src[o + 5], b6 = src[o + 6], b7 = src[o + 7], b8 = src[o + 8];
+    out[j] = GAMMA1_17 - (b0 | (b1 << 8) | ((b2 & 0x3) << 16));
+    out[j + 1] = GAMMA1_17 - ((b2 >> 2) | (b3 << 6) | ((b4 & 0xf) << 14));
+    out[j + 2] = GAMMA1_17 - ((b4 >> 4) | (b5 << 4) | ((b6 & 0x3f) << 12));
+    out[j + 3] = GAMMA1_17 - ((b6 >> 6) | (b7 << 2) | (b8 << 10));
+  }
+}
+
+// prettier-ignore
+function packZ20(out: Uint8Array, outOff: number, p: Int32Array, pOff: number): void {
+  for (let i = 0; i < 128; i++) {
+    const j = pOff + (i << 1), o = outOff + i * 5;
+    const t0 = GAMMA1_19 - p[j], t1 = GAMMA1_19 - p[j + 1];
+    out[o] = t0;
+    out[o + 1] = t0 >> 8;
+    out[o + 2] = (t0 >> 16) | (t1 << 4);
+    out[o + 3] = t1 >> 4;
+    out[o + 4] = t1 >> 12;
+  }
+}
+
+// prettier-ignore
+function unpackZ20(out: Int32Array, outOff: number, src: Uint8Array, srcOff: number): void {
+  for (let i = 0; i < 128; i++) {
+    const j = outOff + (i << 1), o = srcOff + i * 5;
+    const b0 = src[o], b1 = src[o + 1], b2 = src[o + 2], b3 = src[o + 3], b4 = src[o + 4];
+    out[j] = GAMMA1_19 - (b0 | (b1 << 8) | ((b2 & 0xf) << 16));
+    out[j + 1] = GAMMA1_19 - ((b2 >> 4) | (b3 << 4) | (b4 << 12));
+  }
+}
+// END generated ML-DSA bit-packers
+
+// Per-call Keccak sponge (no module-global state; wiped by caller in `finally`).
+// Uses `@noble/hashes`'s `keccakP` directly with big-endian byte-swap guards so we avoid
+// allocating 56+ `Keccak` instances and copying squeezed blocks during ExpandA / ExpandMask.
+type Sponge = { st: Uint8Array; st32: Uint32Array };
+function newSponge(): Sponge {
+  const buf = new ArrayBuffer(200);
+  return { st: new Uint8Array(buf), st32: new Uint32Array(buf) };
+}
+function permute(st32: Uint32Array): void {
+  swap32IfBE(st32);
+  keccakP(st32);
+  swap32IfBE(st32);
+}
+
+function shake256Absorb(
+  sp: Sponge,
+  in1: Uint8Array,
+  in2: Uint8Array | null,
+  in3: Uint8Array | null
+): void {
+  const { st, st32 } = sp;
+  st32.fill(0);
+  let pos = 0;
+  const absorb = (buf: Uint8Array) => {
+    const len = buf.length;
+    let i = 0;
+    if (pos === 0 && (buf.byteOffset & 3) === 0 && len >= 136) {
+      const b32 = new Uint32Array(buf.buffer, buf.byteOffset, len >> 2);
+      let w = 0;
+      while (len - i >= 136) {
+        for (let k = 0; k < 34; k++) st32[k] ^= b32[w + k];
+        permute(st32);
+        w += 34;
+        i += 136;
+      }
+    }
+    while (i < len) {
+      st[pos++] ^= buf[i++];
+      if (pos === 136) {
+        permute(st32);
+        pos = 0;
+      }
+    }
+  };
+  absorb(in1);
+  if (in2) absorb(in2);
+  if (in3) absorb(in3);
+  st[pos] ^= 0x1f;
+  st[135] ^= 0x80;
+  permute(st32);
+}
+
+function shake256Fixed(
+  sp: Sponge,
+  in1: Uint8Array,
+  in2: Uint8Array | null,
+  in3: Uint8Array | null,
+  out: Uint8Array
+): void {
+  shake256Absorb(sp, in1, in2, in3);
+  const { st, st32 } = sp;
+  let pos = 0;
+  const len = out.length;
+  while (pos < len) {
+    if (pos > 0) permute(st32);
+    const take = Math.min(136, len - pos);
+    out.set(st.subarray(0, take), pos);
+    pos += take;
+  }
+}
+
+// FIPS 204 Algorithm 30 (RejNTTPoly): sample one NTT-domain poly from SHAKE128(rho || j || i).
+function expandPolyA(
+  sp: Sponge,
+  rho: Uint8Array,
+  j: number,
+  i: number,
+  out: Int32Array,
+  outOff: number
+): void {
+  const { st, st32 } = sp;
+  st32.fill(0);
+  st.set(rho, 0);
+  st[32] = j;
+  st[33] = i;
+  st[34] = 0x1f;
+  st[167] = 0x80;
+  let cnt = 0;
+  while (cnt < N) {
+    permute(st32);
+    for (let p = 0; p < 168 && cnt < N; p += 3) {
+      const t = (st[p] | (st[p + 1] << 8) | (st[p + 2] << 16)) & 0x7fffff;
+      if (t < Q) out[outOff + cnt++] = t;
+    }
+  }
+}
+
+// Fused RejNTTPoly + float64 multiply-accumulate for keygen, getPublicKey, and verify.
+// `rho` is public so rejection depends only on public seed; `sHat` is accessed sequentially 0..255.
+function expandPolyAMAC(
+  sp: Sponge,
+  rho: Uint8Array,
+  j: number,
+  i: number,
+  acc: Float64Array,
+  sHat: Int32Array,
+  sOff: number
+): void {
+  const { st, st32 } = sp;
+  st32.fill(0);
+  st.set(rho, 0);
+  st[32] = j;
+  st[33] = i;
+  st[34] = 0x1f;
+  st[167] = 0x80;
+  let cnt = 0;
+  while (cnt < N) {
+    permute(st32);
+    for (let p = 0; p < 168 && cnt < N; p += 3) {
+      const t = (st[p] | (st[p + 1] << 8) | (st[p + 2] << 16)) & 0x7fffff;
+      if (t < Q) {
+        acc[cnt] += t * sHat[sOff + cnt];
+        cnt++;
+      }
+    }
+  }
+}
+
+// FIPS 204 Algorithm 31 (RejBoundedPoly): sample secret noise polynomial in [-ETA, ETA].
+function expandEta(
+  sp: Sponge,
+  rhoPrime: Uint8Array,
+  nonce: number,
+  eta: number,
+  out: Int32Array,
+  outOff: number
+): void {
+  const { st, st32 } = sp;
+  st32.fill(0);
+  st.set(rhoPrime, 0);
+  st[64] = nonce & 0xff;
+  st[65] = (nonce >> 8) & 0xff;
+  st[66] = 0x1f;
+  st[135] = 0x80;
+  let cnt = 0;
+  if (eta === 2) {
+    while (cnt < N) {
+      permute(st32);
+      for (let p = 0; p < 136 && cnt < N; p++) {
+        const b = st[p];
+        const t0 = b & 0x0f;
+        const t1 = b >> 4;
+        // Branchless `t % 5` for t in 0..14 via `(205 * t) >> 10` (exact floor(t / 5)).
+        if (t0 < 15) out[outOff + cnt++] = 2 - (t0 - ((205 * t0) >> 10) * 5);
+        if (t1 < 15 && cnt < N) out[outOff + cnt++] = 2 - (t1 - ((205 * t1) >> 10) * 5);
+      }
+    }
+  } else {
+    while (cnt < N) {
+      permute(st32);
+      for (let p = 0; p < 136 && cnt < N; p++) {
+        const b = st[p];
+        const t0 = b & 0x0f;
+        const t1 = b >> 4;
+        if (t0 < 9) out[outOff + cnt++] = 4 - t0;
+        if (t1 < 9 && cnt < N) out[outOff + cnt++] = 4 - t1;
+      }
+    }
+  }
+}
+
+// FIPS 204 Algorithm 29 (SampleInBall): polynomial in {-1, 0, 1} with Hamming weight TAU <= 60.
+function sampleInBall(sp: Sponge, seed: Uint8Array, tau: number, out: Int32Array): void {
+  out.fill(0);
+  shake256Absorb(sp, seed, null, null);
+  const { st, st32 } = sp;
+  let signsLo = (st[0] | (st[1] << 8) | (st[2] << 16) | (st[3] << 24)) >>> 0;
+  let signsHi = (st[4] | (st[5] << 8) | (st[6] << 16) | (st[7] << 24)) >>> 0;
+  let pos = 8;
+  const start = N - tau;
+  for (let i = start; i < N; i++) {
+    let b: number;
+    do {
+      if (pos >= 136) {
+        permute(st32);
+        pos = 0;
+      }
+      b = st[pos++];
+    } while (b > i);
+    out[i] = out[b];
+    const bit = i - start < 32 ? signsLo & 1 : signsHi & 1;
+    if (i - start < 32) signsLo >>>= 1;
+    else signsHi >>>= 1;
+    out[b] = 1 - (bit << 1);
+  }
+}
+
+// Decompose-based rounding kernels (FIPS 204 §7.4: HighBits / LowBits / UseHint) specialized for
+// one `gamma2`. Kept outside getDilithium() so tests can sweep each kernel over the whole lazy
+// range its callers produce, not just canonical `[0, Q-1]` inputs.
+function getRounding(GAMMA2: number) {
+  const isGamma2_2 = GAMMA2 === GAMMA2_2;
+  const ALPHA = 2 * GAMMA2;
+
+  // Canonicalize `w[wOff..]` from `[-Q, Q]` into `[0, Q-1]`, extract `w1 = HighBits(w)`,
+  // and pack `w1` directly into `w1Out[w1PackOff..]` (4-bit for 65/87, 6-bit for 44).
+  // Both magic-multiplier HighBits formulas are exhaustively verified over all q elements of Z_q.
+  const highBitsAndPackW1 = (
+    w: Int32Array,
+    wOff: number,
+    w1: Uint8Array,
+    w1Out: Uint8Array,
+    w1PackOff: number
+  ): void => {
+    if (isGamma2_2) {
+      for (let c = 0; c < N; c += 2) {
+        let v0 = w[wOff + c];
+        v0 = (v0 + ((v0 >> 31) & Q)) | 0;
+        v0 = (v0 - (((Q - 1 - v0) >> 31) & Q)) | 0;
+        w[wOff + c] = v0;
+        const h0 = ((Math.imul((v0 + 127) >> 7, 1025) + (1 << 21)) >> 22) & 15;
+        w1[wOff + c] = h0;
+
+        let v1 = w[wOff + c + 1];
+        v1 = (v1 + ((v1 >> 31) & Q)) | 0;
+        v1 = (v1 - (((Q - 1 - v1) >> 31) & Q)) | 0;
+        w[wOff + c + 1] = v1;
+        const h1 = ((Math.imul((v1 + 127) >> 7, 1025) + (1 << 21)) >> 22) & 15;
+        w1[wOff + c + 1] = h1;
+
+        w1Out[w1PackOff++] = h0 | (h1 << 4);
+      }
+    } else {
+      for (let c = 0; c < N; c += 4) {
+        let v0 = w[wOff + c];
+        v0 = (v0 + ((v0 >> 31) & Q)) | 0;
+        v0 = (v0 - (((Q - 1 - v0) >> 31) & Q)) | 0;
+        w[wOff + c] = v0;
+        let h0 = (Math.imul((v0 + 127) >> 7, 11275) + (1 << 23)) >> 24;
+        h0 ^= ((43 - h0) >> 31) & h0;
+        w1[wOff + c] = h0;
+
+        let v1 = w[wOff + c + 1];
+        v1 = (v1 + ((v1 >> 31) & Q)) | 0;
+        v1 = (v1 - (((Q - 1 - v1) >> 31) & Q)) | 0;
+        w[wOff + c + 1] = v1;
+        let h1 = (Math.imul((v1 + 127) >> 7, 11275) + (1 << 23)) >> 24;
+        h1 ^= ((43 - h1) >> 31) & h1;
+        w1[wOff + c + 1] = h1;
+
+        let v2 = w[wOff + c + 2];
+        v2 = (v2 + ((v2 >> 31) & Q)) | 0;
+        v2 = (v2 - (((Q - 1 - v2) >> 31) & Q)) | 0;
+        w[wOff + c + 2] = v2;
+        let h2 = (Math.imul((v2 + 127) >> 7, 11275) + (1 << 23)) >> 24;
+        h2 ^= ((43 - h2) >> 31) & h2;
+        w1[wOff + c + 2] = h2;
+
+        let v3 = w[wOff + c + 3];
+        v3 = (v3 + ((v3 >> 31) & Q)) | 0;
+        v3 = (v3 - (((Q - 1 - v3) >> 31) & Q)) | 0;
+        w[wOff + c + 3] = v3;
+        let h3 = (Math.imul((v3 + 127) >> 7, 11275) + (1 << 23)) >> 24;
+        h3 ^= ((43 - h3) >> 31) & h3;
+        w1[wOff + c + 3] = h3;
+
+        w1Out[w1PackOff++] = h0 | (h1 << 6);
+        w1Out[w1PackOff++] = (h1 >> 2) | (h2 << 4);
+        w1Out[w1PackOff++] = (h2 >> 4) | (h3 << 2);
+      }
+    }
+  };
+
+  // Compute `r0 = LowBits(w[rOff..] - cs2)` into `r0All[rOff..]`, branchlessly over Z_q.
+  const lowBitsSub = (r0All: Int32Array, rOff: number, w: Int32Array, cs2: Int32Array): void => {
+    if (isGamma2_2) {
+      for (let c = 0; c < N; c++) {
+        let t = cs2[c];
+        t = (t + ((t >> 31) & Q)) | 0;
+        t = (t - (((Q_HALF - t) >> 31) & Q)) | 0;
+        let v = (w[rOff + c] - t) | 0;
+        v = (v + ((v >> 31) & Q)) | 0;
+        v = (v - (((Q - 1 - v) >> 31) & Q)) | 0;
+        const a1 = ((Math.imul((v + 127) >> 7, 1025) + (1 << 21)) >> 22) & 15;
+        let a0 = (v - Math.imul(a1, ALPHA)) | 0;
+        a0 = (a0 - (((Q_HALF - a0) >> 31) & Q)) | 0;
+        r0All[rOff + c] = a0;
+      }
+    } else {
+      for (let c = 0; c < N; c++) {
+        let t = cs2[c];
+        t = (t + ((t >> 31) & Q)) | 0;
+        t = (t - (((Q_HALF - t) >> 31) & Q)) | 0;
+        let v = (w[rOff + c] - t) | 0;
+        v = (v + ((v >> 31) & Q)) | 0;
+        v = (v - (((Q - 1 - v) >> 31) & Q)) | 0;
+        let a1 = (Math.imul((v + 127) >> 7, 11275) + (1 << 23)) >> 24;
+        a1 ^= ((43 - a1) >> 31) & a1;
+        let a0 = (v - Math.imul(a1, ALPHA)) | 0;
+        a0 = (a0 - (((Q_HALF - a0) >> 31) & Q)) | 0;
+        r0All[rOff + c] = a0;
+      }
+    }
+  };
+
+  // Recover `w'1 = UseHint(hRow, wApprox)` and pack directly into `w1Out[w1PackOff..]`.
+  const useHintAndPackW1 = (
+    wApprox: Int32Array,
+    hRow: Uint8Array,
+    w1Out: Uint8Array,
+    w1PackOff: number
+  ): void => {
+    if (isGamma2_2) {
+      for (let c = 0; c < N; c += 2) {
+        let v0 = wApprox[c];
+        v0 = (v0 + ((v0 >> 31) & Q)) | 0;
+        v0 = (v0 - (((Q - 1 - v0) >> 31) & Q)) | 0;
+        let a10 = ((Math.imul((v0 + 127) >> 7, 1025) + (1 << 21)) >> 22) & 15;
+        if (hRow[c]) {
+          let a00 = (v0 - Math.imul(a10, ALPHA)) | 0;
+          a00 = (a00 - (((Q_HALF - a00) >> 31) & Q)) | 0;
+          a10 = a00 > 0 ? (a10 + 1) & 15 : (a10 - 1) & 15;
+        }
+
+        let v1 = wApprox[c + 1];
+        v1 = (v1 + ((v1 >> 31) & Q)) | 0;
+        v1 = (v1 - (((Q - 1 - v1) >> 31) & Q)) | 0;
+        let a11 = ((Math.imul((v1 + 127) >> 7, 1025) + (1 << 21)) >> 22) & 15;
+        if (hRow[c + 1]) {
+          let a01 = (v1 - Math.imul(a11, ALPHA)) | 0;
+          a01 = (a01 - (((Q_HALF - a01) >> 31) & Q)) | 0;
+          a11 = a01 > 0 ? (a11 + 1) & 15 : (a11 - 1) & 15;
+        }
+        w1Out[w1PackOff++] = a10 | (a11 << 4);
+      }
+    } else {
+      const useOne = (idx: number): number => {
+        let v = wApprox[idx];
+        v = (v + ((v >> 31) & Q)) | 0;
+        v = (v - (((Q - 1 - v) >> 31) & Q)) | 0;
+        let a1 = (Math.imul((v + 127) >> 7, 11275) + (1 << 23)) >> 24;
+        a1 ^= ((43 - a1) >> 31) & a1;
+        if (hRow[idx]) {
+          let a0 = (v - Math.imul(a1, ALPHA)) | 0;
+          a0 = (a0 - (((Q_HALF - a0) >> 31) & Q)) | 0;
+          a1 = a0 > 0 ? (a1 === 43 ? 0 : a1 + 1) : a1 === 0 ? 43 : a1 - 1;
+        }
+        return a1;
+      };
+      for (let c = 0; c < N; c += 4) {
+        const a0 = useOne(c);
+        const a1 = useOne(c + 1);
+        const a2 = useOne(c + 2);
+        const a3 = useOne(c + 3);
+        w1Out[w1PackOff++] = a0 | (a1 << 6);
+        w1Out[w1PackOff++] = (a1 >> 2) | (a2 << 4);
+        w1Out[w1PackOff++] = (a2 >> 4) | (a3 << 2);
+      }
+    }
+  };
+
+  return { highBitsAndPackW1, lowBitsSub, useHintAndPackW1 };
 }
 
 type DilithiumOpts = {
@@ -254,231 +852,128 @@ type DilithiumOpts = {
   C_TILDE_BYTES: number;
   CRH_BYTES: number;
   TR_BYTES: number;
-  XOF128: XOF;
-  XOF256: XOF;
   securityLevel: number;
 };
 
 // Instantiate one ML-DSA parameter set from the Table 1 lattice constants plus the
 // Table 2 byte lengths / hash-width choices used by the public wrappers below.
-function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
+function getDilithium(opts_: DilithiumOpts): DSA {
   const opts = opts_ as DilithiumOpts;
   const { K, L, GAMMA1, GAMMA2, TAU, ETA, OMEGA } = opts;
-  const { CRH_BYTES, TR_BYTES, C_TILDE_BYTES, XOF128, XOF256, securityLevel } = opts;
+  const { CRH_BYTES, TR_BYTES, C_TILDE_BYTES, securityLevel } = opts;
 
   if (![2, 4].includes(ETA)) throw new Error('Wrong ETA');
-  if (![1 << 17, 1 << 19].includes(GAMMA1)) throw new Error('Wrong GAMMA1');
+  if (![GAMMA1_17, GAMMA1_19].includes(GAMMA1)) throw new Error('Wrong GAMMA1');
   if (![GAMMA2_1, GAMMA2_2].includes(GAMMA2)) throw new Error('Wrong GAMMA2');
   const BETA = TAU * ETA;
+  const isGamma2_2 = GAMMA2 === GAMMA2_2;
+  const INV_Q = 1 / Q;
+  const { highBitsAndPackW1, lowBitsSub, useHintAndPackW1 } = getRounding(GAMMA2);
 
-  const decompose = (r: number) => {
-    // Decomposes r into (r1, r0) such that r ≡ r1(2γ2) + r0 mod q.
-    const rPlus = crystals.mod(r);
-    const r0 = crystals.smod(rPlus, 2 * GAMMA2) | 0;
-    // FIPS 204 Algorithm 36 folds the top bucket `q-1` back to `(r1, r0) = (0, r0-1)`.
-    if (rPlus - r0 === Q - 1) return { r1: 0 | 0, r0: (r0 - 1) | 0 };
-    const r1 = Math.floor((rPlus - r0) / (2 * GAMMA2)) | 0;
-    return { r1, r0 }; // r1 = HighBits, r0 = LowBits
-  };
+  const ETA_POLY_BYTES = ETA === 2 ? 96 : 128;
+  const Z_POLY_BYTES = GAMMA1 === GAMMA1_17 ? 576 : 640;
+  const W1_POLY_BYTES = isGamma2_2 ? 128 : 192;
+  const PK_LEN = 32 + K * 320;
+  const SK_LEN = 32 + 32 + TR_BYTES + (L + K) * ETA_POLY_BYTES + K * 416;
+  const SIG_LEN = C_TILDE_BYTES + L * Z_POLY_BYTES + OMEGA + K;
 
-  const HighBits = (r: number) => decompose(r).r1;
-  const LowBits = (r: number) => decompose(r).r0;
-  const MakeHint = (z: number, r: number) => {
-    // Compute hint bit indicating whether adding z to r alters the high bits of r.
-    // FIPS 204 §6.2 also permits the Section 5.1 alternative from [6], which uses the
-    // transformed low-bits/high-bits state at this call site instead of Algorithm 39 literally.
-    // This optimized predicate only applies to those transformed Section 5.1 inputs; it is
-    // not a drop-in replacement for Algorithm 39 on arbitrary `(z, r)` pairs.
+  const packEta = ETA === 2 ? packEta2 : packEta4;
+  const unpackEta = ETA === 2 ? unpackEta2 : unpackEta4;
+  const packZ = GAMMA1 === GAMMA1_17 ? packZ18 : packZ20;
+  const unpackZ = GAMMA1 === GAMMA1_17 ? unpackZ18 : unpackZ20;
 
-    // From dilithium code
-    const res0 = z <= GAMMA2 || z > Q - GAMMA2 || (z === Q - GAMMA2 && r === 0) ? 0 : 1;
-    // from FIPS204:
-    // // const r1 = HighBits(r);
-    // // const v1 = HighBits(r + z);
-    // // const res1 = +(r1 !== v1);
-    // But they return different results! However, decompose is same.
-    // So, either there is a bug in Dilithium ref implementation or in FIPS204.
-    // For now, lets use dilithium one, so test vectors can be passed.
-    // The round-3 Dilithium / ML-DSA code uses the same low-bits / high-bits convention after
-    // `r0 += ct0`.
-    // See dilithium-py README section "Optimising decomposition and making hints".
-    return res0;
-  };
-
-  // m = (q-1)/(2γ2): 44 for ML-DSA-44, 16 for 65/87. Hoisted out of UseHint, which runs
-  // per coefficient during verification.
-  const HINT_M = Math.floor((Q - 1) / (2 * GAMMA2));
-  const UseHint = (h: number, r: number) => {
-    // Returns the high bits of r adjusted according to hint h
-    const { r1, r0 } = decompose(r);
-    // 3: if h = 1 and r0 > 0 return (r1 + 1) mod m
-    // 4: if h = 1 and r0 ≤ 0 return (r1 − 1) mod m
-    if (h === 1)
-      return r0 > 0 ? crystals.mod(r1 + 1, HINT_M) | 0 : crystals.mod(r1 - 1, HINT_M) | 0;
-    return r1 | 0;
-  };
-  const Power2Round = (r: number) => {
-    // Decomposes r into (r1, r0) such that r ≡ r1*(2**d) + r0 mod q.
-    const rPlus = crystals.mod(r);
-    const r0 = crystals.smod(rPlus, 2 ** D) | 0;
-    return { r1: Math.floor((rPlus - r0) / 2 ** D) | 0, r0 };
-  };
-
-  const hintCoder: BytesCoderLen<Poly[] | false> = {
-    bytesLen: OMEGA + K,
-    encode: (h_: TArg<Poly[] | false>): TRet<Uint8Array> => {
-      const h = h_ as Poly[] | false;
-      if (h === false) throw new Error('hint.encode: hint is false'); // should never happen
-      const res = new Uint8Array(OMEGA + K);
-      for (let i = 0, k = 0; i < K; i++) {
-        for (let j = 0; j < N; j++) if (h[i][j] !== 0) res[k++] = j;
-        res[OMEGA + i] = k;
+  // Fused float64 row dot product `w[wOff..wOff+255] = sum_{j=0}^{L-1} A[i][j] * z[j] mod Q`.
+  // Worst-case unreduced magnitude is `7 * Q * 9*Q = 63*Q^2 ≈ 4.42e15 < 2^53` (exact in float64),
+  // with quotient `<= 63*Q < 2^29 << 2^31`, so one reduction suffices and outputs lie in `[-Q, Q]`.
+  const matRowMul = (
+    w: Int32Array,
+    wOff: number,
+    A: Int32Array,
+    aRow: number,
+    z: Int32Array
+  ): void => {
+    const a0 = aRow;
+    const a1 = aRow + 256;
+    const a2 = aRow + 512;
+    const a3 = aRow + 768;
+    if (L === 7) {
+      const a4 = aRow + 1024;
+      const a5 = aRow + 1280;
+      const a6 = aRow + 1536;
+      for (let c = 0; c < N; c++) {
+        const sum =
+          A[a0 + c] * z[c] +
+          A[a1 + c] * z[256 + c] +
+          A[a2 + c] * z[512 + c] +
+          A[a3 + c] * z[768 + c] +
+          A[a4 + c] * z[1024 + c] +
+          A[a5 + c] * z[1280 + c] +
+          A[a6 + c] * z[1536 + c];
+        w[wOff + c] = (sum - ((sum * INV_Q) | 0) * Q) | 0;
       }
-      return res as TRet<Uint8Array>;
-    },
-    decode: (buf: TArg<Uint8Array>): TRet<Poly[] | false> => {
-      const h = [];
-      let k = 0;
-      for (let i = 0; i < K; i++) {
-        const hi = newPoly(N);
-        if (buf[OMEGA + i] < k || buf[OMEGA + i] > OMEGA) return false as TRet<false>;
-        for (let j = k; j < buf[OMEGA + i]; j++) {
-          if (j > k && buf[j] <= buf[j - 1]) return false as TRet<false>;
-          hi[buf[j]] = 1;
-        }
-        k = buf[OMEGA + i];
-        h.push(hi);
+    } else if (L === 5) {
+      const a4 = aRow + 1024;
+      for (let c = 0; c < N; c++) {
+        const sum =
+          A[a0 + c] * z[c] +
+          A[a1 + c] * z[256 + c] +
+          A[a2 + c] * z[512 + c] +
+          A[a3 + c] * z[768 + c] +
+          A[a4 + c] * z[1024 + c];
+        w[wOff + c] = (sum - ((sum * INV_Q) | 0) * Q) | 0;
       }
-      for (let j = k; j < OMEGA; j++) if (buf[j] !== 0) return false as TRet<false>;
-      return h as TRet<Poly[]>;
-    },
-  };
-
-  const ETACoder = polyCoder(
-    ETA === 2 ? 3 : 4,
-    (i: number) => ETA - i,
-    (i: number) => {
-      if (!(-ETA <= i && i <= ETA))
-        throw new Error(`malformed key s1/s3 ${i} outside of ETA range [${-ETA}, ${ETA}]`);
-      return i;
-    }
-  );
-  const T0Coder = polyCoder(13, (i: number) => (1 << (D - 1)) - i);
-  const T1Coder = polyCoder(10);
-  // Requires smod. Need to fix!
-  const ZCoder = polyCoder(GAMMA1 === 1 << 17 ? 18 : 20, (i: number) => crystals.smod(GAMMA1 - i));
-  const W1Coder = polyCoder(GAMMA2 === GAMMA2_1 ? 6 : 4);
-  const W1Vec = vecCoder(W1Coder, K);
-  // Main structures
-  const publicCoder = splitCoder('publicKey', 32, vecCoder(T1Coder, K));
-  const secretCoder = splitCoder(
-    'secretKey',
-    32,
-    32,
-    TR_BYTES,
-    vecCoder(ETACoder, L),
-    vecCoder(ETACoder, K),
-    vecCoder(T0Coder, K)
-  );
-  const sigCoder = splitCoder('signature', C_TILDE_BYTES, vecCoder(ZCoder, L), hintCoder);
-  const CoefFromHalfByte =
-    ETA === 2
-      ? (n: number) => (n < 15 ? 2 - (n % 5) : false)
-      : (n: number) => (n < 9 ? 4 - n : false);
-
-  // Return poly in ordinary representation.
-  // This helper returns ordinary-form `[-ETA, ETA]` coefficients for ExpandS; callers apply
-  // `NTT.encode()` later when needed.
-  function RejBoundedPoly(xof_: TArg<XofGet>): TRet<Poly> {
-    const xof = xof_ as XofGet;
-    // Samples an element a ∈ Rq with coeffcients in [−η, η] computed via rejection sampling from ρ.
-    const r: Poly = newPoly(N);
-    for (let j = 0; j < N;) {
-      const b = xof();
-      for (let i = 0; j < N && i < b.length; i += 1) {
-        // half byte. Should be superfast with vector instructions. But very slow with js :(
-        const d1 = CoefFromHalfByte(b[i] & 0x0f);
-        const d2 = CoefFromHalfByte((b[i] >> 4) & 0x0f);
-        if (d1 !== false) r[j++] = d1;
-        if (j < N && d2 !== false) r[j++] = d2;
+    } else {
+      for (let c = 0; c < N; c++) {
+        const sum =
+          A[a0 + c] * z[c] +
+          A[a1 + c] * z[256 + c] +
+          A[a2 + c] * z[512 + c] +
+          A[a3 + c] * z[768 + c];
+        w[wOff + c] = (sum - ((sum * INV_Q) | 0) * Q) | 0;
       }
     }
-    return r as TRet<Poly>;
-  }
-
-  const SampleInBall = (seed: TArg<Uint8Array>): TRet<Poly> => {
-    // Samples a polynomial c ∈ Rq with coeffcients from {−1, 0, 1} and Hamming weight τ
-    const pre = newPoly(N);
-    const s = shake256.create({}).update(seed);
-    const buf = new Uint8Array(shake256.blockLen);
-    s.xofInto(buf);
-    // FIPS 204 Algorithm 29 uses the first 8 squeezed bytes as the 64 sign bits `h`,
-    // then rejection-samples coefficient positions from the remaining XOF stream.
-    const masks = buf.slice(0, 8);
-    for (let i = N - TAU, pos = 8, maskPos = 0, maskBit = 0; i < N; i++) {
-      let b = i + 1;
-      for (; b > i;) {
-        b = buf[pos++];
-        if (pos < shake256.blockLen) continue;
-        s.xofInto(buf);
-        pos = 0;
-      }
-      pre[i] = pre[b];
-      pre[b] = 1 - (((masks[maskPos] >> maskBit++) & 1) << 1);
-      if (maskBit >= 8) {
-        maskPos++;
-        maskBit = 0;
-      }
-    }
-    return pre as TRet<Poly>;
   };
 
-  const polyPowerRound = (p_: TArg<Poly>) => {
-    const p = p_ as Poly;
-    const res0 = newPoly(N);
-    const res1 = newPoly(N);
-    for (let i = 0; i < p.length; i++) {
-      const { r0, r1 } = Power2Round(p[i]);
-      res0[i] = r0;
-      res1[i] = r1;
+  // FIPS 204 Algorithm 34 (ExpandMask): squeeze Z_POLY_BYTES (576 or 640) from SHAKE256.
+  const expandMask = (
+    sp: Sponge,
+    rhoPrime: Uint8Array,
+    kappa: number,
+    maskBuf: Uint8Array,
+    out: Int32Array,
+    outOff: number
+  ): void => {
+    const { st, st32 } = sp;
+    st32.fill(0);
+    st.set(rhoPrime, 0);
+    st[64] = kappa & 0xff;
+    st[65] = (kappa >> 8) & 0xff;
+    st[66] = 0x1f;
+    st[135] = 0x80;
+    let off = 0;
+    for (let b = 0; b < 4; b++) {
+      permute(st32);
+      maskBuf.set(st.subarray(0, 136), off);
+      off += 136;
     }
-    return { r0: res0, r1: res1 };
-  };
-  const polyUseHint = (u_: TArg<Poly>, h_: TArg<Poly>): TRet<Poly> => {
-    const u = u_ as Poly;
-    const h = h_ as Poly;
-    // In-place on `u`: verification only needs the recovered high bits, so reuse the
-    // temporary `wApprox` buffer instead of allocating another polynomial.
-    for (let i = 0; i < N; i++) u[i] = UseHint(h[i], u[i]);
-    return u as TRet<Poly>;
-  };
-  const polyMakeHint = (a_: TArg<Poly>, b_: TArg<Poly>) => {
-    const a = a_ as Poly;
-    const b = b_ as Poly;
-    const v = newPoly(N);
-    let cnt = 0;
-    for (let i = 0; i < N; i++) {
-      const h = MakeHint(a[i], b[i]);
-      v[i] = h;
-      cnt += h;
-    }
-    return { v, cnt };
+    permute(st32);
+    maskBuf.set(st.subarray(0, Z_POLY_BYTES - 544), off);
+    unpackZ(out, outOff, maskBuf, 0);
   };
 
   const signRandBytes = 32;
-  const seedCoder = splitCoder('seed', 32, 64, 32);
   // API & argument positions are exactly as in FIPS204.
-  const internal: TRet<DSAInternal> = Object.freeze({
+  const internal: DSAInternal = Object.freeze({
     info: Object.freeze({ type: 'internal-ml-dsa' }),
     lengths: Object.freeze({
-      secretKey: secretCoder.bytesLen,
-      publicKey: publicCoder.bytesLen,
+      secretKey: SK_LEN,
+      publicKey: PK_LEN,
       seed: 32,
-      signature: sigCoder.bytesLen,
+      signature: SIG_LEN,
       signRand: signRandBytes,
     }),
-    keygen: (seed?: TArg<Uint8Array>) => {
-      // H(𝜉||IntegerToBytes(𝑘, 1)||IntegerToBytes(ℓ, 1), 128) 2: ▷ expand seed
+    keygen: (seed?: Uint8Array) => {
+      // H(ξ || IntegerToBytes(k, 1) || IntegerToBytes(l, 1), 128)
       const seedDst = new Uint8Array(32 + 2);
       const randSeed = seed === undefined;
       if (randSeed) seed = randomBytes(32);
@@ -487,82 +982,107 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
       if (randSeed) cleanBytes(seed!);
       seedDst[32] = K;
       seedDst[33] = L;
-      const [rho, rhoPrime, K_] = seedCoder.decode(
-        shake256(seedDst, { dkLen: seedCoder.bytesLen })
-      );
-      const xofPrime = XOF256(rhoPrime);
-      const s1 = [];
-      for (let i = 0; i < L; i++) s1.push(RejBoundedPoly(xofPrime.get(i & 0xff, (i >> 8) & 0xff)));
-      const s2 = [];
-      for (let i = L; i < L + K; i++)
-        s2.push(RejBoundedPoly(xofPrime.get(i & 0xff, (i >> 8) & 0xff)));
-      const s1Hat = s1.map((i) => crystals.NTT.encode(i.slice()));
-      const t0 = [];
-      const t1 = [];
-      const xof = XOF128(rho);
-      const t = newPoly(N);
-      for (let i = 0; i < K; i++) {
-        // t ← NTT−1(A*NTT(s1)) + s2
-        cleanBytes(t); // don't-reallocate
-        for (let j = 0; j < L; j++) {
-          const aij = RejNTTPoly(xof.get(j, i)); // super slow!
-          polyAdd(t, MultiplyNTTs(aij, s1Hat[j]));
+
+      const sp = newSponge();
+      const seedExpanded = new Uint8Array(128);
+      const s1 = new Int32Array(L * N);
+      const s2 = new Int32Array(K * N);
+      const s1Hat = new Int32Array(L * N);
+      const acc = new Float64Array(N);
+      const t = new Int32Array(N);
+      const t0 = new Int32Array(N);
+      const t1 = new Int32Array(N);
+      try {
+        shake256Fixed(sp, seedDst, null, null, seedExpanded);
+        const rho = seedExpanded.subarray(0, 32);
+        const rhoPrime = seedExpanded.subarray(32, 96);
+        const K_ = seedExpanded.subarray(96, 128);
+
+        for (let i = 0; i < L; i++) expandEta(sp, rhoPrime, i, ETA, s1, i * N);
+        for (let i = 0; i < K; i++) expandEta(sp, rhoPrime, L + i, ETA, s2, i * N);
+        s1Hat.set(s1);
+        for (let i = 0; i < L; i++) nttForward(s1Hat, i * N);
+
+        const publicKey = new Uint8Array(PK_LEN);
+        publicKey.set(rho, 0);
+        const secretKey = new Uint8Array(SK_LEN);
+        secretKey.set(rho, 0);
+        secretKey.set(K_, 32);
+        let skOff = 64 + TR_BYTES;
+        for (let i = 0; i < L; i++, skOff += ETA_POLY_BYTES) packEta(secretKey, skOff, s1, i * N);
+        for (let i = 0; i < K; i++, skOff += ETA_POLY_BYTES) packEta(secretKey, skOff, s2, i * N);
+
+        for (let i = 0, pkOff = 32; i < K; i++, pkOff += 320, skOff += 416) {
+          // t ← NTT^-1(A * NTT(s1)) + s2
+          acc.fill(0);
+          for (let j = 0; j < L; j++) expandPolyAMAC(sp, rho, j, i, acc, s1Hat, j * N);
+          for (let c = 0; c < N; c++) {
+            const s = acc[c];
+            t[c] = (s - ((s * INV_Q) | 0) * Q) | 0;
+          }
+          nttInverse(t, 0);
+          power2RoundInto(t1, t0, t, s2, i * N);
+          packT1(publicKey, pkOff, t1);
+          packT0(secretKey, skOff, t0);
         }
-        crystals.NTT.decode(t);
-        const { r0, r1 } = polyPowerRound(polyAdd(t, s2[i])); // (t1, t0) ← Power2Round(t, d)
-        t0.push(r0);
-        t1.push(r1);
+        // tr ← H(pk, 512) directly into secretKey[64..64+TR_BYTES)
+        shake256Fixed(sp, publicKey, null, null, secretKey.subarray(64, 64 + TR_BYTES));
+        return { publicKey, secretKey };
+      } finally {
+        cleanBytes(sp.st, seedDst, seedExpanded, s1, s2, s1Hat, t, t0, t1);
+        acc.fill(0);
       }
-      const publicKey = publicCoder.encode([rho, t1]); // pk ← pkEncode(ρ, t1)
-      const tr = shake256(publicKey, { dkLen: TR_BYTES }); // tr ← H(BytesToBits(pk), 512)
-      // sk ← skEncode(ρ, K,tr, s1, s2, t0)
-      const secretKey = secretCoder.encode([rho, K_, tr, s1, s2, t0]);
-      xof.clean();
-      xofPrime.clean();
-      // STATS
-      // Kyber512: { calls: 4, xofs: 12 }, Kyber768: { calls: 9, xofs: 27 },
-      // Kyber1024: { calls: 16, xofs: 48 }
-      // DSA44: { calls: 24, xofs: 24 }, DSA65: { calls: 41, xofs: 41 },
-      // DSA87: { calls: 71, xofs: 71 }
-      cleanBytes(rho, rhoPrime, K_, s1, s2, s1Hat, t, t0, t1, tr, seedDst);
-      return {
-        publicKey: publicKey as TRet<Uint8Array>,
-        secretKey: secretKey as TRet<Uint8Array>,
-      };
     },
-    getPublicKey: (secretKey: TArg<Uint8Array>): TRet<Uint8Array> => {
-      // (ρ, K,tr, s1, s2, t0) ← skDecode(sk)
-      const [rho, _K, _tr, s1, s2, _t0] = secretCoder.decode(secretKey);
-      const xof = XOF128(rho);
-      const s1Hat = s1.map((p) => crystals.NTT.encode(p.slice()));
-      const t1: Poly[] = [];
-      const tmp = newPoly(N);
-      for (let i = 0; i < K; i++) {
-        tmp.fill(0);
-        for (let j = 0; j < L; j++) {
-          const aij = RejNTTPoly(xof.get(j, i)); // A_ij in NTT
-          polyAdd(tmp, MultiplyNTTs(aij, s1Hat[j])); // += A_ij * s1_j
+    getPublicKey: (secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
+      abytes(secretKey, SK_LEN, 'secretKey');
+      const rho = secretKey.subarray(0, 32);
+      const sp = newSponge();
+      const s1Hat = new Int32Array(L * N);
+      const s2 = new Int32Array(K * N);
+      const acc = new Float64Array(N);
+      const tmp = new Int32Array(N);
+      const t1 = new Int32Array(N);
+      try {
+        let off = 64 + TR_BYTES;
+        for (let i = 0; i < L; i++, off += ETA_POLY_BYTES) {
+          unpackEta(s1Hat, i * N, secretKey, off);
+          nttForward(s1Hat, i * N);
         }
-        crystals.NTT.decode(tmp); // NTT⁻¹
-        polyAdd(tmp, s2[i]); // t_i = A·s1 + s2
-        const { r1 } = polyPowerRound(tmp); // r1 = t1, r0 ≈ t0
-        t1.push(r1);
+        for (let i = 0; i < K; i++, off += ETA_POLY_BYTES) {
+          unpackEta(s2, i * N, secretKey, off);
+        }
+        const publicKey = new Uint8Array(PK_LEN);
+        publicKey.set(rho, 0);
+        for (let i = 0, pkOff = 32; i < K; i++, pkOff += 320) {
+          acc.fill(0);
+          for (let j = 0; j < L; j++) expandPolyAMAC(sp, rho, j, i, acc, s1Hat, j * N);
+          for (let c = 0; c < N; c++) {
+            const s = acc[c];
+            tmp[c] = (s - ((s * INV_Q) | 0) * Q) | 0;
+          }
+          nttInverse(tmp, 0);
+          // Only t1 is needed: t0 lands back in `tmp`, which is wiped below.
+          power2RoundInto(t1, tmp, tmp, s2, i * N);
+          packT1(publicKey, pkOff, t1);
+        }
+        return publicKey;
+      } finally {
+        cleanBytes(sp.st, s1Hat, s2, tmp, t1);
+        acc.fill(0);
       }
-      xof.clean();
-      cleanBytes(tmp, s1Hat, _t0, s1, s2);
-      return publicCoder.encode([rho, t1]);
     },
     // NOTE: random is optional.
     sign: (
-      msg: TArg<Uint8Array>,
-      secretKey: TArg<Uint8Array>,
-      opts: TArg<SigOpts & DSAInternalOpts> = {}
-    ): TRet<Uint8Array> => {
+      msg: Uint8Array,
+      secretKey: Uint8Array,
+      opts: SigOpts & DSAInternalOpts = {}
+    ): Uint8Array<ArrayBuffer> => {
       opts = validateSigOpts(opts, INTERNAL_SIG_OPT_KEYS);
       opts = validateInternalOpts(opts, INTERNAL_SIG_OPT_KEYS);
       const { extraEntropy: random, externalMu = false } = opts;
       // FIPS 204 external-mu mode expects the 64-byte message representative µ = H(tr || M).
       if (externalMu) abytes(msg, CRH_BYTES, 'mu');
+      else abytes(msg, undefined, 'msg');
       // Prepare entropy before touching decoded secrets: randomBytes() may throw, and an RNG
       // failure must not leave expanded secret-polynomial copies behind.
       const ownRnd = random === false || random === undefined;
@@ -573,181 +1093,258 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
             ? randomBytes(signRandBytes)
             : (random as Uint8Array);
       abytes(rnd, 32, 'extraEntropy');
-      // This part can be pre-cached per secretKey, but there is only minor performance improvement,
-      // since we re-use a lot of variables to computation.
-      // (ρ, K,tr, s1, s2, t0) ← skDecode(sk)
-      const decoded = (() => {
-        try {
-          return secretCoder.decode(secretKey);
-        } catch (error) {
-          // A malformed key must not strand entropy owned by the library.
-          if (ownRnd) cleanBytes(rnd);
-          throw error;
-        }
-      })();
-      const [rho, _K, tr, s1, s2, t0] = decoded;
-      // Cache matrix to avoid re-compute later
-      const A: Poly[][] = []; // A ← ExpandA(ρ)
-      const xof = XOF128(rho);
-      for (let i = 0; i < K; i++) {
-        const pv = [];
-        for (let j = 0; j < L; j++) pv.push(RejNTTPoly(xof.get(j, i)));
-        A.push(pv);
-      }
-      xof.clean();
-      for (let i = 0; i < L; i++) crystals.NTT.encode(s1[i]); // sˆ1 ← NTT(s1)
-      for (let i = 0; i < K; i++) {
-        crystals.NTT.encode(s2[i]); // sˆ2 ← NTT(s2)
-        crystals.NTT.encode(t0[i]); // tˆ0 ← NTT(t0)
-      }
-      // This part is per msg
-      const mu = externalMu
-        ? msg
-        : // 6: µ ← H(tr||M, 512)
-          //    ▷ Compute message representative µ
-          shake256.create({ dkLen: CRH_BYTES }).update(tr).update(msg).digest();
 
-      const rhoprime = shake256
-        .create({ dkLen: CRH_BYTES })
-        .update(_K)
-        .update(rnd)
-        .update(mu)
-        .digest(); // ρ′← H(K||rnd||µ, 512)
-      // Only wipe entropy we generated; caller-provided extraEntropy stays caller-owned.
-      if (ownRnd) cleanBytes(rnd);
-      abytes(rhoprime, CRH_BYTES);
-      const x256 = XOF256(rhoprime, ZCoder.bytesLen);
-      //  Rejection sampling loop
-      main_loop: for (let kappa = 0; ;) {
-        const y = [];
-        // y ← ExpandMask(ρ , κ)
-        for (let i = 0; i < L; i++, kappa++)
-          y.push(ZCoder.decode(x256.get(kappa & 0xff, kappa >> 8)()));
-        const z = y.map((i) => crystals.NTT.encode(i.slice()));
-        const w = [];
-        for (let i = 0; i < K; i++) {
-          // w ← NTT−1(A ◦ NTT(y))
-          const wi = newPoly(N);
-          for (let j = 0; j < L; j++) polyAdd(wi, MultiplyNTTs(A[i][j], z[j]));
-          crystals.NTT.decode(wi);
-          w.push(wi);
+      const s1Hat = new Int32Array(L * N);
+      const s2Hat = new Int32Array(K * N);
+      const t0Hat = new Int32Array(K * N);
+      try {
+        abytes(secretKey, SK_LEN, 'secretKey');
+        let off = 64 + TR_BYTES;
+        for (let i = 0; i < L; i++, off += ETA_POLY_BYTES) {
+          unpackEta(s1Hat, i * N, secretKey, off);
+          nttForward(s1Hat, i * N);
         }
-        const w1 = w.map((j) => j.map(HighBits)); // w1 ← HighBits(w)
-        // Commitment hash: c˜ ∈{0, 1 2λ } ← H(µ||w1Encode(w1), 2λ)
-        const cTilde = shake256
-          .create({ dkLen: C_TILDE_BYTES })
-          .update(mu)
-          .update(W1Vec.encode(w1))
-          .digest();
-        // Verifer’s challenge
-        // c ← SampleInBall(c˜1); cˆ ← NTT(c)
-        const cHat = crystals.NTT.encode(SampleInBall(cTilde));
-        // ⟨⟨cs1⟩⟩ ← NTT−1(cˆ◦ sˆ1)
-        const cs1 = s1.map((i) => MultiplyNTTs(i, cHat));
-        for (let i = 0; i < L; i++) {
-          polyAdd(crystals.NTT.decode(cs1[i]), y[i]); // z ← y + ⟨⟨cs1⟩⟩
-          if (polyChknorm(cs1[i], GAMMA1 - BETA)) {
-            // Rejected. Wipe this iteration's secret-derived buffers before retrying; the
-            // accepted path wipes the same set, and only the persistent key material (s1, s2,
-            // t0, A, rhoprime) is kept for the next iteration and cleaned at the very end.
-            cleanBytes(cTilde, cs1, cHat, w1, w, z, y);
-            continue main_loop; // ||z||∞ ≥ γ1 − β
-          }
+        for (let i = 0; i < K; i++, off += ETA_POLY_BYTES) {
+          unpackEta(s2Hat, i * N, secretKey, off);
+          nttForward(s2Hat, i * N);
         }
-        // cs1 is now z (▷ Signer’s response)
-        let cnt = 0;
-        const h = [];
-        for (let i = 0; i < K; i++) {
-          const cs2 = crystals.NTT.decode(MultiplyNTTs(s2[i], cHat)); // ⟨⟨cs2⟩⟩ ← NTT−1(cˆ◦ sˆ2)
-          const r0 = polySub(w[i], cs2).map(LowBits); // r0 ← LowBits(w − ⟨⟨cs2⟩⟩)
-          if (polyChknorm(r0, GAMMA2 - BETA)) {
-            cleanBytes(cTilde, cs1, cHat, w1, w, z, y, h, cs2, r0);
-            continue main_loop; // ||r0||∞ ≥ γ2 − β
-          }
-          const ct0 = crystals.NTT.decode(MultiplyNTTs(t0[i], cHat)); // ⟨⟨ct0⟩⟩ ← NTT−1(cˆ◦ tˆ0)
-          if (polyChknorm(ct0, GAMMA2)) {
-            cleanBytes(cTilde, cs1, cHat, w1, w, z, y, h, cs2, r0, ct0);
-            continue main_loop;
-          }
-          polyAdd(r0, ct0);
-          // ▷ Signer’s hint
-          const hint = polyMakeHint(r0, w1[i]); // h ← MakeHint(−⟨⟨ct0⟩⟩, w− ⟨⟨cs2⟩⟩ + ⟨⟨ct0⟩⟩)
-          h.push(hint.v);
-          cnt += hint.cnt;
+        for (let i = 0; i < K; i++, off += 416) {
+          unpackT0(t0Hat, i * N, secretKey, off);
+          nttForward(t0Hat, i * N);
         }
-        if (cnt > OMEGA) {
-          cleanBytes(cTilde, cs1, cHat, w1, w, z, y, h);
-          continue; // the number of 1’s in h is greater than ω
-        }
-        x256.clean();
-        const res = sigCoder.encode([cTilde, cs1, h]); // σ ← sigEncode(c˜, z mod±q, h)
-        // rho, _K, tr is subarray of secretKey, cannot clean.
-        cleanBytes(cTilde, cs1, h, cHat, w1, w, z, y, rhoprime, s1, s2, t0, ...A);
-        // `externalMu` hands ownership of `mu` to the caller,
-        // so only wipe the internally derived digest form here;
-        // zeroizing caller memory would break the caller's own reuse / verify path.
-        if (!externalMu) cleanBytes(mu);
-        return res as TRet<Uint8Array>;
+      } catch (error) {
+        // A malformed key must not strand entropy or partial secrets owned by the library.
+        cleanBytes(s1Hat, s2Hat, t0Hat);
+        if (ownRnd) cleanBytes(rnd);
+        throw error;
       }
-      // @ts-ignore
-      throw new Error('Unreachable code path reached, report this error');
+
+      const rho = secretKey.subarray(0, 32);
+      const _K = secretKey.subarray(32, 64);
+      const tr = secretKey.subarray(64, 64 + TR_BYTES);
+
+      const sp = newSponge();
+      const A = new Int32Array(K * L * N);
+      const mu = externalMu ? msg : new Uint8Array(CRH_BYTES);
+      const rhoprime = new Uint8Array(CRH_BYTES);
+      const maskBuf = new Uint8Array(Z_POLY_BYTES);
+      const y = new Int32Array(L * N);
+      const zNtt = new Int32Array(L * N);
+      const w = new Int32Array(K * N);
+      const w1 = new Uint8Array(K * N);
+      const cTildeIn = new Uint8Array(CRH_BYTES + K * W1_POLY_BYTES);
+      const cTilde = new Uint8Array(C_TILDE_BYTES);
+      const cHat = new Int32Array(N);
+      const zOut = new Int32Array(L * N);
+      const tmp = new Int32Array(N);
+      const r0All = new Int32Array(K * N);
+      const hintBuf = new Uint8Array(OMEGA + K);
+
+      try {
+        // A ← ExpandA(ρ)
+        for (let i = 0; i < K; i++) {
+          for (let j = 0; j < L; j++) expandPolyA(sp, rho, j, i, A, (i * L + j) * N);
+        }
+        // 6: µ ← H(tr || M, 512)
+        if (!externalMu) shake256Fixed(sp, tr, msg, null, mu);
+        // ρ′ ← H(K || rnd || µ, 512)
+        shake256Fixed(sp, _K, rnd, mu, rhoprime);
+        // Only wipe entropy we generated; caller-provided extraEntropy stays caller-owned.
+        if (ownRnd) cleanBytes(rnd);
+        cTildeIn.set(mu, 0);
+
+        // Rejection sampling loop
+        main_loop: for (let kappa = 0; ;) {
+          // y ← ExpandMask(ρ′, κ)
+          for (let i = 0; i < L; i++, kappa++) {
+            expandMask(sp, rhoprime, kappa, maskBuf, y, i * N);
+          }
+          zNtt.set(y);
+          for (let i = 0; i < L; i++) nttForward(zNtt, i * N);
+
+          // w ← NTT^-1(A ◦ NTT(y)), w1 ← HighBits(w), pack w1 into cTildeIn[64..]
+          for (let i = 0, w1PackOff = CRH_BYTES; i < K; i++, w1PackOff += W1_POLY_BYTES) {
+            const wOff = i * N;
+            matRowMul(w, wOff, A, i * L * N, zNtt);
+            nttInverse(w, wOff);
+            highBitsAndPackW1(w, wOff, w1, cTildeIn, w1PackOff);
+          }
+
+          // Commitment hash: c˜ ← H(µ || w1Encode(w1), 2λ)
+          shake256Fixed(sp, cTildeIn, null, null, cTilde);
+          // Verifier's challenge: c ← SampleInBall(c˜); cˆ ← NTT(c)
+          sampleInBall(sp, cTilde, TAU, cHat);
+          nttForward(cHat, 0);
+
+          // z ← y + NTT^-1(cˆ ◦ sˆ1); reject if ||z||∞ >= γ1 − β
+          for (let i = 0; i < L; i++) {
+            const zOff = i * N;
+            mulNTTInto(tmp, s1Hat, zOff, cHat);
+            nttInverse(tmp, 0);
+            polyCenter(tmp);
+            // Centered cs1 + y is strictly within (-Q/2, Q/2).
+            for (let c = 0; c < N; c++) zOut[zOff + c] = (tmp[c] + y[zOff + c]) | 0;
+            if (polyChknormCentered(zOut, zOff, GAMMA1 - BETA)) continue main_loop;
+          }
+
+          // FIPS 204 Algorithm 7 order: check all K polynomials of r0 = LowBits(w - cs2)
+          // before computing ct0 and hints, avoiding wasted work and t0 reads on r0 rejections.
+          for (let i = 0; i < K; i++) {
+            const rOff = i * N;
+            mulNTTInto(tmp, s2Hat, rOff, cHat);
+            nttInverse(tmp, 0);
+            lowBitsSub(r0All, rOff, w, tmp);
+            if (polyChknormCentered(r0All, rOff, GAMMA2 - BETA)) continue main_loop;
+          }
+
+          // Compute ct0, check ||ct0||∞ < γ2, and encode hints directly into hintBuf.
+          let cnt = 0;
+          hintBuf.fill(0);
+          for (let i = 0; i < K; i++) {
+            const hOff = i * N;
+            mulNTTInto(tmp, t0Hat, hOff, cHat);
+            nttInverse(tmp, 0);
+            polyCenter(tmp);
+            if (polyChknormCentered(tmp, 0, GAMMA2)) continue main_loop;
+            // Section 5.1 MakeHint on signed `r0 + ct0`: equivalent to
+            // `z > GAMMA2 || z < -GAMMA2 || (z === -GAMMA2 && w1 !== 0)`.
+            for (let c = 0; c < N; c++) {
+              const zSigned = (r0All[hOff + c] + tmp[c]) | 0;
+              if (
+                zSigned > GAMMA2 ||
+                zSigned < -GAMMA2 ||
+                (zSigned === -GAMMA2 && w1[hOff + c] !== 0)
+              ) {
+                if (cnt >= OMEGA) continue main_loop;
+                hintBuf[cnt++] = c;
+              }
+            }
+            hintBuf[OMEGA + i] = cnt;
+          }
+
+          // σ ← sigEncode(c˜, z mod±q, h)
+          const res = new Uint8Array(SIG_LEN);
+          res.set(cTilde, 0);
+          let sigOff = C_TILDE_BYTES;
+          for (let i = 0; i < L; i++, sigOff += Z_POLY_BYTES) packZ(res, sigOff, zOut, i * N);
+          res.set(hintBuf, sigOff);
+          return res;
+        }
+      } finally {
+        cleanBytes(
+          sp.st,
+          A,
+          s1Hat,
+          s2Hat,
+          t0Hat,
+          rhoprime,
+          maskBuf,
+          y,
+          zNtt,
+          w,
+          w1,
+          cTildeIn,
+          cTilde,
+          cHat,
+          zOut,
+          tmp,
+          r0All,
+          hintBuf
+        );
+        if (ownRnd) cleanBytes(rnd);
+        // `externalMu` hands ownership of `mu` to the caller, so only wipe internally derived mu.
+        if (!externalMu) cleanBytes(mu);
+      }
     },
     verify: (
-      sig: TArg<Uint8Array>,
-      msg: TArg<Uint8Array>,
-      publicKey: TArg<Uint8Array>,
-      opts: TArg<DSAInternalOpts> = {}
+      sig: Uint8Array,
+      msg: Uint8Array,
+      publicKey: Uint8Array,
+      opts: DSAInternalOpts = {}
     ) => {
       opts = validateInternalOpts(opts, INTERNAL_VER_OPT_KEYS);
       const { externalMu = false } = opts;
       // FIPS 204 external-mu mode expects the 64-byte message representative µ = H(tr || M).
       if (externalMu) abytes(msg, CRH_BYTES, 'mu');
-      // ML-DSA.Verify(pk, M, σ): Verifes a signature σ for a message M.
-      const [rho, t1] = publicCoder.decode(publicKey); // (ρ, t1) ← pkDecode(pk)
-      const tr = shake256(publicKey, { dkLen: TR_BYTES }); // 6: tr ← H(BytesToBits(pk), 512)
+      else abytes(msg, undefined, 'msg');
+      abytes(publicKey, PK_LEN, 'publicKey');
+      // Wrong-length signatures are API misuse and throw; correctly-sized but malformed ones
+      // (e.g. a non-canonical hint encoding) are verification failures and return false below.
+      abytes(sig, SIG_LEN, 'signature');
 
-      if (sig.length !== sigCoder.bytesLen) return false; // return false instead of exception
-      // (c˜, z, h) ← sigDecode(σ)
-      // ▷ Signer’s commitment hash c ˜, response z and hint
-      const [cTilde, z, h] = sigCoder.decode(sig);
-      if (h === false) return false; // if h = ⊥ then return false
-      for (let i = 0; i < L; i++) if (polyChknorm(z[i], GAMMA1 - BETA)) return false;
-      const mu = externalMu
-        ? msg
-        : // 7: µ ← H(tr||M, 512)
-          shake256.create({ dkLen: CRH_BYTES }).update(tr).update(msg).digest();
-      // Compute verifer’s challenge from c˜
-      const c = crystals.NTT.encode(SampleInBall(cTilde)); // c ← SampleInBall(c˜1)
-      const zNtt = z.map((i) => i.slice()); // zNtt = NTT(z)
-      for (let i = 0; i < L; i++) crystals.NTT.encode(zNtt[i]);
-      const wTick1 = [];
-      const xof = XOF128(rho);
+      // Decode an owned snapshot, as falcon attached.open() does: c˜ is read again for the final
+      // comparison, and `sig` may be backed by SharedArrayBuffer or have subclass-overridden
+      // view methods. Every step must observe the same bytes.
+      const sigCopy = copyBytes(sig);
+      const cTilde = sigCopy.subarray(0, C_TILDE_BYTES);
+      const hintOff = C_TILDE_BYTES + L * Z_POLY_BYTES;
+
+      // Validate canonical hint encoding first (also enforces total 1s <= OMEGA).
+      let prevK = 0;
       for (let i = 0; i < K; i++) {
-        const ct12d = MultiplyNTTs(crystals.NTT.encode(polyShiftl(t1[i])), c); //c * t1 * (2**d)
-        const Az = newPoly(N); // // A * z
-        for (let j = 0; j < L; j++) {
-          const aij = RejNTTPoly(xof.get(j, i)); // A[i][j] inplace
-          polyAdd(Az, MultiplyNTTs(aij, zNtt[j]));
+        const ki = sigCopy[hintOff + OMEGA + i];
+        if (ki < prevK || ki > OMEGA) return false;
+        for (let j = prevK + 1; j < ki; j++) {
+          if (sigCopy[hintOff + j] <= sigCopy[hintOff + j - 1]) return false;
         }
-        // wApprox = A*z - c*t1 * (2**d)
-        const wApprox = crystals.NTT.decode(polySub(Az, ct12d));
-        // Reconstruction of signer’s commitment
-        wTick1.push(polyUseHint(wApprox, h[i])); // w ′ ← UseHint(h, w'approx )
+        prevK = ki;
       }
-      xof.clean();
-      // c˜′← H (µ||w1Encode(w′1), 2λ),  Hash it; this should match c˜
-      const c2 = shake256
-        .create({ dkLen: C_TILDE_BYTES })
-        .update(mu)
-        .update(W1Vec.encode(wTick1))
-        .digest();
-      // Additional checks in FIPS-204:
-      // [[ ||z||∞ < γ1 − β ]] and [[c ˜ = c˜′]] and [[number of 1’s in h is ≤ ω]]
-      for (const t of h) {
-        const sum = t.reduce((acc, i) => acc + i, 0);
-        if (!(sum <= OMEGA)) return false;
+      for (let j = prevK; j < OMEGA; j++) if (sigCopy[hintOff + j] !== 0) return false;
+
+      // Decode z, check ||z||∞ < γ1 − β once, then NTT in place.
+      const z = new Int32Array(L * N);
+      for (let i = 0; i < L; i++) {
+        unpackZ(z, i * N, sigCopy, C_TILDE_BYTES + i * Z_POLY_BYTES);
+        if (polyChknormCentered(z, i * N, GAMMA1 - BETA)) return false;
+        nttForward(z, i * N);
       }
-      for (const t of z) if (polyChknorm(t, GAMMA1 - BETA)) return false;
+
+      const sp = newSponge();
+      const rho = publicKey.subarray(0, 32);
+      const tr = new Uint8Array(TR_BYTES);
+      shake256Fixed(sp, publicKey, null, null, tr); // 6: tr ← H(pk, 512)
+      const mu = externalMu ? msg : new Uint8Array(CRH_BYTES);
+      if (!externalMu) shake256Fixed(sp, tr, msg, null, mu); // 7: µ ← H(tr || M, 512)
+
+      // Compute verifier's challenge from c˜
+      const cHat = new Int32Array(N);
+      sampleInBall(sp, cTilde, TAU, cHat);
+      nttForward(cHat, 0);
+
+      const c2In = new Uint8Array(CRH_BYTES + K * W1_POLY_BYTES);
+      c2In.set(mu, 0);
+      const acc = new Float64Array(N);
+      const wApprox = new Int32Array(N);
+      const t1Poly = new Int32Array(N);
+      const hRow = new Uint8Array(N);
+
+      for (let i = 0, hStart = 0, w1PackOff = CRH_BYTES; i < K; i++, w1PackOff += W1_POLY_BYTES) {
+        unpackT1(t1Poly, publicKey, 32 + i * 320);
+        for (let c = 0; c < N; c++) t1Poly[c] <<= D;
+        nttForward(t1Poly, 0);
+
+        // wApprox = NTT^-1(A[i] * z - c * t1[i] * 2^d)
+        acc.fill(0);
+        for (let j = 0; j < L; j++) expandPolyAMAC(sp, rho, j, i, acc, z, j * N);
+        for (let c = 0; c < N; c++) {
+          const ti = t1Poly[c];
+          const ci = cHat[c];
+          const ct = (Math.imul(ti, ci) - Math.imul((ti * ci * INV_Q) | 0, Q)) | 0;
+          const sum = acc[c] - ct;
+          wApprox[c] = (sum - ((sum * INV_Q) | 0) * Q) | 0;
+        }
+        nttInverse(wApprox, 0);
+
+        const hEnd = sigCopy[hintOff + OMEGA + i];
+        for (let j = hStart; j < hEnd; j++) hRow[sigCopy[hintOff + j]] = 1;
+        useHintAndPackW1(wApprox, hRow, c2In, w1PackOff);
+        for (let j = hStart; j < hEnd; j++) hRow[sigCopy[hintOff + j]] = 0;
+        hStart = hEnd;
+      }
+
+      // c˜′ ← H(µ || w1Encode(w′1), 2λ)
+      const c2 = new Uint8Array(C_TILDE_BYTES);
+      shake256Fixed(sp, c2In, null, null, c2);
       return equalBytes(cTilde, c2);
     },
   });
@@ -758,11 +1355,7 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
     keygen: internal.keygen,
     lengths: internal.lengths,
     getPublicKey: internal.getPublicKey,
-    sign: (
-      msg: TArg<Uint8Array>,
-      secretKey: TArg<Uint8Array>,
-      opts: TArg<SigOpts> = {}
-    ): TRet<Uint8Array> => {
+    sign: (msg: Uint8Array, secretKey: Uint8Array, opts: SigOpts = {}): Uint8Array<ArrayBuffer> => {
       opts = validateSigOpts(opts);
       const M = getMessage(msg, opts.context);
       // `context` is consumed by getMessage() above; forwarding it would make the internal
@@ -772,19 +1365,14 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
         externalMu: false,
       });
       cleanBytes(M);
-      return res as TRet<Uint8Array>;
+      return res;
     },
-    verify: (
-      sig: TArg<Uint8Array>,
-      msg: TArg<Uint8Array>,
-      publicKey: TArg<Uint8Array>,
-      opts: TArg<VerOpts> = {}
-    ) => {
+    verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
       opts = validateVerOpts(opts);
       abytes(sig, undefined, 'signature');
       return internal.verify(sig, getMessage(msg, opts.context), publicKey, { externalMu: false });
     },
-    prehash: (hash: TArg<CHash>): TRet<Signer> => {
+    prehash: (hash: CHash): Signer => {
       checkHash(hash as CHash, securityLevel);
       const rawHash = hash as CHash;
       return Object.freeze({
@@ -794,10 +1382,10 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
         keygen: internal.keygen,
         getPublicKey: internal.getPublicKey,
         sign: (
-          msg: TArg<Uint8Array>,
-          secretKey: TArg<Uint8Array>,
-          opts: TArg<SigOpts> = {}
-        ): TRet<Uint8Array> => {
+          msg: Uint8Array,
+          secretKey: Uint8Array,
+          opts: SigOpts = {}
+        ): Uint8Array<ArrayBuffer> => {
           opts = validateSigOpts(opts);
           const M = getMessagePrehash(rawHash, msg, opts.context);
           // As above: getMessagePrehash() consumes `context`, so it must not travel further.
@@ -806,14 +1394,9 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
             externalMu: false,
           });
           cleanBytes(M);
-          return res as TRet<Uint8Array>;
+          return res;
         },
-        verify: (
-          sig: TArg<Uint8Array>,
-          msg: TArg<Uint8Array>,
-          publicKey: TArg<Uint8Array>,
-          opts: TArg<VerOpts> = {}
-        ) => {
+        verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
           opts = validateVerOpts(opts);
           abytes(sig, undefined, 'signature');
           return internal.verify(sig, getMessagePrehash(rawHash, msg, opts.context), publicKey, {
@@ -845,37 +1428,43 @@ function getDilithium(opts_: TArg<DilithiumOpts>): TRet<DSA> {
  * const internalSig = ml_dsa44.internal.sign(msg, secretKey);
  * ```
  */
-export const ml_dsa44: TRet<DSA> = /* @__PURE__ */ (() =>
+export const ml_dsa44: DSA = /* @__PURE__ */ (() =>
   getDilithium({
     ...PARAMS[2],
     CRH_BYTES: 64,
     TR_BYTES: 64,
     C_TILDE_BYTES: 32,
-    XOF128,
-    XOF256,
     securityLevel: 128,
   }))();
 
 /** ML-DSA-65 for 192-bit security level. Not recommended after 2030, as per ASD. */
-export const ml_dsa65: TRet<DSA> = /* @__PURE__ */ (() =>
+export const ml_dsa65: DSA = /* @__PURE__ */ (() =>
   getDilithium({
     ...PARAMS[3],
     CRH_BYTES: 64,
     TR_BYTES: 64,
     C_TILDE_BYTES: 48,
-    XOF128,
-    XOF256,
     securityLevel: 192,
   }))();
 
 /** ML-DSA-87 for 256-bit security level. OK after 2030, as per ASD. */
-export const ml_dsa87: TRet<DSA> = /* @__PURE__ */ (() =>
+export const ml_dsa87: DSA = /* @__PURE__ */ (() =>
   getDilithium({
     ...PARAMS[5],
     CRH_BYTES: 64,
     TR_BYTES: 64,
     C_TILDE_BYTES: 64,
-    XOF128,
-    XOF256,
     securityLevel: 256,
+  }))();
+
+// NOTE: for tests only, don't use. Exposes the exact lazy-arithmetic kernels so tests can sweep
+// each one over the full range its producer emits, instead of re-implementing them in test code.
+export const __tests: any = /* @__PURE__ */ (() =>
+  Object.freeze({
+    nttForward,
+    nttInverse,
+    mulNTTInto,
+    polyCenter,
+    power2RoundInto,
+    getRounding,
   }))();

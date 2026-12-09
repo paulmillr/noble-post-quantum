@@ -1,15 +1,15 @@
 name: Fuzz
 on:
   schedule:
-    - cron: '0 16 * * *'
+    - cron: '0 5 * * *'
   workflow_dispatch:
 jobs:
   slow:
     name: Slow large input tests
-    uses: paulmillr/jsbt/.github/workflows/test-custom.yml@84f47b72e990ae11999fbe06c3efa449e943de60
+    uses: paulmillr/jsbt/.github/workflows/test-custom.yml@ea98cf3c7650b3bddefaffd51576587d4f66aef4
     with:
       npm-task: test:slow
   fuzz:
-    uses: paulmillr/cryptofuzz/.github/workflows/noble-commit-fuzz.yml@c4c2c6054b3545f7d6bb0f8608371a6a6f3c93fb
+    uses: paulmillr/cryptofuzz/.github/workflows/noble-commit-fuzz.yml@96cf3ae50f0bcdfb2e5dc37f6d66bf9c45442319
     with:
       ref: ${{ github.sha }}

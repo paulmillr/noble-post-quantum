@@ -116,56 +116,95 @@ describe('WebCrypto', () => {
     });
   });
 
-  it('support probe rejects truncated secrets, cleans up, and memoizes failure', async () => {
-    let calls = 0;
-    let exportedSeed: Uint8Array | undefined;
-    let providerSecret: Uint8Array | undefined;
+  it('rejects malformed provider key exports', async () => {
+    let exported: (length: number) => unknown = (length) => new ArrayBuffer(length);
     const subtle = {
-      generateKey: async () => {
-        calls++;
-        return { privateKey: {}, publicKey: {} };
-      },
-      exportKey: async (format: string) => {
-        calls++;
-        const bytes = new Uint8Array(format === 'raw-seed' ? 64 : 800).fill(0x5a);
-        if (format === 'raw-seed') exportedSeed = bytes;
-        return bytes.buffer;
-      },
-      importKey: async () => {
-        calls++;
-        return {};
-      },
-      getPublicKey: async () => {
-        calls++;
-        return {};
-      },
-      encapsulateBits: async () => {
-        calls++;
-        providerSecret = new Uint8Array(31).fill(0xa5);
-        return {
-          ciphertext: new ArrayBuffer(768),
-          sharedKey: providerSecret.buffer,
-        };
-      },
-      decapsulateBits: async () => {
-        calls++;
-        return new Uint8Array(31).fill(0xa5).buffer;
-      },
+      generateKey: async () => ({ privateKey: {}, publicKey: {} }),
+      importKey: async () => ({}),
+      getPublicKey: async () => ({}),
+      exportKey: async (format: string) =>
+        exported(format === 'raw-seed' ? web512.lengths.secretKey : web512.lengths.publicKey),
     };
     await withSubtle(subtle, async () => {
-      // A cache-busted module has a fresh per-wrapper support memo, independent of the real-runtime
-      // probes performed at module initialization above.
-      const fresh = await importFreshWebCrypto('malformed-support-probe');
-      eql(await fresh.ml_kem512.isSupported(), false);
-      if (exportedSeed === undefined || providerSecret === undefined)
-        throw new Error('expected malformed provider outputs');
-      eql(exportedSeed, new Uint8Array(64));
-      eql(providerSecret, new Uint8Array(31));
-      const callsAfterFailure = calls;
-      eql(await fresh.ml_kem512.isSupported(), false);
-      eql(calls, callsAfterFailure);
+      const secretKey = new Uint8Array(web512.lengths.secretKey);
+      for (const length of [0, web512.lengths.publicKey - 1, web512.lengths.publicKey + 1]) {
+        exported = () => new ArrayBuffer(length);
+        await rejects(web512.getPublicKey(secretKey), /publicKey/);
+      }
+      // Numbers, array-likes and typed arrays would be turned into fresh all-zero keys by the
+      // `Uint8Array` constructor instead of being rejected.
+      const malformedExports: ((length: number) => unknown)[] = [
+        (length) => length,
+        (length) => ({ length }),
+        (length) => new Uint16Array(length),
+      ];
+      for (const malformed of malformedExports) {
+        exported = malformed;
+        await rejects(web512.keygen(), /raw-seed.*ArrayBuffer/);
+        await rejects(web512.getPublicKey(secretKey), /raw-public.*ArrayBuffer/);
+      }
     });
   });
+
+  for (const expected of [true, false]) {
+    it(`support probe shares and caches a ${expected} result and wipes its secrets`, async () => {
+      const secretLength = expected ? 32 : 31;
+      let keygens = 0;
+      let calls = 0;
+      let exportedSeed: Uint8Array | undefined;
+      let providerSecret: Uint8Array | undefined;
+      const subtle = {
+        generateKey: async () => {
+          calls++;
+          keygens++;
+          return { privateKey: {}, publicKey: {} };
+        },
+        exportKey: async (format: string) => {
+          calls++;
+          const bytes = new Uint8Array(format === 'raw-seed' ? 64 : 800).fill(0x5a);
+          if (format === 'raw-seed') exportedSeed = bytes;
+          return bytes.buffer;
+        },
+        importKey: async () => {
+          calls++;
+          return {};
+        },
+        getPublicKey: async () => {
+          calls++;
+          return {};
+        },
+        encapsulateBits: async () => {
+          calls++;
+          providerSecret = new Uint8Array(secretLength).fill(0xa5);
+          return {
+            ciphertext: new ArrayBuffer(768),
+            sharedKey: providerSecret.buffer,
+          };
+        },
+        decapsulateBits: async () => {
+          calls++;
+          return new Uint8Array(secretLength).fill(0xa5).buffer;
+        },
+      };
+      await withSubtle(subtle, async () => {
+        // A cache-busted module has a fresh per-wrapper support memo, independent of the real-runtime
+        // probes performed at module initialization above.
+        const { ml_kem512 } = await importFreshWebCrypto(`shared-probe-${expected}`);
+        eql(await Promise.all([ml_kem512.isSupported(), ml_kem512.isSupported()]), [
+          expected,
+          expected,
+        ]);
+        eql(keygens, 1);
+        if (exportedSeed === undefined || providerSecret === undefined)
+          throw new Error('expected provider outputs');
+        eql(exportedSeed, new Uint8Array(64));
+        eql(providerSecret, new Uint8Array(secretLength));
+        const callsAfterProbe = calls;
+        eql(await ml_kem512.isSupported(), expected);
+        eql(calls, callsAfterProbe);
+      });
+    });
+  }
 
   it('support probe cleans accepted secrets after decapsulation rejection', async () => {
     let exportedSeed: Uint8Array | undefined;

@@ -4,11 +4,13 @@ import { shake256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual, notDeepStrictEqual, throws } from 'node:assert';
+import { createHash } from 'node:crypto';
 import { createReadStream, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import * as falcon from '../src/falcon.ts';
+import * as refFalcon from './misc/reference-falcon.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -212,30 +214,19 @@ describe('Falcon', () => {
     deepStrictEqual(floatPoly.from(x), new Float64Array(o));
   });
   it('LDL preserves Gram matrix inputs', () => {
-    const g00 = [
-      { re: 4, im: 0 },
-      { re: 5, im: 0 },
-    ];
-    const g01 = [
-      { re: 2, im: 1 },
-      { re: -1, im: 2 },
-    ];
-    const g11 = [
-      { re: 9, im: 0 },
-      { re: 8, im: 0 },
-    ];
-    const inputs = [g00, g01, g11].map((poly) => poly.map((v) => ({ ...v })));
+    // Flat [re..., im...] layout, driven through the kernel that builds the signing LDL* tree.
+    // g00 = [4, 5], g01 = [2 + i, -1 + 2i], g11 = [9, 8].
+    const g00 = Float64Array.of(4, 5, 0, 0);
+    const g01 = Float64Array.of(2, -1, 1, 2);
+    const g11 = Float64Array.of(9, 8, 0, 0);
+    const inputs = [g00, g01, g11].map((poly) => poly.slice());
     deepStrictEqual(falcon.__tests.ldlFFT(2, g00, g01, g11), {
-      g00: inputs[0],
-      g01: [
-        { re: 0.5, im: -0.25 },
-        { re: -0.2, im: -0.4 },
-      ],
-      g11: [
-        { re: 7.75, im: 0 },
-        { re: 7, im: 0 },
-      ],
+      // l10 = conj(g01 / g00) = [0.5 - 0.25i, -0.2 - 0.4i]
+      l10: Float64Array.of(0.5, -0.2, -0.25, -0.4),
+      // d11 = g11 - |g01|^2 / g00 = [7.75, 7]
+      d11: Float64Array.of(7.75, 7, 0, 0),
     });
+    // The tree builder reuses one Gram buffer for both children, so the kernel must not write it.
     deepStrictEqual([g00, g01, g11], inputs);
   });
 
@@ -324,6 +315,26 @@ describe('Falcon', () => {
     );
     deepStrictEqual(falcon.falcon1024.verify(hexToBytes(sig), msg, pk), true);
   });
+  it('falcon1024padded/retry', async () => {
+    // Round-3 KAT count=82 has a 1240-byte s2, one more than the padded format holds, so padded
+    // signing samples again. The reference re-inits the sampler PRNG per attempt (prng_init ends
+    // with prng_refill), discarding the rejected attempt's unread buffer. There is no official
+    // padded vector for a retry; the digest comes from a port of the round-3 reference signer.
+    const t = (await loadKAT('./vectors/falcon/round3/falcon1024-KAT.rsp'))[82];
+    const msg = hexToBytes(t.msg);
+    const sk = hexToBytes(t.sk);
+    const pk = hexToBytes(t.pk);
+    deepStrictEqual(parseInt(t.sm.slice(0, 4), 16) - 1, 1240); // sm = len(2) || nonce || msg || hdr || s2
+    const rng = aes256_ctr_drbg(hexToBytes(t.seed));
+    rng(48); // keygen seed
+    const sm = falcon.falcon1024padded.attached.seal(msg, sk, { random: rng });
+    deepStrictEqual(sm.length, 1280 + msg.length);
+    deepStrictEqual(
+      createHash('sha256').update(sm).digest('hex'),
+      '1717a4a2fef0a67efea899394a93457eb6c25ae4a3fbce141d3b973278edb448'
+    );
+    deepStrictEqual(bytesToHex(falcon.falcon1024padded.attached.open(sm, pk)), t.msg.toLowerCase());
+  });
   it('detached/validation', () => {
     const msg = hexToBytes('68656c6c6f00');
     const rnd = (len) => new Uint8Array(len).fill(7);
@@ -372,15 +383,26 @@ describe('Falcon', () => {
       }
     }
     deepStrictEqual([...messages], ['invalid signature']);
-    // A malformed public key (the caller's own key) is refused the same uniform way, not as
-    // a raw codec error; a non-bytes key stays a TypeError, like any caller-argument bug.
+    // A correctly-sized but non-canonical public key is refused the same uniform way, not as
+    // a raw codec error; a wrong-length key is a RangeError and a non-bytes key a TypeError,
+    // like any caller-argument bug.
+    const badPk = Uint8Array.from(keys.publicKey);
+    badPk[0] ^= 1; // wrong header byte
     let pkMsg;
     try {
-      falcon.falcon512.attached.open(sealed, keys.publicKey.subarray(0, keys.publicKey.length - 1));
+      falcon.falcon512.attached.open(sealed, badPk);
     } catch (e) {
       pkMsg = (e as Error).message;
     }
     deepStrictEqual(pkMsg, 'invalid signature');
+    throws(
+      () =>
+        falcon.falcon512.attached.open(
+          sealed,
+          keys.publicKey.subarray(0, keys.publicKey.length - 1)
+        ),
+      RangeError
+    );
     throws(() => falcon.falcon512.attached.open(sealed, new Uint16Array([1]) as any), TypeError);
   });
 
@@ -524,6 +546,45 @@ describe('Falcon', () => {
       deepStrictEqual(subarrayCalls > 0, true);
     }
   });
+  it('attached/open names the decoder check that rejected a malformed container', () => {
+    // open() folds every decode failure into 'invalid signature', so these inputs would be
+    // rejected even if the check under test were gone (a later codec step or the norm check
+    // would catch them instead). Pinning `cause` makes each assertion depend on its own check.
+    const scheme = falcon.falcon512;
+    const { publicKey } = scheme.keygen(new Uint8Array(48).fill(1));
+    const openCause = (sig: Uint8Array) => {
+      try {
+        scheme.attached.open(sig, publicKey);
+      } catch (error) {
+        deepStrictEqual((error as Error).message, 'invalid signature');
+        return ((error as Error).cause as Error | undefined)?.message;
+      }
+      throw new Error('attached.open accepted a malformed signature');
+    };
+    // Compressed s2 for n=512: coefficient 0 is "-0" (sign=1, low=0, terminator), all others
+    // are +0. FIPS 206 comp_decode step 9 rejects -0: accepting it gives a second encoding of
+    // the same s2, i.e. signature malleability.
+    const bits: number[] = [];
+    for (let i = 0; i < 512; i++) bits.push(i === 0 ? 1 : 0, 0, 0, 0, 0, 0, 0, 0, 1);
+    const s2 = new Uint8Array(bits.length / 8);
+    for (let i = 0; i < bits.length; i++) s2[i >> 3] |= bits[i] << (7 - (i & 7));
+    const payloadLen = 1 + s2.length;
+    const negZero = concatBytes(
+      new Uint8Array([payloadLen >> 8, payloadLen & 0xff]),
+      new Uint8Array(40),
+      new Uint8Array([0x29]),
+      s2
+    );
+    deepStrictEqual(openCause(negZero), 'negative zero encoding');
+    // Length header claims a payload longer than the whole container: the implied message
+    // length is negative and must be refused before any byte is read at that offset.
+    const tooLong = concatBytes(
+      new Uint8Array([0xff, 0xff]),
+      new Uint8Array(40),
+      Uint8Array.of(0x29, 0)
+    );
+    deepStrictEqual(openCause(tooLong), 'signature coder: wrong msg length');
+  });
   it('compressed signatures reject over-limit unary values immediately', () => {
     const scheme = falcon.falcon512;
     const { publicKey } = scheme.keygen(new Uint8Array(48).fill(1));
@@ -584,11 +645,11 @@ describe('Falcon', () => {
         const sig = padded.sign(msg, secretKey, { random: rnd });
         deepStrictEqual(sig.length, padded.lengths.signature);
         deepStrictEqual(padded.verify(sig, msg, publicKey), true);
-        // Trailing zero bytes appended to the fixed-length container.
+        // Trailing zero bytes appended to the fixed-length container: wrong length is misuse.
         for (const extra of [1, 5, 50]) {
-          deepStrictEqual(
-            padded.verify(concatBytes(sig, new Uint8Array(extra)), msg, publicKey),
-            false
+          throws(
+            () => padded.verify(concatBytes(sig, new Uint8Array(extra)), msg, publicKey),
+            RangeError
           );
         }
         // Zero padding stripped from the end of the fixed-length container. Both parameter sets
@@ -597,15 +658,37 @@ describe('Falcon', () => {
         while (end > 0 && sig[end - 1] === 0) end--;
         deepStrictEqual(sig.length - end > 0, true);
         for (let cut = 1; cut <= Math.min(4, sig.length - end); cut++) {
-          deepStrictEqual(padded.verify(sig.subarray(0, sig.length - cut), msg, publicKey), false);
+          throws(
+            () => padded.verify(sig.subarray(0, sig.length - cut), msg, publicKey),
+            RangeError
+          );
+          // The unpadded variant is variable-length: the same truncation is a decode failure.
+          deepStrictEqual(
+            detached.verify(sig.subarray(0, sig.length - cut), msg, publicKey),
+            false
+          );
         }
         // Attached padded: same fixed-width signature field, followed by the message. Truncation
         // eats into the padding once the message is exhausted, so the shortened container must be
         // rejected instead of opening to the same message.
         const seal = padded.attached.seal(msg, secretKey, { random: rnd });
         deepStrictEqual(padded.attached.open(seal, publicKey), msg);
-        for (let cut = 1; cut <= 5; cut++)
-          throws(() => padded.attached.open(seal.subarray(0, seal.length - cut), publicKey));
+        for (let cut = 1; cut <= 5; cut++) {
+          // open() reports every failure as 'invalid signature', so pin the reason via `cause`:
+          // once the cut passes the message it must hit the container-length check, not some
+          // later codec error. Shorter cuts only change the message and fail verification.
+          let caught: (Error & { cause?: Error }) | undefined;
+          try {
+            padded.attached.open(seal.subarray(0, seal.length - cut), publicKey);
+          } catch (error) {
+            caught = error as Error & { cause?: Error };
+          }
+          deepStrictEqual(caught?.message, 'invalid signature');
+          deepStrictEqual(
+            caught?.cause?.message,
+            cut > msg.length ? 'signature coder: wrong length' : undefined
+          );
+        }
         for (const extra of [1, 5])
           throws(() => padded.attached.open(concatBytes(seal, new Uint8Array(extra)), publicKey));
         // Control: the unpadded variant rejects the same zero-append, and always has.
@@ -642,9 +725,14 @@ describe('Falcon', () => {
       const badPk = setFirstCoeff(publicKey, 12289);
       throws(() => publicKeyCoder.decode(shortPk));
       throws(() => publicKeyCoder.decode(badPk));
-      deepStrictEqual(detached.verify(sig, msg, longPk), false);
-      deepStrictEqual(detached.verify(sig, msg, shortPk), false);
+      // Wrong-length public keys are misuse; a correctly-sized non-canonical key returns false.
+      throws(() => detached.verify(sig, msg, longPk), RangeError);
+      throws(() => detached.verify(sig, msg, shortPk), RangeError);
       deepStrictEqual(detached.verify(sig, msg, badPk), false);
+      const seal = detached.attached.seal(msg, secretKey, { random: rnd });
+      throws(() => detached.attached.open(seal, longPk), RangeError);
+      throws(() => detached.attached.open(seal, shortPk), RangeError);
+      throws(() => detached.attached.open(seal, badPk), /invalid signature/);
     }
   });
   it('privateKey/validation', () => {
@@ -753,6 +841,26 @@ describe('Falcon', () => {
       }
     }
   });
+  it('sign/sampler seed with chacha20 state word 12 = 0xffffffff', () => {
+    // SHAKE256(seed)[32..36] = ff ff ff ff: the sampler PRNG fills chacha20 word 12 from SHAKE256
+    // output, not a block counter, so any value must be accepted there instead of throwing.
+    const seed = hexToBytes('afa21ab705' + '00'.repeat(43));
+    const msg = new Uint8Array([1, 2, 3]);
+    // Reference signatures generated with OpenSSL's ChaCha20 block output for this seed.
+    const vectors = [
+      [falcon.falcon512, 'fd4af5e63c5dbe5a171bcdb6e27b68f475ebe48ccd0f529769e4293813b22a22'],
+      [falcon.falcon1024, 'b217d3b8f4c9ce70da41f96695ca00803837072fada0434447439efcb58677e3'],
+    ] as const;
+    for (const [detached, digest] of vectors) {
+      const { publicKey, secretKey } = detached.keygen(new Uint8Array(48).fill(1));
+      const random = (len) => (len === 40 ? new Uint8Array(40).fill(7) : seed.slice());
+      const sig = detached.sign(msg, secretKey, { random });
+      deepStrictEqual(createHash('sha256').update(sig).digest('hex'), digest);
+      deepStrictEqual(detached.verify(sig, msg, publicKey), true);
+      const sm = detached.attached.seal(msg, secretKey, { random });
+      deepStrictEqual(detached.attached.open(sm, publicKey), msg);
+    }
+  });
   it('verify/validation', () => {
     // Keep top-level misuse handling aligned with the other noble signers: wrong JS types should throw,
     // while malformed byte encodings still return false.
@@ -853,6 +961,26 @@ describe('Falcon', () => {
       );
     }
   });
+  it('options bags reject null', () => {
+    for (const scheme of [falcon.falcon512, falcon.falcon512padded]) {
+      const keys = scheme.keygen(new Uint8Array(48).fill(3));
+      const msg = new Uint8Array([1, 2, 3]);
+      const sig = scheme.sign(msg, keys.secretKey, undefined);
+      const seal = scheme.attached.seal(msg, keys.secretKey, undefined);
+      deepStrictEqual(scheme.verify(sig, msg, keys.publicKey, undefined), true);
+      deepStrictEqual(scheme.attached.open(seal, keys.publicKey, undefined), msg);
+      throws(() => scheme.sign(msg, keys.secretKey, null as any), TypeError);
+      throws(() => scheme.verify(sig, msg, keys.publicKey, null as any), TypeError);
+      throws(() => scheme.attached.seal(msg, keys.secretKey, null as any), TypeError);
+      throws(() => scheme.attached.open(seal, keys.publicKey, null as any), TypeError);
+      for (const key of ['extraEntropy', 'random', 'context']) {
+        throws(() => scheme.sign(msg, keys.secretKey, { [key]: null } as any), TypeError);
+        throws(() => scheme.attached.seal(msg, keys.secretKey, { [key]: null } as any), TypeError);
+      }
+      throws(() => scheme.verify(sig, msg, keys.publicKey, { context: null } as any), TypeError);
+      throws(() => scheme.sign(msg, keys.secretKey, { extraEntropy: true } as any), TypeError);
+    }
+  });
   it('ignores Object.prototype pollution in signing and mode options', () => {
     const withPoison = (key: PropertyKey, value: unknown, run: () => void) => {
       const previous = Object.getOwnPropertyDescriptor(Object.prototype, key);
@@ -903,6 +1031,80 @@ describe('Falcon', () => {
       deepStrictEqual(scheme.verify(sig, msg, keys.publicKey), true);
     });
   });
+  it('extraEntropy: false matches Deterministic Falcon (algorand/falcon) KATs', () => {
+    const enc = new TextEncoder();
+    for (const [scheme, n, count] of [
+      [falcon.falcon512, 512, 32],
+      [falcon.falcon1024, 1024, 16],
+    ] as const) {
+      const file = join(__dirname, `vectors/falcon/algorand-det/falcon-det${n}-KAT.txt`);
+      const kats = readFileSync(file, 'utf8').trim().split('\n');
+      deepStrictEqual(kats.length, count);
+      for (let i = 0; i < kats.length; i++) {
+        const id = String(i).padStart(4, '0');
+        const msg = shake256(enc.encode('msg-' + id), { dkLen: i });
+        const { secretKey, publicKey } = coders(scheme).keygenRaw(enc.encode('key-' + id));
+        const sig = scheme.sign(msg, secretKey, { extraEntropy: false });
+        deepStrictEqual(scheme.verify(sig, msg, publicKey), true);
+        // Upstream drops the fixed 40-byte salt, sets the header MSB and adds a salt version byte.
+        const det = concatBytes(Uint8Array.of(sig[0] | 0x80, 0), sig.subarray(41));
+        deepStrictEqual(bytesToHex(det), kats[i]);
+      }
+    }
+  });
+  it('extraEntropy binds signing randomness to secretKey and message', () => {
+    const m1 = new Uint8Array([1, 2, 3]);
+    const m2 = new Uint8Array([1, 2, 4]);
+    const nonce = (sig: Uint8Array) => sig.slice(1, 41);
+    const body = (sig: Uint8Array) => sig.slice(41);
+    const det = { extraEntropy: false } as const;
+    for (const scheme of [falcon.falcon512, falcon.falcon512padded, falcon.falcon1024]) {
+      const padded = scheme === falcon.falcon512padded;
+      const logn = scheme === falcon.falcon1024 ? 10 : 9;
+      const k1 = scheme.keygen(new Uint8Array(48).fill(1));
+      const k2 = scheme.keygen(new Uint8Array(48).fill(2));
+      const a = scheme.sign(m1, k1.secretKey, det);
+      const b = scheme.sign(m2, k1.secretKey, det);
+      const c = scheme.sign(m1, k2.secretKey, det);
+      deepStrictEqual(scheme.sign(m1, k1.secretKey, det), a);
+      deepStrictEqual(scheme.verify(a, m1, k1.publicKey), true);
+      deepStrictEqual(scheme.verify(b, m2, k1.publicKey), true);
+      deepStrictEqual(scheme.verify(c, m1, k2.publicKey), true);
+      // A constant public sampler seed previously gave every key and message the same coins.
+      notDeepStrictEqual(body(b), body(a));
+      notDeepStrictEqual(body(c), body(a));
+      if (padded) {
+        notDeepStrictEqual(nonce(b), nonce(a));
+        notDeepStrictEqual(nonce(c), nonce(a));
+      } else {
+        // Deterministic Falcon salt: version || logn || "FALCON_DET" || zeros
+        const salt = new Uint8Array(40);
+        salt.set([0, logn, ...new TextEncoder().encode('FALCON_DET')]);
+        deepStrictEqual(nonce(a), salt);
+        deepStrictEqual(nonce(b), salt);
+      }
+      // Supplied entropy is mixed in, not used as the stream itself, and is left untouched.
+      const entropy = new Uint8Array(48).fill(9);
+      const h = scheme.sign(m1, k1.secretKey, { extraEntropy: entropy });
+      deepStrictEqual(entropy, new Uint8Array(48).fill(9));
+      deepStrictEqual(scheme.sign(m1, k1.secretKey, { extraEntropy: entropy }), h);
+      deepStrictEqual(scheme.verify(h, m1, k1.publicKey), true);
+      notDeepStrictEqual(nonce(h), nonce(a));
+      notDeepStrictEqual(nonce(scheme.sign(m2, k1.secretKey, { extraEntropy: entropy })), nonce(h));
+      // All-zero entropy is not the same input as no entropy.
+      notDeepStrictEqual(
+        nonce(scheme.sign(m1, k1.secretKey, { extraEntropy: new Uint8Array(48) })),
+        nonce(a)
+      );
+      throws(() => scheme.sign(m1, k1.secretKey, { extraEntropy: new Uint8Array(47) }));
+    }
+    // One key used in both modes must not sign the same hashed point twice.
+    const k = falcon.falcon512.keygen(new Uint8Array(48).fill(1));
+    notDeepStrictEqual(
+      nonce(falcon.falcon512.sign(m1, k.secretKey, det)),
+      nonce(falcon.falcon512padded.sign(m1, k.secretKey, det))
+    );
+  });
   it('secretKey/validation', () => {
     const msg = new Uint8Array([1, 2, 3]);
     const cases = [
@@ -917,21 +1119,45 @@ describe('Falcon', () => {
       const F = new Int8Array(n);
       g[0] = 1;
       const bad = privateKeyCoder.encode([f, g, F]);
-      throws(() => detached.getPublicKey(bad), /invalid secretKey/);
-      throws(() => detached.sign(msg, bad), /invalid secretKey/);
-      throws(() => detached.attached.seal(msg, bad), /invalid secretKey/);
+      // Invalid secret-key values are RangeErrors.
+      const invalidSecretKey = (e) =>
+        e instanceof RangeError && /invalid secretKey/.test(e.message);
+      throws(() => detached.getPublicKey(bad), invalidSecretKey);
+      throws(() => detached.sign(msg, bad), invalidSecretKey);
+      throws(() => detached.attached.seal(msg, bad), invalidSecretKey);
 
-      // A compact key can be coefficient-canonical and have invertible f while reconstructing a
-      // basis outside SamplerZ's proof envelope. In particular, clearing F also reconstructs G=0,
-      // which used to enter an unbounded rejection loop with σ'=infinity.
+      // Clearing F reconstructs G=0. The encoding and f are still valid, but the exact
+      // NTRU determinant is zero, so signing must reject the basis before sampling.
       const { publicKey, secretKey } = detached.keygen(seed);
       const [validF, validG, validBigF] = privateKeyCoder.decode(secretKey);
       validBigF.fill(0);
       const badBasis = privateKeyCoder.encode([validF, validG, validBigF]);
       deepStrictEqual(detached.getPublicKey(badBasis), publicKey);
       const random = (len) => new Uint8Array(len).fill(7);
-      throws(() => detached.sign(msg, badBasis, { random }), /sampler sigma out of range/);
-      throws(() => detached.attached.seal(msg, badBasis, { random }), /sampler sigma out of range/);
+      throws(() => detached.sign(msg, badBasis, { random }), RangeError);
+      throws(() => detached.sign(msg, badBasis, { random }), /invalid NTRU basis/);
+      throws(() => detached.attached.seal(msg, badBasis, { random }), /invalid NTRU basis/);
+
+      // An exact NTRU basis (f*G - g*F = q, every coefficient in range) that is not short:
+      // f, g, F live in the 16-coefficient subring Z[x^(n/16)], so the Gram-Schmidt norms are
+      // far outside [sigma / sigma_max, sigma / sigma_min]. Decoding, the public key and the
+      // exact basis check all pass; the LDL* tree must reject it before any sample is drawn.
+      const sparse = (coeffs) => {
+        const poly = new Int8Array(n);
+        for (let i = 0; i < coeffs.length; i++) poly[i * (n / 16)] = coeffs[i];
+        return poly;
+      };
+      const notShort = privateKeyCoder.encode([
+        sparse([-6, -11, 12, 9, 15, -15, -7, -9, 9, -13, 8, 5, -10, 14, 9, 15]),
+        sparse([14, 14, -6, 0, -12, 8, -8, 3, -7, -10, -9, -12, 8, -15, -13, -3]),
+        sparse([-27, 47, -55, -69, 32, -9, -24, -49, -28, 36, 0, 16, -60, -10, -10, 43]),
+      ]);
+      deepStrictEqual(detached.getPublicKey(notShort).length, detached.lengths.publicKey);
+      const sigmaRange = (e) =>
+        e instanceof RangeError && /invalid secretKey: sampler sigma out of range/.test(e.message);
+      throws(() => detached.sign(msg, notShort, { random }), sigmaRange);
+      throws(() => detached.sign(msg, notShort, { extraEntropy: false }), sigmaRange);
+      throws(() => detached.attached.seal(msg, notShort, { random }), sigmaRange);
     }
   });
   it('falcon-sign interop', () => {
@@ -977,6 +1203,60 @@ describe('Falcon', () => {
     };
     deepStrictEqual(BrokenSig.decode(BrokenSig.encode(SIG)), SIG);
     deepStrictEqual(falcon.falcon512.verify(BrokenSig.encode(SIG), MSG, PK), true);
+  });
+  it('mutating __tests.COMPLEX_ROOTS does not affect runtime FFT/signing', () => {
+    const seed = new Uint8Array(48).fill(9);
+    const msg = new Uint8Array([1, 2, 3, 4]);
+    const { secretKey, publicKey } = falcon.falcon512.keygen(seed);
+    const baseline = falcon.falcon512.sign(msg, secretKey, { extraEntropy: false });
+    const exported = falcon.__tests.COMPLEX_ROOTS;
+    const saved = exported.slice();
+    try {
+      exported[4] *= 1.001;
+      const sigPerturbed = falcon.falcon512.sign(msg, secretKey, { extraEntropy: false });
+      deepStrictEqual(sigPerturbed, baseline);
+      deepStrictEqual(falcon.falcon512.verify(sigPerturbed, msg, publicKey), true);
+      exported.fill(0);
+      const sigZeroed = falcon.falcon512.sign(msg, secretKey, { extraEntropy: false });
+      deepStrictEqual(sigZeroed, baseline);
+      deepStrictEqual(falcon.falcon512.verify(sigZeroed, msg, publicKey), true);
+    } finally {
+      exported.set(saved);
+    }
+  });
+  it('matches reference-falcon byte-for-byte', () => {
+    const cases = [
+      ['falcon512', falcon.falcon512, refFalcon.falcon512, 8],
+      ['falcon512padded', falcon.falcon512padded, refFalcon.falcon512padded, 4],
+      ['falcon1024', falcon.falcon1024, refFalcon.falcon1024, 4],
+      ['falcon1024padded', falcon.falcon1024padded, refFalcon.falcon1024padded, 2],
+    ] as const;
+    for (const [name, cur, ref, count] of cases) {
+      for (let i = 0; i < count; i++) {
+        const seed = shake256(new TextEncoder().encode(`diff-${name}-key-${i}`), { dkLen: 48 });
+        const msg = shake256(new TextEncoder().encode(`diff-${name}-msg-${i}`), {
+          dkLen: 17 + i * 7,
+        });
+        const ent = shake256(new TextEncoder().encode(`diff-${name}-ent-${i}`), { dkLen: 48 });
+        const kCur = cur.keygen(seed);
+        const kRef = ref.keygen(seed);
+        deepStrictEqual(kCur.secretKey, kRef.secretKey);
+        deepStrictEqual(kCur.publicKey, kRef.publicKey);
+        deepStrictEqual(cur.getPublicKey(kCur.secretKey), kRef.publicKey);
+        for (const opts of [{ extraEntropy: false as const }, { extraEntropy: ent }]) {
+          const sCur = cur.sign(msg, kCur.secretKey, opts);
+          const sRef = ref.sign(msg, kRef.secretKey, opts);
+          deepStrictEqual(sCur, sRef);
+          deepStrictEqual(cur.verify(sCur, msg, kCur.publicKey), true);
+          deepStrictEqual(ref.verify(sCur, msg, kRef.publicKey), true);
+          const aCur = cur.attached.seal(msg, kCur.secretKey, opts);
+          const aRef = ref.attached.seal(msg, kRef.secretKey, opts);
+          deepStrictEqual(aCur, aRef);
+          deepStrictEqual(cur.attached.open(aCur, kCur.publicKey), msg);
+          deepStrictEqual(ref.attached.open(aCur, kRef.publicKey), msg);
+        }
+      }
+    }
   });
 });
 
