@@ -18,7 +18,12 @@ import { ecSigner } from '../src/hybrid.ts';
 import { genCrystals, XOF128, XOF256 } from '../src/_crystals.ts';
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '../src/ml-dsa.ts';
 import { ml_kem1024, ml_kem512, ml_kem768 } from '../src/ml-kem.ts';
-import { slh_dsa_sha2_128f, slh_dsa_shake_128f } from '../src/slh-dsa.ts';
+import {
+  slh_dsa_sha2_128f,
+  slh_dsa_sha2_128s,
+  slh_dsa_sha2_256f,
+  slh_dsa_shake_128f,
+} from '../src/slh-dsa.ts';
 import {
   copyBytes,
   getMask,
@@ -396,6 +401,52 @@ describe('Basic', () => {
       } finally {
         prepared.clean();
       }
+    }
+  });
+  it('SLH-DSA prepared key matches one-shot API and validates inputs', () => {
+    for (const slh of [
+      slh_dsa_sha2_128f,
+      slh_dsa_shake_128f,
+      slh_dsa_sha2_256f,
+      slh_dsa_sha2_128s,
+    ]) {
+      const { publicKey, secretKey } = slh.keygen();
+      const prepared = slh.prepare(sharedInput(secretKey));
+      try {
+        eql(prepared.publicKey, publicKey);
+        const msg = randomBytes(37);
+        const ctx = new Uint8Array([1, 2, 3]);
+        const rand = randomBytes(slh.lengths.signRand!);
+        // deterministic and hedged+context signatures match one-shot sign() bit-for-bit
+        const sigDet1 = slh.sign(msg, secretKey, { extraEntropy: false });
+        const sigDet2 = prepared.sign(msg, secretKey, { extraEntropy: false });
+        eql(sigDet2, sigDet1);
+        eql(slh.verify(sigDet2, msg, publicKey), true);
+        const sigCtx1 = slh.sign(msg, secretKey, { extraEntropy: rand, context: ctx });
+        const sigCtx2 = prepared.sign(msg, sharedInput(secretKey), {
+          extraEntropy: rand,
+          context: ctx,
+        });
+        eql(sigCtx2, sigCtx1);
+        eql(slh.verify(sigCtx2, msg, publicKey, { context: ctx }), true);
+        // mismatched secretKey is rejected
+        const other = slh.keygen();
+        throws(() => prepared.sign(msg, other.secretKey), /does not match/);
+        // corrupted PK.root in secretKey is rejected at prepare() time
+        const badRootSk = Uint8Array.from(secretKey);
+        badRootSk[badRootSk.length - 1] ^= 1;
+        throws(() => slh.prepare(badRootSk), /root check failed/);
+        // prepared.publicKey is detached from caller secretKey mutations
+        const skCopy = Uint8Array.from(secretKey);
+        secretKey.fill(0);
+        eql(prepared.publicKey, publicKey);
+        secretKey.set(skCopy);
+      } finally {
+        prepared.clean();
+      }
+      // throws after clean() and clean() is idempotent
+      throws(() => prepared.sign(new Uint8Array(4), secretKey), /used after clean/);
+      prepared.clean();
     }
   });
   it('ML-KEM returns an exact-size shared-secret buffer on every path', () => {

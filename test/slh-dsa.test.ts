@@ -194,6 +194,7 @@ describe('SLH-DSA', () => {
           throws(() =>
             ctxPubOnly.wotsChainGen(new Uint8Array(N), 0, null, 0, addrs[0].slice(), -1)
           );
+          throws(() => ctxPubOnly.wotsChainSigOnly(new Uint8Array(N), 0, addrs[0].slice(), 0));
 
           const out = new Uint8Array(3 * N);
           for (const baseAddr of addrs) {
@@ -253,14 +254,27 @@ describe('SLH-DSA', () => {
               );
             }
 
-            // forsLeafInto: check against oracle and ensure repeated calls reuse addr cleanly.
+            // forsLeafInto: check against oracle (with and without prfOut capture).
             const forsAddr = baseAddr.slice();
             out.fill(0xa5);
             ctx.forsLeafInto(out, N, forsAddr);
             eql([out[N - 1], out[2 * N]], [0xa5, 0xa5], 'forsLeafInto neighbours untouched');
             eql(out.subarray(N, 2 * N), oracle.forsLeaf(baseAddr), 'forsLeafInto');
 
-            // wotsChainGen across all boundary sigSteps (-1, 0, 1, 7, 14, 15) reusing addr.
+            const prfCapture = new Uint8Array(3 * N).fill(0x5a);
+            out.fill(0xa5);
+            ctx.forsLeafInto(out, N, forsAddr, prfCapture, N);
+            eql(out.subarray(N, 2 * N), oracle.forsLeaf(baseAddr), 'forsLeafInto+prf leaf');
+            const prfAddr = baseAddr.slice();
+            prfAddr[hash.isCompressed ? 9 : 19] = AddressType.FORSPRF;
+            eql(
+              [prfCapture[N - 1], prfCapture[2 * N]],
+              [0x5a, 0x5a],
+              'forsLeafInto prf neighbours untouched'
+            );
+            eql(prfCapture.subarray(N, 2 * N), oracle.prf(prfAddr), 'forsLeafInto+prf capture');
+
+            // wotsChainGen and wotsChainSigOnly across all boundary steps reusing addr.
             const wotsAddr = baseAddr.slice();
             const pkBuf = new Uint8Array(3 * N);
             const sigBuf = new Uint8Array(3 * N);
@@ -274,6 +288,14 @@ describe('SLH-DSA', () => {
               if (sigStep >= 0) {
                 eql([sigBuf[N - 1], sigBuf[2 * N]], [0x5a, 0x5a], `wotsChainGen sig ${sigStep}`);
                 eql(sigBuf.subarray(N, 2 * N), want.sig!, `wotsChainGen sig mismatch ${sigStep}`);
+                sigBuf.fill(0x5a);
+                ctx.wotsChainSigOnly(sigBuf, N, wotsAddr, sigStep);
+                eql(
+                  [sigBuf[N - 1], sigBuf[2 * N]],
+                  [0x5a, 0x5a],
+                  `wotsChainSigOnly neighbours ${sigStep}`
+                );
+                eql(sigBuf.subarray(N, 2 * N), want.sig!, `wotsChainSigOnly mismatch ${sigStep}`);
               }
             }
 
@@ -364,6 +386,23 @@ describe('SLH-DSA', () => {
         const sigFast = fast.sign(msg, kFast.secretKey, { extraEntropy: false });
         const sigGen = generic.sign(msg, kGen.secretKey, { extraEntropy: false });
         eql(sigFast, sigGen, `${name} sign`);
+        const prepFast = fast.prepare(kFast.secretKey);
+        const prepGen = generic.prepare(kGen.secretKey);
+        try {
+          eql(
+            prepFast.sign(msg, kFast.secretKey, { extraEntropy: false }),
+            sigFast,
+            `${name} prepare fast`
+          );
+          eql(
+            prepGen.sign(msg, kGen.secretKey, { extraEntropy: false }),
+            sigFast,
+            `${name} prepare generic`
+          );
+        } finally {
+          prepFast.clean();
+          prepGen.clean();
+        }
         eql(fast.verify(sigFast, msg, kFast.publicKey), true, `${name} fast verify`);
         eql(generic.verify(sigFast, msg, kGen.publicKey), true, `${name} generic verify`);
       }
