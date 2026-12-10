@@ -20,8 +20,17 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
-import { keccakP, sha3_256, shake256 } from '@noble/hashes/sha3.js';
-import { swap32IfBE } from '@noble/hashes/utils.js';
+import {
+  initLCState,
+  KECCAK_LC_MASK,
+  keccakAbsorbBI,
+  keccakP1600BI,
+  shuffle32,
+  unshuffle32,
+  writeBILane,
+  writeBIState,
+  xorBytesBI,
+} from './_hashes.ts';
 import { abytes, copyBytes, equalBytes, getMask, type KEM, randomBytes } from './utils.ts';
 
 /** Key encapsulation mechanism interface */
@@ -460,6 +469,7 @@ function baseMulAccumG(
 }
 
 // Fused dot product of K contiguous NTT polynomials with precomputed bG, reduced to [-Q/2, Q/2].
+// Specialized for K = 2, 3, 4 (ML-KEM-512/768/1024) to eliminate inner-loop indexing overhead.
 function baseMulDotG(
   out: Int32Array,
   a: Int32Array,
@@ -468,22 +478,108 @@ function baseMulDotG(
   bG: Int32Array,
   K: number
 ): void {
-  for (let i = 0; i < 128; i++) {
-    const i2 = i << 1;
-    let c0 = 0;
-    let c1 = 0;
-    for (let j = 0; j < K; j++) {
-      const aj = aBase + j * N + i2;
-      const bj = j * N + i2;
-      const a0 = a[aj];
-      const a1 = a[aj + 1];
-      const b0 = b[bj];
-      const b1 = b[bj + 1];
-      c0 = (c0 + Math.imul(a0, b0) + Math.imul(a1, bG[j * 128 + i])) | 0;
-      c1 = (c1 + Math.imul(a0, b1) + Math.imul(a1, b0)) | 0;
+  const a1 = aBase + 256;
+  if (K === 3) {
+    const a2 = aBase + 512;
+    for (let i = 0; i < 128; i++) {
+      const i2 = i << 1;
+      const x0 = a[aBase + i2],
+        x1 = a[aBase + i2 + 1],
+        y0 = b[i2],
+        y1 = b[i2 + 1];
+      const u0 = a[a1 + i2],
+        u1 = a[a1 + i2 + 1],
+        v0 = b[256 + i2],
+        v1 = b[256 + i2 + 1];
+      const p0 = a[a2 + i2],
+        p1 = a[a2 + i2 + 1],
+        q0 = b[512 + i2],
+        q1 = b[512 + i2 + 1];
+      const c0 =
+        (Math.imul(x0, y0) +
+          Math.imul(x1, bG[i]) +
+          Math.imul(u0, v0) +
+          Math.imul(u1, bG[128 + i]) +
+          Math.imul(p0, q0) +
+          Math.imul(p1, bG[256 + i])) |
+        0;
+      const c1 =
+        (Math.imul(x0, y1) +
+          Math.imul(x1, y0) +
+          Math.imul(u0, v1) +
+          Math.imul(u1, v0) +
+          Math.imul(p0, q1) +
+          Math.imul(p1, q0)) |
+        0;
+      out[i2] = barrettLarge(c0);
+      out[i2 + 1] = barrettLarge(c1);
     }
-    out[i2] = barrettLarge(c0);
-    out[i2 + 1] = barrettLarge(c1);
+  } else if (K === 4) {
+    const a2 = aBase + 512;
+    const a3 = aBase + 768;
+    for (let i = 0; i < 128; i++) {
+      const i2 = i << 1;
+      const x0 = a[aBase + i2],
+        x1 = a[aBase + i2 + 1],
+        y0 = b[i2],
+        y1 = b[i2 + 1];
+      const u0 = a[a1 + i2],
+        u1 = a[a1 + i2 + 1],
+        v0 = b[256 + i2],
+        v1 = b[256 + i2 + 1];
+      const p0 = a[a2 + i2],
+        p1 = a[a2 + i2 + 1],
+        q0 = b[512 + i2],
+        q1 = b[512 + i2 + 1];
+      const r0 = a[a3 + i2],
+        r1 = a[a3 + i2 + 1],
+        s0 = b[768 + i2],
+        s1 = b[768 + i2 + 1];
+      const c0 =
+        (Math.imul(x0, y0) +
+          Math.imul(x1, bG[i]) +
+          Math.imul(u0, v0) +
+          Math.imul(u1, bG[128 + i]) +
+          Math.imul(p0, q0) +
+          Math.imul(p1, bG[256 + i]) +
+          Math.imul(r0, s0) +
+          Math.imul(r1, bG[384 + i])) |
+        0;
+      const c1 =
+        (Math.imul(x0, y1) +
+          Math.imul(x1, y0) +
+          Math.imul(u0, v1) +
+          Math.imul(u1, v0) +
+          Math.imul(p0, q1) +
+          Math.imul(p1, q0) +
+          Math.imul(r0, s1) +
+          Math.imul(r1, s0)) |
+        0;
+      out[i2] = barrettLarge(c0);
+      out[i2 + 1] = barrettLarge(c1);
+    }
+  } else {
+    for (let i = 0; i < 128; i++) {
+      const i2 = i << 1;
+      const x0 = a[aBase + i2],
+        x1 = a[aBase + i2 + 1],
+        y0 = b[i2],
+        y1 = b[i2 + 1];
+      const u0 = a[a1 + i2],
+        u1 = a[a1 + i2 + 1],
+        v0 = b[256 + i2],
+        v1 = b[256 + i2 + 1];
+      const c0 =
+        (Math.imul(x0, y0) +
+          Math.imul(x1, bG[i]) +
+          Math.imul(u0, v0) +
+          Math.imul(u1, bG[128 + i])) |
+        0;
+      const c1 =
+        (Math.imul(x0, y1) + Math.imul(x1, y0) + Math.imul(u0, v1) + Math.imul(u1, v0)) | 0;
+      out[i2] = barrettLarge(c0);
+      out[i2 + 1] = barrettLarge(c1);
+    }
   }
 }
 
@@ -492,90 +588,223 @@ function reducePolyForINTT(acc: Int32Array): void {
   for (let i = 0; i < N; i++) acc[i] = barrettLarge(acc[i]);
 }
 
-// Per-call Keccak-1600 sponge for 1-block G (SHA3-512), PRF (SHAKE256), and XOF (SHAKE128).
-// Always wiped in the caller's finally block; no shared mutable secret state exists at module scope.
-type Sponge = { b: Uint8Array<ArrayBuffer>; w: Uint32Array<ArrayBuffer> };
+// Per-call BI+LC Keccak-1600 sponge for G (SHA3-512), H (SHA3-256), J/PRF (SHAKE256), and XOF
+// (SHAKE128). Always wiped in the caller's finally block; zero module-global secret state.
+type Sponge = {
+  s: Int32Array<ArrayBuffer>;
+  t: Int32Array<ArrayBuffer>;
+  tpl: Int32Array<ArrayBuffer>;
+  b: Uint8Array<ArrayBuffer>;
+};
 
 function newSponge(): Sponge {
-  const b = new Uint8Array(200);
-  return { b, w: new Uint32Array(b.buffer) };
+  return {
+    s: new Int32Array(50),
+    t: new Int32Array(50),
+    tpl: new Int32Array(50),
+    b: new Uint8Array(168),
+  };
 }
 
-function permute(s: Sponge): void {
-  swap32IfBE(s.w);
-  keccakP(s.w);
-  swap32IfBE(s.w);
+function cleanSponge(sp: Sponge): void {
+  sp.s.fill(0);
+  sp.t.fill(0);
+  sp.tpl.fill(0);
+  sp.b.fill(0);
 }
 
-// G(seed || k) = SHA3-512(33 bytes) -> 64 bytes (rate = 72).
-function hashG33(s: Sponge, seed: Uint8Array, k: number, out: Uint8Array): void {
-  const { b } = s;
-  b.fill(0);
-  b.set(seed, 0);
-  b[32] = k;
-  b[33] = 0x06;
-  b[71] = 0x80;
-  permute(s);
-  out.set(b.subarray(0, 64));
+// Write first 64 bytes (8 lanes) from BI+LC state `s`; lanes 1 and 7 are complemented in 0..7.
+function writeBIState64(dst: Uint8Array, s: Int32Array): void {
+  writeBILane(dst, 0, s[0], s[1]);
+  writeBILane(dst, 8, ~s[2], ~s[3]);
+  writeBILane(dst, 16, s[4], s[5]);
+  writeBILane(dst, 24, s[6], s[7]);
+  writeBILane(dst, 32, s[8], s[9]);
+  writeBILane(dst, 40, s[10], s[11]);
+  writeBILane(dst, 48, s[12], s[13]);
+  writeBILane(dst, 56, ~s[14], ~s[15]);
 }
 
-// G(m || h) = SHA3-512(64 bytes) -> 64 bytes (rate = 72).
-function hashG64(s: Sponge, m: Uint8Array, h: Uint8Array, out: Uint8Array): void {
-  const { b } = s;
-  b.fill(0);
-  b.set(m, 0);
-  b.set(h, 32);
-  b[64] = 0x06;
-  b[71] = 0x80;
-  permute(s);
-  out.set(b.subarray(0, 64));
+// G(seed || k) = SHA3-512(33 bytes) -> 64 bytes (rate = 72 = 9 lanes, end bit at word 17 bit 31).
+function hashG33(sp: Sponge, seed: Uint8Array, k: number, out: Uint8Array): void {
+  const { s, t } = sp;
+  initLCState(s);
+  xorBytesBI(s, 0, seed, 0, 4);
+  const lo4 = unshuffle32(k | 0x0600);
+  s[8] ^= lo4 & 0xffff;
+  s[9] ^= lo4 >>> 16;
+  s[17] ^= 0x80000000 | 0;
+  keccakP1600BI(s, t);
+  writeBIState64(out, s);
 }
 
-// FIPS 203 Algorithm 7: SampleNTT(SHAKE128(rho || x || y)), rate = 168 (divisible by 3).
-// Branchless rejection sampling for j < 255 avoids ~18.7% mispredicted branches per coeff.
+// G(m || h) = SHA3-512(64 bytes) -> 64 bytes (rate = 72 = 9 lanes; byte 64 = 0x06 -> ev 2, od 1).
+function hashG64(sp: Sponge, m: Uint8Array, h: Uint8Array, out: Uint8Array): void {
+  const { s, t } = sp;
+  initLCState(s);
+  xorBytesBI(s, 0, m, 0, 4);
+  xorBytesBI(s, 8, h, 0, 4);
+  s[16] ^= 0x2;
+  s[17] ^= 0x80000001 | 0;
+  keccakP1600BI(s, t);
+  writeBIState64(out, s);
+}
+
+// H(ek) = SHA3-256(ek) -> 32 bytes directly on the BI+LC sponge (no Keccak object allocation).
+function hashH(sp: Sponge, ek: Uint8Array, out: Uint8Array): void {
+  keccakAbsorbBI(sp.s, sp.t, sp.b, 136, 0x06, ek);
+  writeBIState(out, 0, sp.s, 4);
+}
+
+// J(z || ct) = SHAKE256(z || ct, 32) directly on the BI+LC sponge.
+function hashJ(sp: Sponge, z: Uint8Array, ct: Uint8Array, out: Uint8Array): void {
+  keccakAbsorbBI(sp.s, sp.t, sp.b, 136, 0x1f, z, ct);
+  writeBIState(out, 0, sp.s, 4);
+}
+
+// Precompute BI+LC template for a 32-byte seed with final 0x80 pad bit at `endWord` (41 for
+// SHAKE128 rate=168, 33 for SHAKE256 rate=136).
+function initTpl32(tpl: Int32Array, seed: Uint8Array, endWord: number): void {
+  initLCState(tpl);
+  xorBytesBI(tpl, 0, seed, 0, 4);
+  tpl[endWord] ^= 0x80000000 | 0;
+}
+
+// FIPS 203 Algorithm 7: SampleNTT(SHAKE128(rho || x || y)) directly from BI+LC state.
+// Unpacks 16 x 12-bit candidates per 3 lanes (24 bytes) with branchless rejection for j <= 240.
+function sampleNTTFromTpl(
+  sp: Sponge,
+  tpl: Int32Array,
+  out: Int32Array,
+  off: number,
+  x: number,
+  y: number
+): void {
+  const { s, t } = sp;
+  s.set(tpl);
+  const lo4 = unshuffle32(x | (y << 8) | 0x1f0000);
+  s[8] ^= lo4 & 0xffff;
+  s[9] ^= lo4 >>> 16;
+  let j = 0;
+  while (j < N) {
+    keccakP1600BI(s, t);
+    for (let lane = 0; lane < 21 && j < N; lane += 3) {
+      const i0 = lane << 1;
+      const m0 = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+      const e0 = s[i0] ^ m0,
+        o0 = s[i0 + 1] ^ m0;
+      const w0 = shuffle32((e0 & 0xffff) | (o0 << 16));
+      const w1 = shuffle32((e0 >>> 16) | (o0 & 0xffff0000));
+      const m1 = (KECCAK_LC_MASK >>> (lane + 1)) & 1 ? -1 : 0;
+      const e1 = s[i0 + 2] ^ m1,
+        o1 = s[i0 + 3] ^ m1;
+      const w2 = shuffle32((e1 & 0xffff) | (o1 << 16));
+      const w3 = shuffle32((e1 >>> 16) | (o1 & 0xffff0000));
+      const m2 = (KECCAK_LC_MASK >>> (lane + 2)) & 1 ? -1 : 0;
+      const e2 = s[i0 + 4] ^ m2,
+        o2 = s[i0 + 5] ^ m2;
+      const w4 = shuffle32((e2 & 0xffff) | (o2 << 16));
+      const w5 = shuffle32((e2 >>> 16) | (o2 & 0xffff0000));
+
+      if (j <= 240) {
+        let d: number;
+        d = w0 & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = (w0 >>> 12) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = ((w0 >>> 24) | (w1 << 8)) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = (w1 >>> 4) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = (w1 >>> 16) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = ((w1 >>> 28) | (w2 << 4)) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = (w2 >>> 8) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = w2 >>> 20;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = w3 & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = (w3 >>> 12) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = ((w3 >>> 24) | (w4 << 8)) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = (w4 >>> 4) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = (w4 >>> 16) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = ((w4 >>> 28) | (w5 << 4)) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = (w5 >>> 8) & 0xfff;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+        d = w5 >>> 20;
+        out[off + j] = d;
+        j += (d - Q) >>> 31;
+      } else {
+        let d: number;
+        d = w0 & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = (w0 >>> 12) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = ((w0 >>> 24) | (w1 << 8)) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = (w1 >>> 4) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = (w1 >>> 16) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = ((w1 >>> 28) | (w2 << 4)) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = (w2 >>> 8) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = w2 >>> 20;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = w3 & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = (w3 >>> 12) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = ((w3 >>> 24) | (w4 << 8)) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = (w4 >>> 4) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = (w4 >>> 16) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = ((w4 >>> 28) | (w5 << 4)) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = (w5 >>> 8) & 0xfff;
+        if (d < Q && j < N) out[off + j++] = d;
+        d = w5 >>> 20;
+        if (d < Q && j < N) out[off + j++] = d;
+      }
+    }
+  }
+}
+
 function sampleNTT(
-  s: Sponge,
+  sp: Sponge,
   out: Int32Array,
   off: number,
   rho: Uint8Array,
   x: number,
   y: number
 ): void {
-  const { b } = s;
-  b.fill(0);
-  b.set(rho, 0);
-  b[32] = x;
-  b[33] = y;
-  b[34] = 0x1f;
-  b[167] = 0x80;
-  let j = 0;
-  while (j < N) {
-    permute(s);
-    let i = 0;
-    for (; i < 168 && j < N - 1; i += 3) {
-      const b0 = b[i];
-      const b1 = b[i + 1];
-      const b2 = b[i + 2];
-      const d1 = b0 | ((b1 & 0x0f) << 8);
-      const d2 = (b1 >> 4) | (b2 << 4);
-      out[off + j] = d1;
-      j += (d1 - Q) >>> 31;
-      out[off + j] = d2;
-      j += (d2 - Q) >>> 31;
-    }
-    for (; i < 168 && j < N; i += 3) {
-      const b0 = b[i];
-      const b1 = b[i + 1];
-      const b2 = b[i + 2];
-      const d1 = b0 | ((b1 & 0x0f) << 8);
-      if (d1 < Q) {
-        out[off + j++] = d1;
-        break;
-      }
-      const d2 = (b1 >> 4) | (b2 << 4);
-      if (d2 < Q) out[off + j++] = d2;
-    }
-  }
+  initTpl32(sp.tpl, rho, 41);
+  sampleNTTFromTpl(sp, sp.tpl, out, off, x, y);
 }
 
 // FIPS 203 Algorithm 8: SWAR SamplePolyCBD_2 (128 bytes -> 256 signed coeffs in [-2, 2]).
@@ -610,53 +839,173 @@ function cbd3(out: Int32Array, off: number, buf: Uint8Array): void {
   }
 }
 
-// PRF_eta(seed, nonce) = SHAKE256(seed || nonce) fused with CBD2 or CBD3.
-type SampleCBDFn = (
-  s: Sponge,
+// SWAR CBD3 over 6 little-endian 32-bit words (24 bytes = 32 signed coeffs in [-3, 3]).
+// prettier-ignore
+function cbd3Words6(
   out: Int32Array,
   off: number,
-  seed: Uint8Array,
-  nonce: number,
-  buf192?: Uint8Array
+  w0: number,
+  w1: number,
+  w2: number,
+  w3: number,
+  w4: number,
+  w5: number
+): void {
+  let t = w0 & 0xffffff;
+  let d = (t & 0x00249249) + ((t >>> 1) & 0x00249249) + ((t >>> 2) & 0x00249249);
+  out[off] = (d & 7) - ((d >>> 3) & 7); out[off + 1] = ((d >>> 6) & 7) - ((d >>> 9) & 7);
+  out[off + 2] = ((d >>> 12) & 7) - ((d >>> 15) & 7); out[off + 3] = ((d >>> 18) & 7) - ((d >>> 21) & 7);
+  t = ((w0 >>> 24) | (w1 << 8)) & 0xffffff;
+  d = (t & 0x00249249) + ((t >>> 1) & 0x00249249) + ((t >>> 2) & 0x00249249);
+  out[off + 4] = (d & 7) - ((d >>> 3) & 7); out[off + 5] = ((d >>> 6) & 7) - ((d >>> 9) & 7);
+  out[off + 6] = ((d >>> 12) & 7) - ((d >>> 15) & 7); out[off + 7] = ((d >>> 18) & 7) - ((d >>> 21) & 7);
+  t = ((w1 >>> 16) | (w2 << 16)) & 0xffffff;
+  d = (t & 0x00249249) + ((t >>> 1) & 0x00249249) + ((t >>> 2) & 0x00249249);
+  out[off + 8] = (d & 7) - ((d >>> 3) & 7); out[off + 9] = ((d >>> 6) & 7) - ((d >>> 9) & 7);
+  out[off + 10] = ((d >>> 12) & 7) - ((d >>> 15) & 7); out[off + 11] = ((d >>> 18) & 7) - ((d >>> 21) & 7);
+  t = w2 >>> 8;
+  d = (t & 0x00249249) + ((t >>> 1) & 0x00249249) + ((t >>> 2) & 0x00249249);
+  out[off + 12] = (d & 7) - ((d >>> 3) & 7); out[off + 13] = ((d >>> 6) & 7) - ((d >>> 9) & 7);
+  out[off + 14] = ((d >>> 12) & 7) - ((d >>> 15) & 7); out[off + 15] = ((d >>> 18) & 7) - ((d >>> 21) & 7);
+  t = w3 & 0xffffff;
+  d = (t & 0x00249249) + ((t >>> 1) & 0x00249249) + ((t >>> 2) & 0x00249249);
+  out[off + 16] = (d & 7) - ((d >>> 3) & 7); out[off + 17] = ((d >>> 6) & 7) - ((d >>> 9) & 7);
+  out[off + 18] = ((d >>> 12) & 7) - ((d >>> 15) & 7); out[off + 19] = ((d >>> 18) & 7) - ((d >>> 21) & 7);
+  t = ((w3 >>> 24) | (w4 << 8)) & 0xffffff;
+  d = (t & 0x00249249) + ((t >>> 1) & 0x00249249) + ((t >>> 2) & 0x00249249);
+  out[off + 20] = (d & 7) - ((d >>> 3) & 7); out[off + 21] = ((d >>> 6) & 7) - ((d >>> 9) & 7);
+  out[off + 22] = ((d >>> 12) & 7) - ((d >>> 15) & 7); out[off + 23] = ((d >>> 18) & 7) - ((d >>> 21) & 7);
+  t = ((w4 >>> 16) | (w5 << 16)) & 0xffffff;
+  d = (t & 0x00249249) + ((t >>> 1) & 0x00249249) + ((t >>> 2) & 0x00249249);
+  out[off + 24] = (d & 7) - ((d >>> 3) & 7); out[off + 25] = ((d >>> 6) & 7) - ((d >>> 9) & 7);
+  out[off + 26] = ((d >>> 12) & 7) - ((d >>> 15) & 7); out[off + 27] = ((d >>> 18) & 7) - ((d >>> 21) & 7);
+  t = w5 >>> 8;
+  d = (t & 0x00249249) + ((t >>> 1) & 0x00249249) + ((t >>> 2) & 0x00249249);
+  out[off + 28] = (d & 7) - ((d >>> 3) & 7); out[off + 29] = ((d >>> 6) & 7) - ((d >>> 9) & 7);
+  out[off + 30] = ((d >>> 12) & 7) - ((d >>> 15) & 7); out[off + 31] = ((d >>> 18) & 7) - ((d >>> 21) & 7);
+}
+
+// PRF_eta(seed, nonce) = SHAKE256(seed || nonce) fused with direct-word CBD2 or CBD3.
+type SampleCBDFn = (
+  sp: Sponge,
+  tpl: Int32Array,
+  out: Int32Array,
+  off: number,
+  nonce: number
 ) => void;
 
 function sampleCBD2(
-  s: Sponge,
+  sp: Sponge,
+  tpl: Int32Array,
   out: Int32Array,
   off: number,
-  seed: Uint8Array,
   nonce: number
 ): void {
-  const { b } = s;
-  b.fill(0);
-  b.set(seed, 0);
-  b[32] = nonce;
-  b[33] = 0x1f;
-  b[135] = 0x80;
-  permute(s);
-  cbd2(out, off, b);
+  const { s, t } = sp;
+  s.set(tpl);
+  const lo4 = unshuffle32(nonce | 0x1f00);
+  s[8] ^= lo4 & 0xffff;
+  s[9] ^= lo4 >>> 16;
+  keccakP1600BI(s, t);
+  // 128 bytes = 16 lanes -> unpack directly into 32-bit words and run SWAR CBD2.
+  for (let lane = 0; lane < 16; lane++) {
+    const m = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+    const ev = s[lane << 1] ^ m;
+    const od = s[(lane << 1) + 1] ^ m;
+    const t0 = shuffle32((ev & 0xffff) | (od << 16));
+    const t1 = shuffle32((ev >>> 16) | (od & 0xffff0000));
+    const j0 = off + (lane << 4);
+    const d0 = (t0 & 0x55555555) + ((t0 >>> 1) & 0x55555555);
+    out[j0] = (d0 & 3) - ((d0 >>> 2) & 3);
+    out[j0 + 1] = ((d0 >>> 4) & 3) - ((d0 >>> 6) & 3);
+    out[j0 + 2] = ((d0 >>> 8) & 3) - ((d0 >>> 10) & 3);
+    out[j0 + 3] = ((d0 >>> 12) & 3) - ((d0 >>> 14) & 3);
+    out[j0 + 4] = ((d0 >>> 16) & 3) - ((d0 >>> 18) & 3);
+    out[j0 + 5] = ((d0 >>> 20) & 3) - ((d0 >>> 22) & 3);
+    out[j0 + 6] = ((d0 >>> 24) & 3) - ((d0 >>> 26) & 3);
+    out[j0 + 7] = ((d0 >>> 28) & 3) - ((d0 >>> 30) & 3);
+    const d1 = (t1 & 0x55555555) + ((t1 >>> 1) & 0x55555555);
+    out[j0 + 8] = (d1 & 3) - ((d1 >>> 2) & 3);
+    out[j0 + 9] = ((d1 >>> 4) & 3) - ((d1 >>> 6) & 3);
+    out[j0 + 10] = ((d1 >>> 8) & 3) - ((d1 >>> 10) & 3);
+    out[j0 + 11] = ((d1 >>> 12) & 3) - ((d1 >>> 14) & 3);
+    out[j0 + 12] = ((d1 >>> 16) & 3) - ((d1 >>> 18) & 3);
+    out[j0 + 13] = ((d1 >>> 20) & 3) - ((d1 >>> 22) & 3);
+    out[j0 + 14] = ((d1 >>> 24) & 3) - ((d1 >>> 26) & 3);
+    out[j0 + 15] = ((d1 >>> 28) & 3) - ((d1 >>> 30) & 3);
+  }
 }
 
 function sampleCBD3(
-  s: Sponge,
+  sp: Sponge,
+  tpl: Int32Array,
   out: Int32Array,
   off: number,
-  seed: Uint8Array,
-  nonce: number,
-  buf192?: Uint8Array
+  nonce: number
 ): void {
-  const { b } = s;
-  b.fill(0);
-  b.set(seed, 0);
-  b[32] = nonce;
-  b[33] = 0x1f;
-  b[135] = 0x80;
-  permute(s);
-  const prf = buf192!;
-  prf.set(b.subarray(0, 136), 0);
-  permute(s);
-  prf.set(b.subarray(0, 56), 136);
-  cbd3(out, off, prf);
+  const { s, t } = sp;
+  s.set(tpl);
+  const lo4 = unshuffle32(nonce | 0x1f00);
+  s[8] ^= lo4 & 0xffff;
+  s[9] ^= lo4 >>> 16;
+  keccakP1600BI(s, t);
+  let pos = off;
+  // Block 0 lanes 0..14 (15 lanes = 120 bytes = 160 coeffs)
+  for (let lane = 0; lane < 15; lane += 3, pos += 32) {
+    const i0 = lane << 1;
+    const m0 = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+    const e0 = s[i0] ^ m0,
+      o0 = s[i0 + 1] ^ m0;
+    const m1 = (KECCAK_LC_MASK >>> (lane + 1)) & 1 ? -1 : 0;
+    const e1 = s[i0 + 2] ^ m1,
+      o1 = s[i0 + 3] ^ m1;
+    const m2 = (KECCAK_LC_MASK >>> (lane + 2)) & 1 ? -1 : 0;
+    const e2 = s[i0 + 4] ^ m2,
+      o2 = s[i0 + 5] ^ m2;
+    cbd3Words6(
+      out,
+      pos,
+      shuffle32((e0 & 0xffff) | (o0 << 16)),
+      shuffle32((e0 >>> 16) | (o0 & 0xffff0000)),
+      shuffle32((e1 & 0xffff) | (o1 << 16)),
+      shuffle32((e1 >>> 16) | (o1 & 0xffff0000)),
+      shuffle32((e2 & 0xffff) | (o2 << 16)),
+      shuffle32((e2 >>> 16) | (o2 & 0xffff0000))
+    );
+  }
+  // Save block 0 lanes 15 and 16 (neither is complemented), permute for block 1, finish seam.
+  const s0 = shuffle32((s[30] & 0xffff) | (s[31] << 16));
+  const s1 = shuffle32((s[30] >>> 16) | (s[31] & 0xffff0000));
+  const s2 = shuffle32((s[32] & 0xffff) | (s[33] << 16));
+  const s3 = shuffle32((s[32] >>> 16) | (s[33] & 0xffff0000));
+  keccakP1600BI(s, t);
+  const s4 = shuffle32((s[0] & 0xffff) | (s[1] << 16));
+  const s5 = shuffle32((s[0] >>> 16) | (s[1] & 0xffff0000));
+  cbd3Words6(out, pos, s0, s1, s2, s3, s4, s5);
+  pos += 32;
+  // Block 1 lanes 1..6 (6 lanes = 48 bytes = 64 coeffs)
+  for (let lane = 1; lane < 7; lane += 3, pos += 32) {
+    const i0 = lane << 1;
+    const m0 = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+    const e0 = s[i0] ^ m0,
+      o0 = s[i0 + 1] ^ m0;
+    const m1 = (KECCAK_LC_MASK >>> (lane + 1)) & 1 ? -1 : 0;
+    const e1 = s[i0 + 2] ^ m1,
+      o1 = s[i0 + 3] ^ m1;
+    const m2 = (KECCAK_LC_MASK >>> (lane + 2)) & 1 ? -1 : 0;
+    const e2 = s[i0 + 4] ^ m2,
+      o2 = s[i0 + 5] ^ m2;
+    cbd3Words6(
+      out,
+      pos,
+      shuffle32((e0 & 0xffff) | (o0 << 16)),
+      shuffle32((e0 >>> 16) | (o0 & 0xffff0000)),
+      shuffle32((e1 & 0xffff) | (o1 << 16)),
+      shuffle32((e1 >>> 16) | (o1 & 0xffff0000)),
+      shuffle32((e2 & 0xffff) | (o2 << 16)),
+      shuffle32((e2 >>> 16) | (o2 & 0xffff0000))
+    );
+  }
 }
 
 // Constant-time select between Khat (when cipherText == cipherText2) and Kbar (otherwise).
@@ -730,7 +1079,7 @@ type KyberCoders = {
 };
 
 function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
-  const { K, ETA1, du, dv } = params;
+  const { K, du, dv } = params;
   const { cPackU, uDecompU, cPackV, uDecompV, cbd1 } = coders;
   const dkPkeLen = 384 * K;
   const pkLen = dkPkeLen + 32;
@@ -751,15 +1100,26 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
     seed: Uint8Array,
     sponge: Sponge
   ): Uint8Array<ArrayBuffer> => {
-    const rHat = new Int32Array(K * N);
-    const rHatG = new Int32Array(K * 128);
-    const tmp = new Int32Array(N);
-    const polyE = new Int32Array(N);
-    const polyA = A === null ? new Int32Array(N) : null;
-    const buf192 = ETA1 === 3 ? new Uint8Array(192) : undefined;
+    // Single Int32Array slab: rHat (K*N) | rHatG (K*128) | tmp (N) | polyE (N) | tplSeed (50) | [polyA (N) | tplA (50)]
+    const rHatLen = K * N;
+    const rHatGLen = K * 128;
+    const baseTmp = rHatLen + rHatGLen;
+    const basePolyE = baseTmp + N;
+    const baseTplSeed = basePolyE + N;
+    const slabLen = A === null ? baseTplSeed + 50 + N + 50 : baseTplSeed + 50;
+    const slab = new Int32Array(slabLen);
+    const rHat = slab.subarray(0, rHatLen);
+    const rHatG = slab.subarray(rHatLen, baseTmp);
+    const tmp = slab.subarray(baseTmp, basePolyE);
+    const polyE = slab.subarray(basePolyE, baseTplSeed);
+    const tplSeed = slab.subarray(baseTplSeed, baseTplSeed + 50);
+    const polyA = A === null ? slab.subarray(baseTplSeed + 50, baseTplSeed + 50 + N) : null;
+    const tplA = A === null ? slab.subarray(baseTplSeed + 50 + N, slabLen) : null;
     try {
+      initTpl32(tplSeed, seed, 33);
+      if (tplA !== null) initTpl32(tplA, rho!, 41);
       for (let i = 0; i < K; i++) {
-        cbd1(sponge, rHat, i * N, seed, i, buf192);
+        cbd1(sponge, tplSeed, rHat, i * N, i);
         nttForward(rHat, i * N);
       }
       precomputeBaseMulG(rHat, rHatG, K);
@@ -771,40 +1131,36 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
         } else {
           tmp.fill(0);
           for (let j = 0; j < K; j++) {
-            sampleNTT(sponge, polyA!, 0, rho!, i, j);
+            sampleNTTFromTpl(sponge, tplA!, polyA!, 0, i, j);
             baseMulAccumG(tmp, polyA!, rHat, j * N, rHatG, j * 128);
           }
           reducePolyForINTT(tmp);
         }
         nttInverse(tmp, 0);
-        sampleCBD2(sponge, polyE, 0, seed, K + i);
+        sampleCBD2(sponge, tplSeed, polyE, 0, K + i);
         for (let m = 0; m < N; m++) tmp[m] = barrettCanon((tmp[m] + polyE[m]) | 0);
         cPackU(cipherText, i * duBytes, tmp);
       }
       // v = NTT^-1(tHat^T ◦ rHat) + e2 + Decompress_1(msg)
       baseMulDotG(tmp, tHat, 0, rHat, rHatG, K);
       nttInverse(tmp, 0);
-      sampleCBD2(sponge, polyE, 0, seed, 2 * K);
+      sampleCBD2(sponge, tplSeed, polyE, 0, 2 * K);
       for (let m = 0; m < N; m++) tmp[m] = (tmp[m] + polyE[m]) | 0;
       unpackDecompress1(polyE, msg, 0);
       for (let m = 0; m < N; m++) tmp[m] = barrettCanon((tmp[m] + polyE[m]) | 0);
       cPackV(cipherText, K * duBytes, tmp);
       return cipherText;
     } finally {
-      rHat.fill(0);
-      rHatG.fill(0);
-      tmp.fill(0);
-      polyE.fill(0);
-      if (polyA !== null) polyA.fill(0);
-      if (buf192 !== undefined) buf192.fill(0);
+      slab.fill(0);
     }
   };
 
   // Algorithm 15 (K-PKE.Decrypt) core.
   const decryptCore = (cipherText: Uint8Array, privateKey: Uint8Array): Uint8Array<ArrayBuffer> => {
-    const tmp = new Int32Array(N);
-    const polyU = new Int32Array(N);
-    const polyS = new Int32Array(N);
+    const slab = new Int32Array(3 * N);
+    const tmp = slab.subarray(0, N);
+    const polyU = slab.subarray(N, 2 * N);
+    const polyS = slab.subarray(2 * N, 3 * N);
     try {
       for (let i = 0; i < K; i++) {
         uDecompU(polyU, cipherText, i * duBytes);
@@ -820,9 +1176,7 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
       compressPack1(msg, 0, polyU);
       return msg;
     } finally {
-      tmp.fill(0);
-      polyU.fill(0);
-      polyS.fill(0);
+      slab.fill(0);
     }
   };
 
@@ -846,23 +1200,29 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
       const s = ownSeed ? randomBytes(seedLen) : seed;
       const sponge = newSponge();
       const seedHash = new Uint8Array(64);
-      const sHat = new Int32Array(K * N);
-      const sHatG = new Int32Array(K * 128);
-      const polyE = new Int32Array(N);
-      const polyA = new Int32Array(N);
-      const acc = new Int32Array(N);
-      const buf192 = ETA1 === 3 ? new Uint8Array(192) : undefined;
-      let publicKeyHash: Uint8Array | undefined;
+      const sHatLen = K * N;
+      const sHatGLen = K * 128;
+      const slab = new Int32Array(sHatLen + sHatGLen + 3 * N + 100);
+      const sHat = slab.subarray(0, sHatLen);
+      const sHatG = slab.subarray(sHatLen, sHatLen + sHatGLen);
+      const polyE = slab.subarray(sHatLen + sHatGLen, sHatLen + sHatGLen + N);
+      const polyA = slab.subarray(sHatLen + sHatGLen + N, sHatLen + sHatGLen + 2 * N);
+      const acc = slab.subarray(sHatLen + sHatGLen + 2 * N, sHatLen + sHatGLen + 3 * N);
+      const tplSigma = slab.subarray(sHatLen + sHatGLen + 3 * N, sHatLen + sHatGLen + 3 * N + 50);
+      const tplRho = slab.subarray(sHatLen + sHatGLen + 3 * N + 50);
+      const publicKeyHash = new Uint8Array(32);
       try {
         abytes(s, seedLen, 'seed');
         // FIPS 203 Algorithm 13 appends parameter-set byte `k` before `G(d || k)`.
         hashG33(sponge, s.subarray(0, 32), K, seedHash);
         const rho = seedHash.subarray(0, 32);
         const sigma = seedHash.subarray(32, 64);
+        initTpl32(tplSigma, sigma, 33);
+        initTpl32(tplRho, rho, 41);
         const publicKey = new Uint8Array(pkLen);
         const secretKey = new Uint8Array(skLen);
         for (let i = 0; i < K; i++) {
-          cbd1(sponge, sHat, i * N, sigma, i, buf192);
+          cbd1(sponge, tplSigma, sHat, i * N, i);
           nttForward(sHat, i * N);
           // Canonicalize sHat[i] into [0, Q - 1] for ByteEncode_12(dkPKE) and reuse as sHat.
           const base = i * N;
@@ -871,33 +1231,28 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
         }
         precomputeBaseMulG(sHat, sHatG, K);
         for (let i = 0; i < K; i++) {
-          cbd1(sponge, polyE, 0, sigma, K + i, buf192);
+          cbd1(sponge, tplSigma, polyE, 0, K + i);
           nttForward(polyE, 0);
           acc.fill(0);
           for (let j = 0; j < K; j++) {
-            sampleNTT(sponge, polyA, 0, rho, j, i);
+            sampleNTTFromTpl(sponge, tplRho, polyA, 0, j, i);
             baseMulAccumG(acc, polyA, sHat, j * N, sHatG, j * 128);
           }
           for (let m = 0; m < N; m++) acc[m] = canonModQ((acc[m] + polyE[m]) | 0);
           pack12(publicKey, i * 384, acc, 0);
         }
         publicKey.set(rho, dkPkeLen);
-        publicKeyHash = sha3_256(publicKey);
+        hashH(sponge, publicKey, publicKeyHash);
         // secretKey = dkPKE || ek || H(ek) || z
         secretKey.set(publicKey, dkPkeLen);
         secretKey.set(publicKeyHash, dkPkeLen + pkLen);
         secretKey.set(s.subarray(32, 64), skLen - 32);
         return { publicKey, secretKey };
       } finally {
-        sponge.b.fill(0);
+        cleanSponge(sponge);
         seedHash.fill(0);
-        sHat.fill(0);
-        sHatG.fill(0);
-        polyE.fill(0);
-        polyA.fill(0);
-        acc.fill(0);
-        if (buf192 !== undefined) buf192.fill(0);
-        if (publicKeyHash !== undefined) publicKeyHash.fill(0);
+        slab.fill(0);
+        publicKeyHash.fill(0);
         if (ownSeed) s.fill(0);
       }
     },
@@ -913,6 +1268,7 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
       const m = ownMsg ? randomBytes(msgLen) : msg;
       const sponge = newSponge();
       const kr = new Uint8Array(64);
+      const pkHash = new Uint8Array(32);
       const tHat = new Int32Array(K * N);
       try {
         // Validate, hash and encrypt with the same public key bytes.
@@ -920,7 +1276,8 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
         abytes(m, msgLen, 'message');
         // FIPS 203 §7.2 modulus check fused with ByteDecode_12(ek[0 : 384*k]).
         for (let i = 0; i < K; i++) unpack12Checked(tHat, i * N, publicKey, i * 384, 'encapsulate');
-        hashG64(sponge, m, sha3_256(publicKey), kr);
+        hashH(sponge, publicKey, pkHash);
+        hashG64(sponge, m, pkHash, kr);
         const cipherText = encryptCore(
           tHat,
           null,
@@ -934,8 +1291,9 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
           sharedSecret: copyBytes(kr.subarray(0, 32)),
         };
       } finally {
-        sponge.b.fill(0);
+        cleanSponge(sponge);
         kr.fill(0);
+        pkHash.fill(0);
         tHat.fill(0);
         if (ownMsg) m.fill(0);
       }
@@ -946,17 +1304,19 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
       cipherText = copyBytes(abytes(cipherText, ctLen, 'cipherText'));
       const ek = secretKey.subarray(dkPkeLen, dkPkeLen + pkLen);
       const storedHash = secretKey.subarray(dkPkeLen + pkLen, skLen - 32);
-      // If H(dk[384k : 768k+32]) != dk[768k+32 : 768k+64], input checking fails.
-      if (!equalBytes(sha3_256(ek), storedHash))
-        throw new Error('invalid secretKey: hash check failed');
-      const z = secretKey.subarray(skLen - 32, skLen);
       const sponge = newSponge();
+      const ekHash = new Uint8Array(32);
       const kr = new Uint8Array(64);
+      const Kbar = new Uint8Array(32);
       const tHat = new Int32Array(K * N);
       let msg: Uint8Array | undefined;
       let cipherText2: Uint8Array | undefined;
-      let Kbar: Uint8Array | undefined;
       try {
+        // If H(dk[384k : 768k+32]) != dk[768k+32 : 768k+64], input checking fails.
+        hashH(sponge, ek, ekHash);
+        if (!equalBytes(ekHash, storedHash))
+          throw new Error('invalid secretKey: hash check failed');
+        const z = secretKey.subarray(skLen - 32, skLen);
         msg = decryptCore(cipherText, secretKey);
         hashG64(sponge, msg, storedHash, kr);
         for (let i = 0; i < K; i++) unpack12(tHat, i * N, ek, i * 384);
@@ -968,15 +1328,16 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
           kr.subarray(32, 64),
           sponge
         );
-        Kbar = shake256.create({ dkLen: 32 }).update(z).update(cipherText).digest();
+        hashJ(sponge, z, cipherText, Kbar);
         return selectKey(cipherText, cipherText2, kr.subarray(0, 32), Kbar);
       } finally {
-        sponge.b.fill(0);
+        cleanSponge(sponge);
+        ekHash.fill(0);
         kr.fill(0);
+        Kbar.fill(0);
         tHat.fill(0);
         if (msg !== undefined) msg.fill(0);
         if (cipherText2 !== undefined) cipherText2.fill(0);
-        if (Kbar !== undefined) Kbar.fill(0);
       }
     },
     /**
@@ -989,15 +1350,18 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
       const ek = copyBytes(publicKey); // detach from the caller before caching
       const tHat = new Int32Array(K * N);
       for (let i = 0; i < K; i++) unpack12Checked(tHat, i * N, ek, i * 384, 'prepare');
-      const publicKeyHash = sha3_256(ek);
+      const publicKeyHash = new Uint8Array(32);
       const A = new Int32Array(K * K * N);
       const rho = ek.subarray(dkPkeLen);
       const prepSponge = newSponge();
       try {
+        hashH(prepSponge, ek, publicKeyHash);
+        initTpl32(prepSponge.tpl, rho, 41);
         for (let i = 0; i < K; i++)
-          for (let j = 0; j < K; j++) sampleNTT(prepSponge, A, (i * K + j) * N, rho, i, j);
+          for (let j = 0; j < K; j++)
+            sampleNTTFromTpl(prepSponge, prepSponge.tpl, A, (i * K + j) * N, i, j);
       } finally {
-        prepSponge.b.fill(0);
+        cleanSponge(prepSponge);
       }
       let cleaned = false;
       return Object.freeze({
@@ -1017,7 +1381,7 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
               sharedSecret: copyBytes(kr.subarray(0, 32)),
             };
           } finally {
-            sponge.b.fill(0);
+            cleanSponge(sponge);
             kr.fill(0);
             if (ownMsg) m.fill(0);
           }
@@ -1036,21 +1400,21 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
           const z = secretKey.subarray(skLen - 32, skLen);
           const sponge = newSponge();
           const kr = new Uint8Array(64);
+          const Kbar = new Uint8Array(32);
           let msg: Uint8Array | undefined;
           let cipherText2: Uint8Array | undefined;
-          let Kbar: Uint8Array | undefined;
           try {
             msg = decryptCore(cipherText, secretKey);
             hashG64(sponge, msg, publicKeyHash, kr);
             cipherText2 = encryptCore(tHat, A, null, msg, kr.subarray(32, 64), sponge);
-            Kbar = shake256.create({ dkLen: 32 }).update(z).update(cipherText).digest();
+            hashJ(sponge, z, cipherText, Kbar);
             return selectKey(cipherText, cipherText2, kr.subarray(0, 32), Kbar);
           } finally {
-            sponge.b.fill(0);
+            cleanSponge(sponge);
             kr.fill(0);
+            Kbar.fill(0);
             if (msg !== undefined) msg.fill(0);
             if (cipherText2 !== undefined) cipherText2.fill(0);
-            if (Kbar !== undefined) Kbar.fill(0);
           }
         },
         clean: () => {

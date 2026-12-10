@@ -8,8 +8,18 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
-import { keccakP } from '@noble/hashes/sha3.js';
-import { abool, type CHash, swap32IfBE } from '@noble/hashes/utils.js';
+import { abool, type CHash } from '@noble/hashes/utils.js';
+import {
+  initLCState,
+  KECCAK_LC_MASK,
+  keccakAbsorbBI,
+  keccakP1600BI,
+  keccakSqueezeBytesBI,
+  shuffle32,
+  unshuffle32,
+  writeBILane,
+  xorBytesBI,
+} from './_hashes.ts';
 import {
   abytes,
   checkHash,
@@ -477,56 +487,28 @@ function unpackZ20(out: Int32Array, outOff: number, src: Uint8Array, srcOff: num
 }
 // END generated ML-DSA bit-packers
 
-// Per-call Keccak sponge (no module-global state; wiped by caller in `finally`).
-// Uses `@noble/hashes`'s `keccakP` directly with big-endian byte-swap guards so we avoid
-// allocating 56+ `Keccak` instances and copying squeezed blocks during ExpandA / ExpandMask.
-type Sponge = { st: Uint8Array; st32: Uint32Array };
+// Per-call BI+LC Keccak-1600 sponge (no module-global state; wiped by caller in `finally`).
+// Keeps multi-block XOF squeezes (ExpandA, ExpandMask, ExpandEta, SampleInBall) natively in BI+LC
+// form to avoid per-block 25-lane toBI/fromBI round-trips.
+type Sponge = {
+  s: Int32Array<ArrayBuffer>;
+  t: Int32Array<ArrayBuffer>;
+  tpl: Int32Array<ArrayBuffer>;
+  buf: Uint8Array<ArrayBuffer>;
+};
 function newSponge(): Sponge {
-  const buf = new ArrayBuffer(200);
-  return { st: new Uint8Array(buf), st32: new Uint32Array(buf) };
-}
-function permute(st32: Uint32Array): void {
-  swap32IfBE(st32);
-  keccakP(st32);
-  swap32IfBE(st32);
-}
-
-function shake256Absorb(
-  sp: Sponge,
-  in1: Uint8Array,
-  in2: Uint8Array | null,
-  in3: Uint8Array | null
-): void {
-  const { st, st32 } = sp;
-  st32.fill(0);
-  let pos = 0;
-  const absorb = (buf: Uint8Array) => {
-    const len = buf.length;
-    let i = 0;
-    if (pos === 0 && (buf.byteOffset & 3) === 0 && len >= 136) {
-      const b32 = new Uint32Array(buf.buffer, buf.byteOffset, len >> 2);
-      let w = 0;
-      while (len - i >= 136) {
-        for (let k = 0; k < 34; k++) st32[k] ^= b32[w + k];
-        permute(st32);
-        w += 34;
-        i += 136;
-      }
-    }
-    while (i < len) {
-      st[pos++] ^= buf[i++];
-      if (pos === 136) {
-        permute(st32);
-        pos = 0;
-      }
-    }
+  return {
+    s: new Int32Array(50),
+    t: new Int32Array(50),
+    tpl: new Int32Array(50),
+    buf: new Uint8Array(136),
   };
-  absorb(in1);
-  if (in2) absorb(in2);
-  if (in3) absorb(in3);
-  st[pos] ^= 0x1f;
-  st[135] ^= 0x80;
-  permute(st32);
+}
+function cleanSponge(sp: Sponge): void {
+  sp.s.fill(0);
+  sp.t.fill(0);
+  sp.tpl.fill(0);
+  sp.buf.fill(0);
 }
 
 function shake256Fixed(
@@ -536,40 +518,84 @@ function shake256Fixed(
   in3: Uint8Array | null,
   out: Uint8Array
 ): void {
-  shake256Absorb(sp, in1, in2, in3);
-  const { st, st32 } = sp;
-  let pos = 0;
-  const len = out.length;
-  while (pos < len) {
-    if (pos > 0) permute(st32);
-    const take = Math.min(136, len - pos);
-    out.set(st.subarray(0, take), pos);
-    pos += take;
-  }
+  keccakAbsorbBI(sp.s, sp.t, sp.buf, 136, 0x1f, in1, in2, in3);
+  keccakSqueezeBytesBI(sp.s, sp.t, 17, out);
+}
+
+// Precompute BI+LC template for SHAKE128(rho || j || i): rho (4 lanes) + final 0x80 at byte 167.
+function initRhoTpl(tpl: Int32Array, rho: Uint8Array): void {
+  initLCState(tpl);
+  xorBytesBI(tpl, 0, rho, 0, 4);
+  tpl[41] ^= 0x80000000 | 0;
+}
+
+// Precompute BI+LC template for SHAKE256(rhoPrime || nonce): rhoPrime (8 lanes) + 0x80 at byte 135.
+function initRhoPrimeTpl(tpl: Int32Array, rhoPrime: Uint8Array): void {
+  initLCState(tpl);
+  xorBytesBI(tpl, 0, rhoPrime, 0, 8);
+  tpl[33] ^= 0x80000000 | 0;
 }
 
 // FIPS 204 Algorithm 30 (RejNTTPoly): sample one NTT-domain poly from SHAKE128(rho || j || i).
 function expandPolyA(
   sp: Sponge,
-  rho: Uint8Array,
+  tpl: Int32Array,
   j: number,
   i: number,
   out: Int32Array,
   outOff: number
 ): void {
-  const { st, st32 } = sp;
-  st32.fill(0);
-  st.set(rho, 0);
-  st[32] = j;
-  st[33] = i;
-  st[34] = 0x1f;
-  st[167] = 0x80;
+  const { s, t } = sp;
+  s.set(tpl);
+  const lo4 = unshuffle32(j | (i << 8) | 0x1f0000);
+  s[8] ^= lo4 & 0xffff;
+  s[9] ^= lo4 >>> 16;
   let cnt = 0;
   while (cnt < N) {
-    permute(st32);
-    for (let p = 0; p < 168 && cnt < N; p += 3) {
-      const t = (st[p] | (st[p + 1] << 8) | (st[p + 2] << 16)) & 0x7fffff;
-      if (t < Q) out[outOff + cnt++] = t;
+    keccakP1600BI(s, t);
+    // 21 lanes = 7 groups of 3 lanes (24 bytes = 8 x 24-bit samples per group).
+    for (let lane = 0; lane < 21 && cnt < N; lane += 3) {
+      const i0 = lane << 1;
+      const m0 = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+      const e0 = s[i0] ^ m0,
+        o0 = s[i0 + 1] ^ m0;
+      const w0 = shuffle32((e0 & 0xffff) | (o0 << 16));
+      const w1 = shuffle32((e0 >>> 16) | (o0 & 0xffff0000));
+      const m1 = (KECCAK_LC_MASK >>> (lane + 1)) & 1 ? -1 : 0;
+      const e1 = s[i0 + 2] ^ m1,
+        o1 = s[i0 + 3] ^ m1;
+      const w2 = shuffle32((e1 & 0xffff) | (o1 << 16));
+      const w3 = shuffle32((e1 >>> 16) | (o1 & 0xffff0000));
+      const m2 = (KECCAK_LC_MASK >>> (lane + 2)) & 1 ? -1 : 0;
+      const e2 = s[i0 + 4] ^ m2,
+        o2 = s[i0 + 5] ^ m2;
+      const w4 = shuffle32((e2 & 0xffff) | (o2 << 16));
+      const w5 = shuffle32((e2 >>> 16) | (o2 & 0xffff0000));
+
+      let v: number;
+      v = w0 & 0x7fffff;
+      if (v < Q) out[outOff + cnt++] = v;
+      if (cnt >= N) break;
+      v = ((w0 >>> 24) | (w1 << 8)) & 0x7fffff;
+      if (v < Q) out[outOff + cnt++] = v;
+      if (cnt >= N) break;
+      v = ((w1 >>> 16) | (w2 << 16)) & 0x7fffff;
+      if (v < Q) out[outOff + cnt++] = v;
+      if (cnt >= N) break;
+      v = (w2 >>> 8) & 0x7fffff;
+      if (v < Q) out[outOff + cnt++] = v;
+      if (cnt >= N) break;
+      v = w3 & 0x7fffff;
+      if (v < Q) out[outOff + cnt++] = v;
+      if (cnt >= N) break;
+      v = ((w3 >>> 24) | (w4 << 8)) & 0x7fffff;
+      if (v < Q) out[outOff + cnt++] = v;
+      if (cnt >= N) break;
+      v = ((w4 >>> 16) | (w5 << 16)) & 0x7fffff;
+      if (v < Q) out[outOff + cnt++] = v;
+      if (cnt >= N) break;
+      v = (w5 >>> 8) & 0x7fffff;
+      if (v < Q) out[outOff + cnt++] = v;
     }
   }
 }
@@ -578,27 +604,85 @@ function expandPolyA(
 // `rho` is public so rejection depends only on public seed; `sHat` is accessed sequentially 0..255.
 function expandPolyAMAC(
   sp: Sponge,
-  rho: Uint8Array,
+  tpl: Int32Array,
   j: number,
   i: number,
   acc: Float64Array,
   sHat: Int32Array,
   sOff: number
 ): void {
-  const { st, st32 } = sp;
-  st32.fill(0);
-  st.set(rho, 0);
-  st[32] = j;
-  st[33] = i;
-  st[34] = 0x1f;
-  st[167] = 0x80;
+  const { s, t } = sp;
+  s.set(tpl);
+  const lo4 = unshuffle32(j | (i << 8) | 0x1f0000);
+  s[8] ^= lo4 & 0xffff;
+  s[9] ^= lo4 >>> 16;
   let cnt = 0;
   while (cnt < N) {
-    permute(st32);
-    for (let p = 0; p < 168 && cnt < N; p += 3) {
-      const t = (st[p] | (st[p + 1] << 8) | (st[p + 2] << 16)) & 0x7fffff;
-      if (t < Q) {
-        acc[cnt] += t * sHat[sOff + cnt];
+    keccakP1600BI(s, t);
+    for (let lane = 0; lane < 21 && cnt < N; lane += 3) {
+      const i0 = lane << 1;
+      const m0 = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+      const e0 = s[i0] ^ m0,
+        o0 = s[i0 + 1] ^ m0;
+      const w0 = shuffle32((e0 & 0xffff) | (o0 << 16));
+      const w1 = shuffle32((e0 >>> 16) | (o0 & 0xffff0000));
+      const m1 = (KECCAK_LC_MASK >>> (lane + 1)) & 1 ? -1 : 0;
+      const e1 = s[i0 + 2] ^ m1,
+        o1 = s[i0 + 3] ^ m1;
+      const w2 = shuffle32((e1 & 0xffff) | (o1 << 16));
+      const w3 = shuffle32((e1 >>> 16) | (o1 & 0xffff0000));
+      const m2 = (KECCAK_LC_MASK >>> (lane + 2)) & 1 ? -1 : 0;
+      const e2 = s[i0 + 4] ^ m2,
+        o2 = s[i0 + 5] ^ m2;
+      const w4 = shuffle32((e2 & 0xffff) | (o2 << 16));
+      const w5 = shuffle32((e2 >>> 16) | (o2 & 0xffff0000));
+
+      let v: number;
+      v = w0 & 0x7fffff;
+      if (v < Q) {
+        acc[cnt] += v * sHat[sOff + cnt];
+        cnt++;
+      }
+      if (cnt >= N) break;
+      v = ((w0 >>> 24) | (w1 << 8)) & 0x7fffff;
+      if (v < Q) {
+        acc[cnt] += v * sHat[sOff + cnt];
+        cnt++;
+      }
+      if (cnt >= N) break;
+      v = ((w1 >>> 16) | (w2 << 16)) & 0x7fffff;
+      if (v < Q) {
+        acc[cnt] += v * sHat[sOff + cnt];
+        cnt++;
+      }
+      if (cnt >= N) break;
+      v = (w2 >>> 8) & 0x7fffff;
+      if (v < Q) {
+        acc[cnt] += v * sHat[sOff + cnt];
+        cnt++;
+      }
+      if (cnt >= N) break;
+      v = w3 & 0x7fffff;
+      if (v < Q) {
+        acc[cnt] += v * sHat[sOff + cnt];
+        cnt++;
+      }
+      if (cnt >= N) break;
+      v = ((w3 >>> 24) | (w4 << 8)) & 0x7fffff;
+      if (v < Q) {
+        acc[cnt] += v * sHat[sOff + cnt];
+        cnt++;
+      }
+      if (cnt >= N) break;
+      v = ((w4 >>> 16) | (w5 << 16)) & 0x7fffff;
+      if (v < Q) {
+        acc[cnt] += v * sHat[sOff + cnt];
+        cnt++;
+      }
+      if (cnt >= N) break;
+      v = (w5 >>> 8) & 0x7fffff;
+      if (v < Q) {
+        acc[cnt] += v * sHat[sOff + cnt];
         cnt++;
       }
     }
@@ -608,63 +692,88 @@ function expandPolyAMAC(
 // FIPS 204 Algorithm 31 (RejBoundedPoly): sample secret noise polynomial in [-ETA, ETA].
 function expandEta(
   sp: Sponge,
-  rhoPrime: Uint8Array,
+  tpl: Int32Array,
   nonce: number,
   eta: number,
   out: Int32Array,
   outOff: number
 ): void {
-  const { st, st32 } = sp;
-  st32.fill(0);
-  st.set(rhoPrime, 0);
-  st[64] = nonce & 0xff;
-  st[65] = (nonce >> 8) & 0xff;
-  st[66] = 0x1f;
-  st[135] = 0x80;
+  const { s, t } = sp;
+  s.set(tpl);
+  const lo8 = unshuffle32((nonce & 0xffff) | 0x1f0000);
+  s[16] ^= lo8 & 0xffff;
+  s[17] ^= lo8 >>> 16;
   let cnt = 0;
   if (eta === 2) {
     while (cnt < N) {
-      permute(st32);
-      for (let p = 0; p < 136 && cnt < N; p++) {
-        const b = st[p];
-        const t0 = b & 0x0f;
-        const t1 = b >> 4;
-        // Branchless `t % 5` for t in 0..14 via `(205 * t) >> 10` (exact floor(t / 5)).
-        if (t0 < 15) out[outOff + cnt++] = 2 - (t0 - ((205 * t0) >> 10) * 5);
-        if (t1 < 15 && cnt < N) out[outOff + cnt++] = 2 - (t1 - ((205 * t1) >> 10) * 5);
+      keccakP1600BI(s, t);
+      for (let lane = 0; lane < 17 && cnt < N; lane++) {
+        const m = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+        const ev = s[lane << 1] ^ m;
+        const od = s[(lane << 1) + 1] ^ m;
+        let w = shuffle32((ev & 0xffff) | (od << 16));
+        for (let k = 0; k < 8 && cnt < N; k++, w >>>= 4) {
+          const nib = w & 0x0f;
+          // Branchless `nib % 5` for nib in 0..14 via `(205 * nib) >> 10` (exact floor(nib / 5)).
+          if (nib < 15) out[outOff + cnt++] = 2 - (nib - ((205 * nib) >> 10) * 5);
+        }
+        if (cnt >= N) break;
+        w = shuffle32((ev >>> 16) | (od & 0xffff0000));
+        for (let k = 0; k < 8 && cnt < N; k++, w >>>= 4) {
+          const nib = w & 0x0f;
+          if (nib < 15) out[outOff + cnt++] = 2 - (nib - ((205 * nib) >> 10) * 5);
+        }
       }
     }
   } else {
     while (cnt < N) {
-      permute(st32);
-      for (let p = 0; p < 136 && cnt < N; p++) {
-        const b = st[p];
-        const t0 = b & 0x0f;
-        const t1 = b >> 4;
-        if (t0 < 9) out[outOff + cnt++] = 4 - t0;
-        if (t1 < 9 && cnt < N) out[outOff + cnt++] = 4 - t1;
+      keccakP1600BI(s, t);
+      for (let lane = 0; lane < 17 && cnt < N; lane++) {
+        const m = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+        const ev = s[lane << 1] ^ m;
+        const od = s[(lane << 1) + 1] ^ m;
+        let w = shuffle32((ev & 0xffff) | (od << 16));
+        for (let k = 0; k < 8 && cnt < N; k++, w >>>= 4) {
+          const nib = w & 0x0f;
+          if (nib < 9) out[outOff + cnt++] = 4 - nib;
+        }
+        if (cnt >= N) break;
+        w = shuffle32((ev >>> 16) | (od & 0xffff0000));
+        for (let k = 0; k < 8 && cnt < N; k++, w >>>= 4) {
+          const nib = w & 0x0f;
+          if (nib < 9) out[outOff + cnt++] = 4 - nib;
+        }
       }
     }
+  }
+}
+
+function unpackRate136(s: Int32Array, buf: Uint8Array): void {
+  for (let lane = 0; lane < 17; lane++) {
+    const m = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+    writeBILane(buf, lane << 3, s[lane << 1] ^ m, s[(lane << 1) + 1] ^ m);
   }
 }
 
 // FIPS 204 Algorithm 29 (SampleInBall): polynomial in {-1, 0, 1} with Hamming weight TAU <= 60.
 function sampleInBall(sp: Sponge, seed: Uint8Array, tau: number, out: Int32Array): void {
   out.fill(0);
-  shake256Absorb(sp, seed, null, null);
-  const { st, st32 } = sp;
-  let signsLo = (st[0] | (st[1] << 8) | (st[2] << 16) | (st[3] << 24)) >>> 0;
-  let signsHi = (st[4] | (st[5] << 8) | (st[6] << 16) | (st[7] << 24)) >>> 0;
+  const { s, t, buf } = sp;
+  keccakAbsorbBI(s, t, buf, 136, 0x1f, seed);
+  unpackRate136(s, buf);
+  let signsLo = (buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24)) >>> 0;
+  let signsHi = (buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24)) >>> 0;
   let pos = 8;
   const start = N - tau;
   for (let i = start; i < N; i++) {
     let b: number;
     do {
       if (pos >= 136) {
-        permute(st32);
+        keccakP1600BI(s, t);
+        unpackRate136(s, buf);
         pos = 0;
       }
-      b = st[pos++];
+      b = buf[pos++];
     } while (b > i);
     out[i] = out[b];
     const bit = i - start < 32 ? signsLo & 1 : signsHi & 1;
@@ -838,7 +947,48 @@ function getRounding(GAMMA2: number) {
     }
   };
 
-  return { highBitsAndPackW1, lowBitsSub, useHintAndPackW1 };
+  // Fused LowBits(w[rOff..] - cs2) + infinity-norm check `|r0| >= bound` with early exit.
+  const lowBitsSubCheck = (
+    r0All: Int32Array,
+    rOff: number,
+    w: Int32Array,
+    cs2: Int32Array,
+    bound: number
+  ): boolean => {
+    if (isGamma2_2) {
+      for (let c = 0; c < N; c++) {
+        let t = cs2[c];
+        t = (t + ((t >> 31) & Q)) | 0;
+        t = (t - (((Q_HALF - t) >> 31) & Q)) | 0;
+        let v = (w[rOff + c] - t) | 0;
+        v = (v + ((v >> 31) & Q)) | 0;
+        v = (v - (((Q - 1 - v) >> 31) & Q)) | 0;
+        const a1 = ((Math.imul((v + 127) >> 7, 1025) + (1 << 21)) >> 22) & 15;
+        let a0 = (v - Math.imul(a1, ALPHA)) | 0;
+        a0 = (a0 - (((Q_HALF - a0) >> 31) & Q)) | 0;
+        if (a0 >= bound || a0 <= -bound) return true;
+        r0All[rOff + c] = a0;
+      }
+    } else {
+      for (let c = 0; c < N; c++) {
+        let t = cs2[c];
+        t = (t + ((t >> 31) & Q)) | 0;
+        t = (t - (((Q_HALF - t) >> 31) & Q)) | 0;
+        let v = (w[rOff + c] - t) | 0;
+        v = (v + ((v >> 31) & Q)) | 0;
+        v = (v - (((Q - 1 - v) >> 31) & Q)) | 0;
+        let a1 = (Math.imul((v + 127) >> 7, 11275) + (1 << 23)) >> 24;
+        a1 ^= ((43 - a1) >> 31) & a1;
+        let a0 = (v - Math.imul(a1, ALPHA)) | 0;
+        a0 = (a0 - (((Q_HALF - a0) >> 31) & Q)) | 0;
+        if (a0 >= bound || a0 <= -bound) return true;
+        r0All[rOff + c] = a0;
+      }
+    }
+    return false;
+  };
+
+  return { highBitsAndPackW1, lowBitsSub, lowBitsSubCheck, useHintAndPackW1 };
 }
 
 type DilithiumOpts = {
@@ -868,7 +1018,7 @@ function getDilithium(opts_: DilithiumOpts): DSA {
   const BETA = TAU * ETA;
   const isGamma2_2 = GAMMA2 === GAMMA2_2;
   const INV_Q = 1 / Q;
-  const { highBitsAndPackW1, lowBitsSub, useHintAndPackW1 } = getRounding(GAMMA2);
+  const { highBitsAndPackW1, lowBitsSubCheck, useHintAndPackW1 } = getRounding(GAMMA2);
 
   const ETA_POLY_BYTES = ETA === 2 ? 96 : 128;
   const Z_POLY_BYTES = GAMMA1 === GAMMA1_17 ? 576 : 640;
@@ -934,30 +1084,31 @@ function getDilithium(opts_: DilithiumOpts): DSA {
     }
   };
 
-  // FIPS 204 Algorithm 34 (ExpandMask): squeeze Z_POLY_BYTES (576 or 640) from SHAKE256.
+  // FIPS 204 Algorithm 34 (ExpandMask): squeeze Z_POLY_BYTES (576 = 72 lanes or 640 = 80 lanes)
+  // directly from BI+LC SHAKE256 using a precomputed `rhoPrime` template.
+  const tailMaskLanes = (Z_POLY_BYTES - 544) >>> 3; // 4 (ml_dsa44) or 12 (ml_dsa65/87)
   const expandMask = (
     sp: Sponge,
-    rhoPrime: Uint8Array,
+    tpl: Int32Array,
     kappa: number,
     maskBuf: Uint8Array,
     out: Int32Array,
     outOff: number
   ): void => {
-    const { st, st32 } = sp;
-    st32.fill(0);
-    st.set(rhoPrime, 0);
-    st[64] = kappa & 0xff;
-    st[65] = (kappa >> 8) & 0xff;
-    st[66] = 0x1f;
-    st[135] = 0x80;
+    const { s, t } = sp;
+    s.set(tpl);
+    const lo8 = unshuffle32((kappa & 0xffff) | 0x1f0000);
+    s[16] ^= lo8 & 0xffff;
+    s[17] ^= lo8 >>> 16;
     let off = 0;
-    for (let b = 0; b < 4; b++) {
-      permute(st32);
-      maskBuf.set(st.subarray(0, 136), off);
-      off += 136;
+    for (let b = 0; b < 5; b++) {
+      keccakP1600BI(s, t);
+      const nLanes = b < 4 ? 17 : tailMaskLanes;
+      for (let lane = 0; lane < nLanes; lane++, off += 8) {
+        const m = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+        writeBILane(maskBuf, off, s[lane << 1] ^ m, s[(lane << 1) + 1] ^ m);
+      }
     }
-    permute(st32);
-    maskBuf.set(st.subarray(0, Z_POLY_BYTES - 544), off);
     unpackZ(out, outOff, maskBuf, 0);
   };
 
@@ -998,8 +1149,9 @@ function getDilithium(opts_: DilithiumOpts): DSA {
         const rhoPrime = seedExpanded.subarray(32, 96);
         const K_ = seedExpanded.subarray(96, 128);
 
-        for (let i = 0; i < L; i++) expandEta(sp, rhoPrime, i, ETA, s1, i * N);
-        for (let i = 0; i < K; i++) expandEta(sp, rhoPrime, L + i, ETA, s2, i * N);
+        initRhoPrimeTpl(sp.tpl, rhoPrime);
+        for (let i = 0; i < L; i++) expandEta(sp, sp.tpl, i, ETA, s1, i * N);
+        for (let i = 0; i < K; i++) expandEta(sp, sp.tpl, L + i, ETA, s2, i * N);
         s1Hat.set(s1);
         for (let i = 0; i < L; i++) nttForward(s1Hat, i * N);
 
@@ -1012,10 +1164,11 @@ function getDilithium(opts_: DilithiumOpts): DSA {
         for (let i = 0; i < L; i++, skOff += ETA_POLY_BYTES) packEta(secretKey, skOff, s1, i * N);
         for (let i = 0; i < K; i++, skOff += ETA_POLY_BYTES) packEta(secretKey, skOff, s2, i * N);
 
+        initRhoTpl(sp.tpl, rho);
         for (let i = 0, pkOff = 32; i < K; i++, pkOff += 320, skOff += 416) {
           // t ← NTT^-1(A * NTT(s1)) + s2
           acc.fill(0);
-          for (let j = 0; j < L; j++) expandPolyAMAC(sp, rho, j, i, acc, s1Hat, j * N);
+          for (let j = 0; j < L; j++) expandPolyAMAC(sp, sp.tpl, j, i, acc, s1Hat, j * N);
           for (let c = 0; c < N; c++) {
             const s = acc[c];
             t[c] = (s - ((s * INV_Q) | 0) * Q) | 0;
@@ -1029,7 +1182,8 @@ function getDilithium(opts_: DilithiumOpts): DSA {
         shake256Fixed(sp, publicKey, null, null, secretKey.subarray(64, 64 + TR_BYTES));
         return { publicKey, secretKey };
       } finally {
-        cleanBytes(sp.st, seedDst, seedExpanded, s1, s2, s1Hat, t, t0, t1);
+        cleanSponge(sp);
+        cleanBytes(seedDst, seedExpanded, s1, s2, s1Hat, t, t0, t1);
         acc.fill(0);
       }
     },
@@ -1053,9 +1207,10 @@ function getDilithium(opts_: DilithiumOpts): DSA {
         }
         const publicKey = new Uint8Array(PK_LEN);
         publicKey.set(rho, 0);
+        initRhoTpl(sp.tpl, rho);
         for (let i = 0, pkOff = 32; i < K; i++, pkOff += 320) {
           acc.fill(0);
-          for (let j = 0; j < L; j++) expandPolyAMAC(sp, rho, j, i, acc, s1Hat, j * N);
+          for (let j = 0; j < L; j++) expandPolyAMAC(sp, sp.tpl, j, i, acc, s1Hat, j * N);
           for (let c = 0; c < N; c++) {
             const s = acc[c];
             tmp[c] = (s - ((s * INV_Q) | 0) * Q) | 0;
@@ -1067,7 +1222,8 @@ function getDilithium(opts_: DilithiumOpts): DSA {
         }
         return publicKey;
       } finally {
-        cleanBytes(sp.st, s1Hat, s2, tmp, t1);
+        cleanSponge(sp);
+        cleanBytes(s1Hat, s2, tmp, t1);
         acc.fill(0);
       }
     },
@@ -1124,26 +1280,35 @@ function getDilithium(opts_: DilithiumOpts): DSA {
       const tr = secretKey.subarray(64, 64 + TR_BYTES);
 
       const sp = newSponge();
-      const A = new Int32Array(K * L * N);
+      const aLen = K * L * N;
+      const lLen = L * N;
+      const kLen = K * N;
+      // Single Int32Array slab for signing scratch: A | y | zNtt | w | cHat | zOut | tmp | r0All
+      const slab = new Int32Array(aLen + 3 * lLen + 2 * kLen + 2 * N);
+      let sOff = 0;
+      const A = slab.subarray(sOff, (sOff += aLen));
+      const y = slab.subarray(sOff, (sOff += lLen));
+      const zNtt = slab.subarray(sOff, (sOff += lLen));
+      const w = slab.subarray(sOff, (sOff += kLen));
+      const cHat = slab.subarray(sOff, (sOff += N));
+      const zOut = slab.subarray(sOff, (sOff += lLen));
+      const tmp = slab.subarray(sOff, (sOff += N));
+      const r0All = slab.subarray(sOff, (sOff += kLen));
       const mu = externalMu ? msg : new Uint8Array(CRH_BYTES);
       const rhoprime = new Uint8Array(CRH_BYTES);
       const maskBuf = new Uint8Array(Z_POLY_BYTES);
-      const y = new Int32Array(L * N);
-      const zNtt = new Int32Array(L * N);
-      const w = new Int32Array(K * N);
-      const w1 = new Uint8Array(K * N);
+      const w1 = new Uint8Array(kLen);
       const cTildeIn = new Uint8Array(CRH_BYTES + K * W1_POLY_BYTES);
       const cTilde = new Uint8Array(C_TILDE_BYTES);
-      const cHat = new Int32Array(N);
-      const zOut = new Int32Array(L * N);
-      const tmp = new Int32Array(N);
-      const r0All = new Int32Array(K * N);
       const hintBuf = new Uint8Array(OMEGA + K);
+      const zBound = GAMMA1 - BETA;
+      const r0Bound = GAMMA2 - BETA;
 
       try {
         // A ← ExpandA(ρ)
+        initRhoTpl(sp.tpl, rho);
         for (let i = 0; i < K; i++) {
-          for (let j = 0; j < L; j++) expandPolyA(sp, rho, j, i, A, (i * L + j) * N);
+          for (let j = 0; j < L; j++) expandPolyA(sp, sp.tpl, j, i, A, (i * L + j) * N);
         }
         // 6: µ ← H(tr || M, 512)
         if (!externalMu) shake256Fixed(sp, tr, msg, null, mu);
@@ -1152,12 +1317,13 @@ function getDilithium(opts_: DilithiumOpts): DSA {
         // Only wipe entropy we generated; caller-provided extraEntropy stays caller-owned.
         if (ownRnd) cleanBytes(rnd);
         cTildeIn.set(mu, 0);
+        initRhoPrimeTpl(sp.tpl, rhoprime);
 
         // Rejection sampling loop
         main_loop: for (let kappa = 0; ;) {
           // y ← ExpandMask(ρ′, κ)
           for (let i = 0; i < L; i++, kappa++) {
-            expandMask(sp, rhoprime, kappa, maskBuf, y, i * N);
+            expandMask(sp, sp.tpl, kappa, maskBuf, y, i * N);
           }
           zNtt.set(y);
           for (let i = 0; i < L; i++) nttForward(zNtt, i * N);
@@ -1176,15 +1342,19 @@ function getDilithium(opts_: DilithiumOpts): DSA {
           sampleInBall(sp, cTilde, TAU, cHat);
           nttForward(cHat, 0);
 
-          // z ← y + NTT^-1(cˆ ◦ sˆ1); reject if ||z||∞ >= γ1 − β
+          // z ← y + NTT^-1(cˆ ◦ sˆ1); fused center + add + ||z||∞ < γ1 − β check.
           for (let i = 0; i < L; i++) {
             const zOff = i * N;
             mulNTTInto(tmp, s1Hat, zOff, cHat);
             nttInverse(tmp, 0);
-            polyCenter(tmp);
-            // Centered cs1 + y is strictly within (-Q/2, Q/2).
-            for (let c = 0; c < N; c++) zOut[zOff + c] = (tmp[c] + y[zOff + c]) | 0;
-            if (polyChknormCentered(zOut, zOff, GAMMA1 - BETA)) continue main_loop;
+            for (let c = 0; c < N; c++) {
+              let v = tmp[c];
+              v = (v + ((v >> 31) & Q)) | 0;
+              v = (v - (((Q_HALF - v) >> 31) & Q)) | 0;
+              const zc = (v + y[zOff + c]) | 0;
+              if (zc >= zBound || zc <= -zBound) continue main_loop;
+              zOut[zOff + c] = zc;
+            }
           }
 
           // FIPS 204 Algorithm 7 order: check all K polynomials of r0 = LowBits(w - cs2)
@@ -1193,23 +1363,24 @@ function getDilithium(opts_: DilithiumOpts): DSA {
             const rOff = i * N;
             mulNTTInto(tmp, s2Hat, rOff, cHat);
             nttInverse(tmp, 0);
-            lowBitsSub(r0All, rOff, w, tmp);
-            if (polyChknormCentered(r0All, rOff, GAMMA2 - BETA)) continue main_loop;
+            if (lowBitsSubCheck(r0All, rOff, w, tmp, r0Bound)) continue main_loop;
           }
 
-          // Compute ct0, check ||ct0||∞ < γ2, and encode hints directly into hintBuf.
+          // Compute ct0, check ||ct0||∞ < γ2, and encode hints directly into hintBuf in one pass.
           let cnt = 0;
           hintBuf.fill(0);
           for (let i = 0; i < K; i++) {
             const hOff = i * N;
             mulNTTInto(tmp, t0Hat, hOff, cHat);
             nttInverse(tmp, 0);
-            polyCenter(tmp);
-            if (polyChknormCentered(tmp, 0, GAMMA2)) continue main_loop;
-            // Section 5.1 MakeHint on signed `r0 + ct0`: equivalent to
-            // `z > GAMMA2 || z < -GAMMA2 || (z === -GAMMA2 && w1 !== 0)`.
             for (let c = 0; c < N; c++) {
-              const zSigned = (r0All[hOff + c] + tmp[c]) | 0;
+              let v = tmp[c];
+              v = (v + ((v >> 31) & Q)) | 0;
+              v = (v - (((Q_HALF - v) >> 31) & Q)) | 0;
+              if (v >= GAMMA2 || v <= -GAMMA2) continue main_loop;
+              // Section 5.1 MakeHint on signed `r0 + ct0`: equivalent to
+              // `z > GAMMA2 || z < -GAMMA2 || (z === -GAMMA2 && w1 !== 0)`.
+              const zSigned = (r0All[hOff + c] + v) | 0;
               if (
                 zSigned > GAMMA2 ||
                 zSigned < -GAMMA2 ||
@@ -1231,26 +1402,9 @@ function getDilithium(opts_: DilithiumOpts): DSA {
           return res;
         }
       } finally {
-        cleanBytes(
-          sp.st,
-          A,
-          s1Hat,
-          s2Hat,
-          t0Hat,
-          rhoprime,
-          maskBuf,
-          y,
-          zNtt,
-          w,
-          w1,
-          cTildeIn,
-          cTilde,
-          cHat,
-          zOut,
-          tmp,
-          r0All,
-          hintBuf
-        );
+        cleanSponge(sp);
+        slab.fill(0);
+        cleanBytes(s1Hat, s2Hat, t0Hat, rhoprime, maskBuf, w1, cTildeIn, cTilde, hintBuf);
         if (ownRnd) cleanBytes(rnd);
         // `externalMu` hands ownership of `mu` to the caller, so only wipe internally derived mu.
         if (!externalMu) cleanBytes(mu);
@@ -1318,6 +1472,7 @@ function getDilithium(opts_: DilithiumOpts): DSA {
       const t1Poly = new Int32Array(N);
       const hRow = new Uint8Array(N);
 
+      initRhoTpl(sp.tpl, rho);
       for (let i = 0, hStart = 0, w1PackOff = CRH_BYTES; i < K; i++, w1PackOff += W1_POLY_BYTES) {
         unpackT1(t1Poly, publicKey, 32 + i * 320);
         for (let c = 0; c < N; c++) t1Poly[c] <<= D;
@@ -1325,7 +1480,7 @@ function getDilithium(opts_: DilithiumOpts): DSA {
 
         // wApprox = NTT^-1(A[i] * z - c * t1[i] * 2^d)
         acc.fill(0);
-        for (let j = 0; j < L; j++) expandPolyAMAC(sp, rho, j, i, acc, z, j * N);
+        for (let j = 0; j < L; j++) expandPolyAMAC(sp, sp.tpl, j, i, acc, z, j * N);
         for (let c = 0; c < N; c++) {
           const ti = t1Poly[c];
           const ci = cHat[c];
