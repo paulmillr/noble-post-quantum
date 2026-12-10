@@ -35,6 +35,11 @@ reference FIPS 203 Algorithms 9/10 and bit-by-bit encoding, and proves the lazy 
 interval bounds via static interval analysis and per-step int32 wrap-around checks. Run it with
 `--check` or `--write`.
 
+`unrolled-slhdsa.js` generates the 4×16-round scalar-register SHA-256 compression function
+(`sha256Compress`) in `src/_hashes.ts`. It independently derives and asserts the FIPS 180-4
+SHA-256 round constants, and self-checks the generated kernel against `@noble/hashes` (`sha256`).
+Run it with `--check` or `--write`.
+
 `unrolled-falcon.js` generates the compact looped Mont16 Radix-4(+2) NTT / INTT (`nttForward`,
 `nttInverse` for `q = 12289`) and the NTRU basis-check NTT (`checkNTTForward` for `q = 18433`)
 in `src/falcon.ts`. It independently derives and asserts the bit-reversed root tables for both
