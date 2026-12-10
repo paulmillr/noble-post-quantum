@@ -7,6 +7,14 @@ import {
 } from '../src/ml-kem.ts';
 import { ml_kem768_x25519 as nobleX25519 } from '../src/hybrid.ts';
 import {
+  ml_dsa44 as nobleDsa44,
+  ml_dsa65 as nobleDsa65,
+  ml_dsa87 as nobleDsa87,
+} from '../src/ml-dsa.ts';
+import {
+  ml_dsa44 as webDsa44,
+  ml_dsa65 as webDsa65,
+  ml_dsa87 as webDsa87,
   ml_kem1024 as web1024,
   ml_kem512 as web512,
   ml_kem768 as web768,
@@ -19,9 +27,15 @@ const KEMS = [
   { name: 'ML-KEM-1024', noble: noble1024, web: web1024 },
   { name: 'MLKEM768-X25519', noble: nobleX25519, web: webX25519 },
 ];
+const SIGNERS = [
+  { name: 'ML-DSA-44', noble: nobleDsa44, web: webDsa44 },
+  { name: 'ML-DSA-65', noble: nobleDsa65, web: webDsa65 },
+  { name: 'ML-DSA-87', noble: nobleDsa87, web: webDsa87 },
+];
 // `it()` registration is synchronous, so support has to be probed up front. The wrappers memoize,
 // so the tests below re-use these results instead of paying for a second round-trip.
 const supported = await Promise.all(KEMS.map(({ web }) => web.isSupported()));
+const supportedSigners = await Promise.all(SIGNERS.map(({ web }) => web.isSupported()));
 
 async function withSubtle<T>(subtle: any, run: () => Promise<T>): Promise<T> {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
@@ -54,6 +68,50 @@ describe('WebCrypto', () => {
       eql(web.lengths.publicKey, noble.lengths.publicKey);
       eql(web.lengths.cipherText, noble.lengths.cipherText);
     }
+    for (const { name, noble, web } of SIGNERS) {
+      eql(web.webCryptoName, name);
+      eql(web.lengths.seed, noble.lengths.seed);
+      eql(web.lengths.secretKey, noble.lengths.seed);
+      eql(web.lengths.publicKey, noble.lengths.publicKey);
+      eql(web.lengths.signature, noble.lengths.signature);
+    }
+  });
+
+  it('rejects malformed provider signature and verification outputs', async () => {
+    let signature: unknown = new ArrayBuffer(webDsa44.lengths.signature);
+    let verified: unknown = true;
+    const subtle = {
+      importKey: async () => ({}),
+      sign: async () => signature,
+      verify: async () => verified,
+    };
+    await withSubtle(subtle, async () => {
+      const msg = Uint8Array.of(1, 2, 3);
+      const secretKey = new Uint8Array(webDsa44.lengths.secretKey);
+      const publicKey = new Uint8Array(webDsa44.lengths.publicKey);
+      for (const length of [0, webDsa44.lengths.signature - 1, webDsa44.lengths.signature + 1]) {
+        signature = new ArrayBuffer(length);
+        await rejects(webDsa44.sign(msg, secretKey), /signature/);
+      }
+      for (const malformed of [
+        webDsa44.lengths.signature,
+        { length: webDsa44.lengths.signature },
+      ]) {
+        signature = malformed;
+        await rejects(webDsa44.sign(msg, secretKey), /signature.*ArrayBuffer/);
+      }
+      const sig = new Uint8Array(webDsa44.lengths.signature);
+      for (const malformed of [1, 'true', undefined]) {
+        verified = malformed;
+        await rejects(webDsa44.verify(sig, msg, publicKey), /boolean/);
+      }
+      // Wrong-length signatures and unknown or oversized options are rejected before any
+      // provider call, matching the synchronous API.
+      await rejects(webDsa44.verify(sig.subarray(1), msg, publicKey), /signature/);
+      await rejects(webDsa44.sign(msg, secretKey, { ctx: msg } as any), /unexpected option/);
+      await rejects(webDsa44.verify(sig, msg, publicKey, { ctx: msg } as any), /unexpected option/);
+      await rejects(webDsa44.sign(msg, secretKey, { context: new Uint8Array(256) }), /255/);
+    });
   });
 
   it('rejects and wipes malformed provider encapsulation outputs', async () => {
@@ -246,6 +304,52 @@ describe('WebCrypto', () => {
       eql(exportedSeed, new Uint8Array(64));
       eql(encapsulatedSecret, new Uint8Array(32));
       eql(decapsulatedSecret, new Uint8Array(31));
+    });
+  });
+
+  SIGNERS.forEach(({ name, noble, web }, i) => {
+    (supportedSigners[i] ? it : it.skip)(name, async () => {
+      const msg = new TextEncoder().encode('hello noble');
+      const context = Uint8Array.of(1, 2, 3);
+      const generated = await web.keygen();
+      eql(generated.secretKey.length, web.lengths.secretKey);
+      eql(generated.publicKey.length, web.lengths.publicKey);
+      eql(await web.getPublicKey(generated.secretKey), generated.publicKey);
+      const nobleKeys = noble.keygen(generated.secretKey);
+      eql(nobleKeys.publicKey, generated.publicKey);
+      const seed = new Uint8Array(web.lengths.seed).fill(0x42);
+      eql((await web.keygen(seed)).publicKey, noble.keygen(seed).publicKey);
+      // Cross-verification with the synchronous implementation, with and without context.
+      const sig = await web.sign(msg, generated.secretKey);
+      eql(sig.length, web.lengths.signature);
+      eql(noble.verify(sig, msg, nobleKeys.publicKey), true);
+      eql(await web.verify(sig, msg, generated.publicKey), true);
+      eql(await web.verify(noble.sign(msg, nobleKeys.secretKey), msg, generated.publicKey), true);
+      // Some runtimes (Deno) implement ML-DSA but reject a non-empty context.
+      let sigCtx: Uint8Array | undefined;
+      try {
+        sigCtx = await web.sign(msg, generated.secretKey, { context });
+      } catch (error) {
+        if (!(error instanceof Error && error.name === 'NotSupportedError')) throw error;
+      }
+      if (sigCtx !== undefined) {
+        eql(noble.verify(sigCtx, msg, nobleKeys.publicKey, { context }), true);
+        eql(await web.verify(sigCtx, msg, generated.publicKey, { context }), true);
+        eql(await web.verify(sigCtx, msg, generated.publicKey), false);
+        eql(await web.verify(sig, msg, generated.publicKey, { context }), false);
+        const nobleCtx = noble.sign(msg, nobleKeys.secretKey, { context });
+        eql(await web.verify(nobleCtx, msg, generated.publicKey, { context }), true);
+      }
+      // Tampered signature and message.
+      const tampered = sig.slice();
+      tampered[0] ^= 1;
+      eql(await web.verify(tampered, msg, generated.publicKey), false);
+      eql(await web.verify(sig, Uint8Array.of(...msg, 0), generated.publicKey), false);
+      // Inputs are snapshotted before the provider reads them.
+      const mutable = msg.slice();
+      const pending = web.sign(mutable, generated.secretKey);
+      mutable.fill(0);
+      eql(noble.verify(await pending, msg, nobleKeys.publicKey), true);
     });
   });
 

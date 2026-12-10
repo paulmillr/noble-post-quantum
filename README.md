@@ -116,8 +116,8 @@ ML-KEM is also probabilistic and relies on quality of CSPRNG.
 
 #### webcrypto: friendly wrapper
 
-WebCrypto-backed ML-KEM and `ml_kem768_x25519` wrappers are also available. Their methods are async
-and require a runtime that implements the corresponding experimental WebCrypto API.
+WebCrypto-backed ML-KEM, `ml_kem768_x25519` and ML-DSA wrappers are also available. Their methods
+are async and require a runtime that implements the corresponding experimental WebCrypto API.
 
 ```ts
 import { ml_kem768 } from '@noble/post-quantum/webcrypto.js';
@@ -132,6 +132,20 @@ if (await ml_kem768.isSupported()) {
 The ML-KEM wrappers serialize private keys as 64-byte `raw-seed` values; the X25519 hybrid uses a
 32-byte seed. They can be passed to the corresponding synchronous implementation's `keygen(seed)`,
 but are not expanded decapsulation keys.
+
+ML-DSA wrappers have the same shape, with `sign` / `verify` and the optional `context` option.
+Private keys are 32-byte seeds; signing randomness comes from the runtime.
+
+```ts
+import { ml_dsa65 } from '@noble/post-quantum/webcrypto.js';
+
+if (await ml_dsa65.isSupported()) {
+  const keys = await ml_dsa65.keygen();
+  const msg = new TextEncoder().encode('hello noble');
+  const sig = await ml_dsa65.sign(msg, keys.secretKey);
+  const isValid = await ml_dsa65.verify(sig, msg, keys.publicKey);
+}
+```
 
 ### ML-DSA / Dilithium signatures
 
