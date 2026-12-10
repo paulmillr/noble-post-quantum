@@ -80,10 +80,20 @@ describe('WebCrypto', () => {
   it('rejects malformed provider signature and verification outputs', async () => {
     let signature: unknown = new ArrayBuffer(webDsa44.lengths.signature);
     let verified: unknown = true;
+    let calls = 0;
     const subtle = {
-      importKey: async () => ({}),
-      sign: async () => signature,
-      verify: async () => verified,
+      importKey: async () => {
+        calls++;
+        return {};
+      },
+      sign: async () => {
+        calls++;
+        return signature;
+      },
+      verify: async () => {
+        calls++;
+        return verified;
+      },
     };
     await withSubtle(subtle, async () => {
       const msg = Uint8Array.of(1, 2, 3);
@@ -105,12 +115,113 @@ describe('WebCrypto', () => {
         verified = malformed;
         await rejects(webDsa44.verify(sig, msg, publicKey), /boolean/);
       }
-      // Wrong-length signatures and unknown or oversized options are rejected before any
+      // Wrong-length inputs and unknown, malformed, or oversized options are rejected before any
       // provider call, matching the synchronous API.
+      const callsBeforeInvalid = calls;
       await rejects(webDsa44.verify(sig.subarray(1), msg, publicKey), /signature/);
+      await rejects(webDsa44.sign(msg, secretKey.subarray(1)), /secretKey/);
+      await rejects(webDsa44.verify(sig, msg, publicKey.subarray(1)), /publicKey/);
       await rejects(webDsa44.sign(msg, secretKey, { ctx: msg } as any), /unexpected option/);
       await rejects(webDsa44.verify(sig, msg, publicKey, { ctx: msg } as any), /unexpected option/);
+      await rejects(webDsa44.sign(msg, secretKey, { extraEntropy: false } as any), /unexpected/);
+      await rejects(
+        webDsa44.sign(msg, secretKey, { extraEntropy: new Uint8Array(32) } as any),
+        /unexpected/
+      );
+      await rejects(webDsa44.sign(msg, secretKey, null as any), /opts/);
+      await rejects(webDsa44.verify(sig, msg, publicKey, false as any), /opts/);
+      await rejects(webDsa44.sign(msg, secretKey, { context: 'bad' as any }), /opts\.context/);
       await rejects(webDsa44.sign(msg, secretKey, { context: new Uint8Array(256) }), /255/);
+      await rejects(webDsa44.verify(sig, msg, publicKey, { context: new Uint8Array(256) }), /255/);
+      eql(calls, callsBeforeInvalid);
+    });
+  });
+
+  it('normalizes empty context and snapshots signer and KEM inputs before provider reads', async () => {
+    const seenSignParams: any[] = [];
+    const seenVerifyParams: any[] = [];
+    const seenImportedKeys: Uint8Array[] = [];
+    let seenSignMsg: Uint8Array | undefined;
+    let seenVerifySig: Uint8Array | undefined;
+    let seenVerifyMsg: Uint8Array | undefined;
+    const subtle = {
+      importKey: async (_format: string, keyData: Uint8Array) => {
+        seenImportedKeys.push(keyData);
+        // Yield once so caller mutations after calling sign/verify run before subtle.sign/verify.
+        await Promise.resolve();
+        return {};
+      },
+      sign: async (params: any, _key: any, data: Uint8Array) => {
+        seenSignParams.push(params);
+        seenSignMsg = data;
+        return new ArrayBuffer(webDsa44.lengths.signature);
+      },
+      verify: async (params: any, _key: any, signature: Uint8Array, data: Uint8Array) => {
+        seenVerifyParams.push(params);
+        seenVerifySig = signature;
+        seenVerifyMsg = data;
+        return true;
+      },
+      encapsulateBits: async () => ({
+        ciphertext: new ArrayBuffer(web512.lengths.cipherText),
+        sharedKey: new ArrayBuffer(32),
+      }),
+    };
+    await withSubtle(subtle, async () => {
+      const msg = Uint8Array.of(1, 2, 3);
+      const secretKey = new Uint8Array(webDsa44.lengths.secretKey).fill(0x11);
+      const publicKey = new Uint8Array(webDsa44.lengths.publicKey).fill(0x22);
+      const sig = new Uint8Array(webDsa44.lengths.signature).fill(0x33);
+
+      // Omitted, undefined, and empty context all omit `context` from the WebCrypto algorithm dict.
+      for (const opts of [undefined, { context: undefined }, { context: new Uint8Array(0) }]) {
+        await webDsa44.sign(msg, secretKey, opts);
+        await webDsa44.verify(sig, msg, publicKey, opts);
+      }
+      for (const params of [...seenSignParams, ...seenVerifyParams]) {
+        eql('context' in params, false);
+        eql(params.name, 'ML-DSA-44');
+      }
+
+      // Max-length (255-byte) context is accepted, and inputs are snapshotted before any await.
+      const maxCtx = new Uint8Array(255).fill(0x44);
+      const mutMsg = Uint8Array.of(9, 8, 7);
+      const mutCtx = maxCtx.slice();
+      const pendingSign = webDsa44.sign(mutMsg, secretKey, { context: mutCtx });
+      mutMsg.fill(0);
+      mutCtx.fill(0);
+      await pendingSign;
+      eql(seenSignMsg, Uint8Array.of(9, 8, 7));
+      eql(seenSignParams[seenSignParams.length - 1].context, maxCtx);
+
+      const mutSig = sig.slice();
+      const mutVerifyMsg = Uint8Array.of(6, 5, 4);
+      const mutVerifyCtx = Uint8Array.of(0xaa, 0xbb);
+      const pendingVerify = webDsa44.verify(mutSig, mutVerifyMsg, publicKey, {
+        context: mutVerifyCtx,
+      });
+      mutSig.fill(0);
+      mutVerifyMsg.fill(0);
+      mutVerifyCtx.fill(0);
+      eql(await pendingVerify, true);
+      eql(seenVerifySig, sig);
+      eql(seenVerifyMsg, Uint8Array.of(6, 5, 4));
+      eql(seenVerifyParams[seenVerifyParams.length - 1].context, Uint8Array.of(0xaa, 0xbb));
+
+      // SharedArrayBuffer-backed public keys are copied to ArrayBuffer-backed views before import.
+      if (typeof SharedArrayBuffer === 'function') {
+        seenImportedKeys.length = 0;
+        const dsaSab = new Uint8Array(new SharedArrayBuffer(webDsa44.lengths.publicKey));
+        dsaSab.set(publicKey);
+        eql(await webDsa44.verify(sig, msg, dsaSab), true);
+        eql(seenImportedKeys[0].buffer instanceof ArrayBuffer, true);
+        eql(seenImportedKeys[0], publicKey);
+
+        const kemSab = new Uint8Array(new SharedArrayBuffer(web512.lengths.publicKey)).fill(0x55);
+        await web512.encapsulate(kemSab);
+        eql(seenImportedKeys[1].buffer instanceof ArrayBuffer, true);
+        eql(seenImportedKeys[1], new Uint8Array(web512.lengths.publicKey).fill(0x55));
+      }
     });
   });
 
@@ -201,6 +312,28 @@ describe('WebCrypto', () => {
         await rejects(web512.keygen(), /raw-seed.*ArrayBuffer/);
         await rejects(web512.getPublicKey(secretKey), /raw-public.*ArrayBuffer/);
       }
+      // Wrong-length raw-seed exports are wiped before throwing.
+      const oversizedSeed = new Uint8Array(webDsa44.lengths.secretKey + 1).fill(0x5a);
+      exported = () => oversizedSeed.buffer;
+      await rejects(webDsa44.keygen(), /secretKey/);
+      eql(oversizedSeed, new Uint8Array(webDsa44.lengths.secretKey + 1));
+
+      // If raw-public export rejects before raw-seed resolves, the settled seed is still wiped.
+      let delayedSeed: Uint8Array | undefined;
+      const racingSubtle = {
+        generateKey: async () => ({ privateKey: {}, publicKey: {} }),
+        exportKey: async (format: string) => {
+          if (format === 'raw-public') throw new Error('public export failed');
+          await Promise.resolve();
+          delayedSeed = new Uint8Array(webDsa44.lengths.secretKey).fill(0x5a);
+          return delayedSeed.buffer;
+        },
+      };
+      await withSubtle(racingSubtle, async () => {
+        await rejects(webDsa44.keygen(), /public export failed/);
+        if (delayedSeed === undefined) throw new Error('expected delayed seed export');
+        eql(delayedSeed, new Uint8Array(webDsa44.lengths.secretKey));
+      });
     });
   });
 
@@ -307,6 +440,88 @@ describe('WebCrypto', () => {
     });
   });
 
+  for (const expected of [true, false]) {
+    it(`signer support probe shares and caches a ${expected} result and wipes its secrets`, async () => {
+      const sigLength = expected ? webDsa44.lengths.signature : webDsa44.lengths.signature - 1;
+      let keygens = 0;
+      let calls = 0;
+      let exportedSeed: Uint8Array | undefined;
+      const validSig = new Uint8Array(sigLength).fill(0xa5);
+      const subtle = {
+        generateKey: async () => {
+          calls++;
+          keygens++;
+          return { privateKey: {}, publicKey: {} };
+        },
+        exportKey: async (format: string) => {
+          calls++;
+          const len =
+            format === 'raw-seed' ? webDsa44.lengths.secretKey : webDsa44.lengths.publicKey;
+          const bytes = new Uint8Array(len).fill(0x5a);
+          if (format === 'raw-seed') exportedSeed = bytes;
+          return bytes.buffer;
+        },
+        importKey: async () => {
+          calls++;
+          return {};
+        },
+        getPublicKey: async () => {
+          calls++;
+          return {};
+        },
+        sign: async () => {
+          calls++;
+          return validSig.slice().buffer;
+        },
+        verify: async (_alg: any, _key: any, signature: Uint8Array) => {
+          calls++;
+          return signature[0] === validSig[0];
+        },
+      };
+      await withSubtle(subtle, async () => {
+        const { ml_dsa44 } = await importFreshWebCrypto(`shared-signer-probe-${expected}`);
+        eql(await Promise.all([ml_dsa44.isSupported(), ml_dsa44.isSupported()]), [
+          expected,
+          expected,
+        ]);
+        eql(keygens, 1);
+        if (exportedSeed === undefined) throw new Error('expected exported seed');
+        eql(exportedSeed, new Uint8Array(webDsa44.lengths.secretKey));
+        const callsAfterProbe = calls;
+        eql(await ml_dsa44.isSupported(), expected);
+        eql(calls, callsAfterProbe);
+      });
+    });
+  }
+
+  it('signer support probe rejects an always-true verify stub and wipes its secret', async () => {
+    let exportedSeed: Uint8Array | undefined;
+    let verifyCalls = 0;
+    const subtle = {
+      generateKey: async () => ({ privateKey: {}, publicKey: {} }),
+      exportKey: async (format: string) => {
+        const len = format === 'raw-seed' ? webDsa44.lengths.secretKey : webDsa44.lengths.publicKey;
+        const bytes = new Uint8Array(len).fill(0x5a);
+        if (format === 'raw-seed') exportedSeed = bytes;
+        return bytes.buffer;
+      },
+      importKey: async () => ({}),
+      getPublicKey: async () => ({}),
+      sign: async () => new Uint8Array(webDsa44.lengths.signature).fill(0xa5).buffer,
+      verify: async () => {
+        verifyCalls++;
+        return true;
+      },
+    };
+    await withSubtle(subtle, async () => {
+      const { ml_dsa44 } = await importFreshWebCrypto('always-true-verify-probe');
+      eql(await ml_dsa44.isSupported(), false);
+      eql(verifyCalls, 2);
+      if (exportedSeed === undefined) throw new Error('expected exported seed');
+      eql(exportedSeed, new Uint8Array(webDsa44.lengths.secretKey));
+    });
+  });
+
   SIGNERS.forEach(({ name, noble, web }, i) => {
     (supportedSigners[i] ? it : it.skip)(name, async () => {
       const msg = new TextEncoder().encode('hello noble');
@@ -325,6 +540,14 @@ describe('WebCrypto', () => {
       eql(noble.verify(sig, msg, nobleKeys.publicKey), true);
       eql(await web.verify(sig, msg, generated.publicKey), true);
       eql(await web.verify(noble.sign(msg, nobleKeys.secretKey), msg, generated.publicKey), true);
+      // Empty context is equivalent to omitted context on every runtime.
+      const sigEmptyCtx = await web.sign(msg, generated.secretKey, { context: new Uint8Array(0) });
+      eql(noble.verify(sigEmptyCtx, msg, nobleKeys.publicKey), true);
+      eql(
+        await web.verify(sigEmptyCtx, msg, generated.publicKey, { context: new Uint8Array(0) }),
+        true
+      );
+      eql(await web.verify(sig, msg, generated.publicKey, { context: new Uint8Array(0) }), true);
       // Some runtimes (Deno) implement ML-DSA but reject a non-empty context.
       let sigCtx: Uint8Array | undefined;
       try {
@@ -339,6 +562,10 @@ describe('WebCrypto', () => {
         eql(await web.verify(sig, msg, generated.publicKey, { context }), false);
         const nobleCtx = noble.sign(msg, nobleKeys.secretKey, { context });
         eql(await web.verify(nobleCtx, msg, generated.publicKey, { context }), true);
+        const mutCtx = context.slice();
+        const pendingCtx = web.sign(msg, generated.secretKey, { context: mutCtx });
+        mutCtx.fill(0);
+        eql(noble.verify(await pendingCtx, msg, nobleKeys.publicKey, { context }), true);
       }
       // Tampered signature and message.
       const tampered = sig.slice();
@@ -350,6 +577,17 @@ describe('WebCrypto', () => {
       const pending = web.sign(mutable, generated.secretKey);
       mutable.fill(0);
       eql(noble.verify(await pending, msg, nobleKeys.publicKey), true);
+      const mutableSig = sig.slice();
+      const mutableVerifyMsg = msg.slice();
+      const pendingVerify = web.verify(mutableSig, mutableVerifyMsg, generated.publicKey);
+      mutableSig.fill(0);
+      mutableVerifyMsg.fill(0);
+      eql(await pendingVerify, true);
+      if (typeof SharedArrayBuffer === 'function') {
+        const sabPub = new Uint8Array(new SharedArrayBuffer(generated.publicKey.length));
+        sabPub.set(generated.publicKey);
+        eql(await web.verify(sig, msg, sabPub), true);
+      }
     });
   });
 
@@ -380,6 +618,12 @@ describe('WebCrypto', () => {
         noble.decapsulate(webEncapsulated.cipherText, nobleKeys.secretKey),
         webEncapsulated.sharedSecret
       );
+      if (typeof SharedArrayBuffer === 'function') {
+        const sabPub = new Uint8Array(new SharedArrayBuffer(webKeys.publicKey.length));
+        sabPub.set(webKeys.publicKey);
+        const sabEnc = await web.encapsulate(sabPub);
+        eql(noble.decapsulate(sabEnc.cipherText, nobleKeys.secretKey), sabEnc.sharedSecret);
+      }
       const nobleEncapsulated = noble.encapsulate(
         nobleKeys.publicKey,
         new Uint8Array(noble.lengths.msgRand).fill(7)

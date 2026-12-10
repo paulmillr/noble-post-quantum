@@ -7,15 +7,17 @@
  *
  * - The algorithms are experimental: a runtime can expose `encapsulateBits` and friends while
  *   implementing none of them, so support is probed with a full round-trip in `isSupported()`.
+ * - For ML-DSA, `isSupported()` probes without `context`: some runtimes (such as Deno) implement
+ *   ML-DSA but throw `NotSupportedError` when a non-empty `context` is supplied.
  * - `MLKEM768-X25519` accepts `raw-seed` on import, but has no `raw-seed` / `raw-public` export.
  *   Its key bytes are read out of the JWK `priv` / `pub` members instead.
  * - base64url is hand-rolled: scure-base's `base64urlnopad` would do, but this module must not add
- *   dependencies, and importing the synchronous implementations for four byte lengths would pull
+ *   dependencies, and importing the synchronous implementations for their byte lengths would pull
  *   the whole lattice math into a WebCrypto-only entrypoint.
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
-import { abytes, checkOptKeys, cleanBytes, copyBytes, equalBytes } from './utils.ts';
+import { abytes, cleanBytes, copyBytes, equalBytes, validateVerOpts } from './utils.ts';
 
 function _subtle(): any {
   const cr = typeof globalThis === 'object' ? (globalThis as any).crypto : null;
@@ -32,7 +34,6 @@ type KeyUsages = { readonly secret: string[]; readonly public: string[] };
 const KEM_USAGES: KeyUsages = { secret: ['decapsulateBits'], public: ['encapsulateBits'] };
 const SIGN_USAGES: KeyUsages = { secret: ['sign'], public: ['verify'] };
 const SHARED_SECRET_LENGTH = 32;
-const SIGN_OPT_KEYS = ['context'] as const;
 const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
   ArrayBuffer.prototype,
   'byteLength'
@@ -56,9 +57,10 @@ type KeyLengths = {
   /** Deterministic key-generation seed length. */
   seed: number;
   /**
-   * Raw seed private-key length. Note this is the *seed*, not the expanded key: for ML-KEM the
-   * synchronous `lengths.secretKey` is much larger (1632 / 2400 / 3168 bytes), so these private
-   * keys only fit the synchronous `keygen(seed)`, never its `decapsulate(ct, sk)` or `sign(...)`.
+   * Raw seed private-key length. Note this is the *seed*, not the expanded key: the synchronous
+   * `lengths.secretKey` is much larger (1632 / 2400 / 3168 bytes for ML-KEM; 2560 / 4032 / 4896
+   * bytes for ML-DSA), so these private keys only fit the synchronous `keygen(seed)`, never its
+   * `decapsulate(ct, sk)` or `sign(...)`.
    */
   secretKey: number;
   /** Serialized public-key length. */
@@ -147,7 +149,9 @@ export type WebCryptoSigner = {
   /** Byte lengths for this WebCrypto wrapper's serialized keys and signatures. */
   lengths: SignerLengths;
   /**
-   * Checks whether the runtime implements the complete WebCrypto surface used by this wrapper.
+   * Checks whether the runtime implements key generation, serialization, signing, and verification
+   * for this wrapper. Probes without `context`, so runtimes that reject a non-empty `context`
+   * (such as Deno) still return `true`.
    * Concurrent calls share one key generation and sign / verify round-trip per wrapper.
    * The wrapper caches both successful and unsuccessful results.
    * @returns Whether key generation, serialization, signing, and verification are supported.
@@ -224,15 +228,28 @@ const rawCodec: KeyCodec = {
       length,
       'publicKey'
     ),
-  exportPrivate: async (subtle, key, length) =>
-    abytes(providerBytes(await subtle.exportKey('raw-seed', key), 'raw-seed'), length, 'secretKey'),
+  exportPrivate: async (subtle, key, length) => {
+    const secret = providerBytes(await subtle.exportKey('raw-seed', key), 'raw-seed');
+    try {
+      return abytes(secret, length, 'secretKey');
+    } catch (error) {
+      cleanBytes(secret);
+      throw error;
+    }
+  },
 };
 
 /** Keys serialized through the JWK `pub` / `priv` members, for algorithms without raw export. */
 function jwkCodec(webCryptoName: string): KeyCodec {
   const exportMember = async (subtle: any, key: any, member: 'priv' | 'pub', length: number) => {
     const jwk = await subtle.exportKey('jwk', key);
-    return abytes(debase64url(jwk?.[member], member), length, member) as Uint8Array<ArrayBuffer>;
+    const bytes = debase64url(jwk?.[member], member);
+    try {
+      return abytes(bytes, length, member) as Uint8Array<ArrayBuffer>;
+    } catch (error) {
+      if (member === 'priv') cleanBytes(bytes);
+      throw error;
+    }
   };
   return {
     importPublic: (subtle, algorithm, publicKey, usages) =>
@@ -294,11 +311,14 @@ function createKeyOps<L extends KeyLengths>(
     }
     const subtle = _subtle();
     const keys = await subtle.generateKey(algorithm, true, usages.secret.concat(usages.public));
-    const [secretKey, publicKey] = await Promise.all([
+    const [privRes, pubRes] = await Promise.allSettled([
       codec.exportPrivate(subtle, keys.privateKey, frozen.secretKey),
       codec.exportPublic(subtle, keys.publicKey, frozen.publicKey),
     ]);
-    return { secretKey, publicKey };
+    if (privRes.status === 'fulfilled' && pubRes.status === 'fulfilled')
+      return { secretKey: privRes.value, publicKey: pubRes.value };
+    if (privRes.status === 'fulfilled') cleanBytes(privRes.value);
+    throw privRes.status === 'rejected' ? privRes.reason : (pubRes as PromiseRejectedResult).reason;
   };
 
   return { algorithm, lengths: frozen, importSecret, getPublicKey, keygen };
@@ -319,12 +339,13 @@ function createWebCryptoKEM(
   } = createKeyOps(webCryptoName, lengths, codec, KEM_USAGES);
 
   const encapsulate = async (publicKey: Uint8Array) => {
+    abytes(publicKey, frozen.publicKey, 'publicKey');
     const subtle = _subtle();
-    // No copy: the bytes are public and WebCrypto consumes them before the next await.
+    // Copy to a detached ArrayBuffer-backed view so SharedArrayBuffer views work with WebCrypto.
     const key = await codec.importPublic(
       subtle,
       algorithm,
-      abytes(publicKey, frozen.publicKey, 'publicKey'),
+      copyBytes(publicKey),
       KEM_USAGES.public
     );
     const { ciphertext, sharedKey } = await subtle.encapsulateBits(algorithm, key);
@@ -422,13 +443,20 @@ function createWebCryptoSigner(
     keygen,
   } = createKeyOps(webCryptoName, lengths, codec, SIGN_USAGES);
 
-  // Snapshots the message and optional context: the key import below awaits before WebCrypto
-  // reads them. The algorithm dictionary carries `context` only when one was given.
-  const prepare = (msg: Uint8Array, opts: WebCryptoSignOpts = {}) => {
-    const { context } = checkOptKeys(opts, SIGN_OPT_KEYS);
-    const message = copyBytes(abytes(msg, undefined, 'msg'));
-    if (context === undefined) return { message, params: algorithm };
-    const ctx = copyBytes(abytes(context, undefined, 'context'));
+  const validateInput = (msg: Uint8Array, opts: WebCryptoSignOpts = {}) => {
+    const { context } = validateVerOpts(opts);
+    abytes(msg, undefined, 'msg');
+    if (context !== undefined && context.length > 255)
+      throw new RangeError('context should be 255 bytes or less');
+    return context;
+  };
+
+  // Snapshots the message and optional context after validation: the key import below awaits
+  // before WebCrypto reads them. Empty context is normalized to omitted context per FIPS 204.
+  const snapshotInput = (msg: Uint8Array, context: Uint8Array | undefined) => {
+    const message = copyBytes(msg);
+    if (context === undefined || context.length === 0) return { message, params: algorithm };
+    const ctx = copyBytes(context);
     if (ctx.length > 255) throw new RangeError('context should be 255 bytes or less');
     return { message, params: Object.freeze({ name: webCryptoName, context: ctx }) };
   };
@@ -438,8 +466,10 @@ function createWebCryptoSigner(
     secretKey: Uint8Array,
     opts?: WebCryptoSignOpts
   ): Promise<Uint8Array<ArrayBuffer>> => {
-    const { message, params } = prepare(msg, opts);
+    const context = validateInput(msg, opts);
+    abytes(secretKey, frozen.secretKey, 'secretKey');
     const subtle = _subtle();
+    const { message, params } = snapshotInput(msg, context);
     const key = await importSecret(subtle, secretKey);
     const signature = providerBytes(await subtle.sign(params, key, message), 'signature');
     return abytes(signature, frozen.signature, 'signature');
@@ -451,13 +481,16 @@ function createWebCryptoSigner(
     publicKey: Uint8Array,
     opts?: WebCryptoSignOpts
   ): Promise<boolean> => {
-    const signature = copyBytes(abytes(sig, frozen.signature, 'signature'));
-    const { message, params } = prepare(msg, opts);
+    abytes(sig, frozen.signature, 'signature');
+    const context = validateInput(msg, opts);
+    abytes(publicKey, frozen.publicKey, 'publicKey');
     const subtle = _subtle();
+    const signature = copyBytes(sig);
+    const { message, params } = snapshotInput(msg, context);
     const key = await codec.importPublic(
       subtle,
       algorithm,
-      abytes(publicKey, frozen.publicKey, 'publicKey'),
+      copyBytes(publicKey),
       SIGN_USAGES.public
     );
     const result = await subtle.verify(params, key, signature, message);
@@ -475,9 +508,12 @@ function createWebCryptoSigner(
       const { publicKey } = generated;
       const message = Uint8Array.of(1, 2, 3);
       const signature = await sign(message, secretKey);
+      const tampered = signature.slice();
+      tampered[0] ^= 1;
       return (
         equalBytes(await getPublicKey(secretKey), publicKey) &&
-        (await verify(signature, message, publicKey))
+        (await verify(signature, message, publicKey)) &&
+        !(await verify(tampered, message, publicKey))
       );
     } catch {
       return false;

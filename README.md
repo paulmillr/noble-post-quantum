@@ -134,7 +134,9 @@ The ML-KEM wrappers serialize private keys as 64-byte `raw-seed` values; the X25
 but are not expanded decapsulation keys.
 
 ML-DSA wrappers have the same shape, with `sign` / `verify` and the optional `context` option.
-Private keys are 32-byte seeds; signing randomness comes from the runtime.
+Private keys are 32-byte seeds; signing randomness comes from the runtime. `isSupported()` probes
+without `context`, so some runtimes (such as Deno) still throw `NotSupportedError` when a non-empty
+`context` is supplied.
 
 ```ts
 import { ml_dsa65 } from '@noble/post-quantum/webcrypto.js';
