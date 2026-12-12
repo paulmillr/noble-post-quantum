@@ -396,6 +396,8 @@ documentation and demos related to the library.
 > `npm run benchmark`
 
 Noble is the fastest JS implementation of post-quantum algorithms.
+`npm run benchmark:webcrypto` compares it with the runtime's native WebCrypto
+through the [wrappers](#webcrypto-friendly-wrapper); `benchmark/workers/` runs both inside Cloudflare Workers.
 
 Benchmarks on Apple M5 **(operations/sec, higher is better)**:
 

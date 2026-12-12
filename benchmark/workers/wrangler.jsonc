@@ -1,0 +1,9 @@
+// Cloudflare Workers benchmark harness, see index.ts. Not part of the package.
+{
+  "name": "noble-post-quantum-benchmark",
+  "main": "index.ts",
+  "compatibility_date": "2026-12-01",
+  // Enables ML-KEM / ML-DSA in the runtime's WebCrypto, so the wrappers can be compared.
+  "compatibility_flags": ["webcrypto_modern_algorithms"],
+  "limits": { "cpu_ms": 300000 },
+}

@@ -22,6 +22,7 @@
   },
   "scripts": {
     "benchmark": "node benchmark/pq.ts",
+    "benchmark:webcrypto": "node benchmark/webcrypto.ts",
     "benchmark:size": "bismar -bsm",
     "build": "tsc",
     "check": "jsbt-check",
