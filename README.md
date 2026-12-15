@@ -253,7 +253,7 @@ The library has not been independently audited yet.
   - [Changes since audit](https://github.com/paulmillr/noble-post-quantum/compare/0.6.1..main)
 - Independent ACVP-based reproducibility evidence for ML-KEM/ML-DSA/SLH-DSA against noble 0.7.0 on pinned public NIST vectors (reproducibility study, not an audit): [study](https://arxiv.org/abs/2608.13784), [artifact](https://doi.org/10.5281/zenodo.21910571)
 
-If you see anything unusual: investigate and report.
+Since 0.8.0, it's being scanned by [Anthropic OSS Scanner](https://github.com/anthropics/oss-scanner).
 
 ### Constant-timeness
 
@@ -278,20 +278,11 @@ ML-KEM implementations require careful side-channel engineering and [have had pr
 
 ### Supply chain security
 
-- **Commits** are signed with PGP keys to prevent forgery. Be sure to verify the commit signatures
-- **Releases** are made transparently through token-less GitHub CI and Trusted Publishing. Be sure to verify the [provenance logs](https://docs.npmjs.com/generating-provenance-statements) for authenticity.
+- **Commits** are signed with PGP keys to prevent forgery.
+- **Releases** are made transparently through token-less GitHub CI and Trusted Publishing.
 - **Rare releasing** is practiced to minimize the need for re-audits by end-users.
 - **Dependencies** are minimized and strictly pinned to reduce supply-chain risk.
-  - We use as few dependencies as possible.
-  - Version ranges are locked, and changes are checked with npm-diff.
-- **Dev dependencies** are excluded from end-user installs; they're only used for development and build steps.
-
-For this package, there are 2 dependencies; and a few dev dependencies:
-
-- [noble-hashes](https://github.com/paulmillr/noble-hashes) provides cryptographic hashing functionality, used internally in every algorithm
-- [noble-curves](https://github.com/paulmillr/noble-curves) provides elliptic curve cryptography for hybrid algorithms
-- jsbt is used for benchmarking / testing / build tooling and developed by the same author
-- prettier, fast-check and typescript are used for code quality / test generation / ts compilation
+- **Dev dependencies** are excluded from end-user installs; they’re only used for development and build steps.
 
 ### Randomness
 
