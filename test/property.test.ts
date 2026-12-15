@@ -367,12 +367,27 @@ describe('property', () => {
       true
     );
 
+    // Exercise the maximum context length in both directions for each hash family.
+    if (hasNativeCtx) {
+      const context = Uint8Array.from({ length: 255 }, (_, i) => i);
+      const msg = Uint8Array.of(255);
+      for (const { name, impl } of specs) {
+        const { publicKey, secretKey } = impl.keygen(new Uint8Array(48));
+        const priv = nativePrivate(name, publicKey, secretKey);
+        const pub = nativePublic(name, publicKey);
+        const sig = impl.sign(msg, secretKey, { context, extraEntropy: false });
+        ok(nodeCrypto.verify(null, msg, { key: pub, context }, sig), `${name}: node verify`);
+        const nSig = nodeCrypto.sign(null, msg, { key: priv, context });
+        ok(impl.verify(nSig, msg, publicKey, { context }), `${name}: noble verify node`);
+      }
+    }
+
     fc.assert(
       fc.property(
         fc.constantFrom(...specs),
         fc.bytes({ minLength: 48, maxLength: 48 }),
         fc.bytes({ minLength: 0, maxLength: 48 }),
-        fc.bytes({ minLength: 0, maxLength: 32 }),
+        fc.bytes({ minLength: 0, maxLength: 255 }),
         fc.int({ min: 0, max: 2 }),
         (spec, seed, msg, context, region) => {
           const keys = spec.impl.keygen(seed);

@@ -542,6 +542,34 @@ describe('Basic', () => {
       throws(() => dsa.internal.verify(new Uint16Array(1) as any, msg, publicKey), TypeError);
     }
   });
+  it('SLH-DSA binds the context length to the signature', () => {
+    const data = Uint8Array.from({ length: 256 }, (_, i) => i);
+    const splits = [0, 1, 32, 254, 255];
+    for (const slh of [slh_dsa_sha2_128f, slh_dsa_shake_128f]) {
+      const { publicKey, secretKey } = slh.keygen(new Uint8Array(48));
+      for (const n of splits) {
+        const context = data.subarray(0, n);
+        const msg = data.subarray(n);
+        const sig = slh.sign(msg, secretKey, { context, extraEntropy: false });
+        // Construct FIPS 205 Algorithm 22's M' independently of getMessage().
+        eql(slh.internal.verify(sig, Uint8Array.of(0, n, ...data), publicKey), true);
+        // Keep ctx || msg identical. Only the length byte changes.
+        for (const i of splits) {
+          const opts = { context: data.subarray(0, i) };
+          eql(slh.verify(sig, data.subarray(i), publicKey, opts), i === n, `split ${n} -> ${i}`);
+        }
+        if (n > 0) {
+          const bad = context.slice();
+          bad[n - 1] ^= 1;
+          eql(slh.verify(sig, msg, publicKey, { context: bad }), false);
+        }
+        if (n === 255) {
+          throws(() => slh.sign(msg, secretKey, { context: data }), RangeError);
+          throws(() => slh.verify(sig, msg, publicKey, { context: data }), RangeError);
+        }
+      }
+    }
+  });
   it('SLH-DSA verify throws on wrong-length signature', () => {
     // Like ml-dsa: a wrong signature/publicKey *length* is misuse (RangeError), while a
     // correctly-sized signature that fails verification returns false.
