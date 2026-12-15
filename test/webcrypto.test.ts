@@ -138,12 +138,24 @@ describe('WebCrypto', () => {
   });
 
   it('normalizes empty context and snapshots signer and KEM inputs before provider reads', async () => {
-    const seenSignParams: any[] = [];
-    const seenVerifyParams: any[] = [];
+    const seenParams: any[] = [];
     const seenImportedKeys: Uint8Array[] = [];
-    let seenSignMsg: Uint8Array | undefined;
-    let seenVerifySig: Uint8Array | undefined;
-    let seenVerifyMsg: Uint8Array | undefined;
+    let inputs: Uint8Array[] = [];
+    let contents: Uint8Array[] = [];
+    let fail = false;
+    const capture = (params: any, ...bytes: Uint8Array[]) => {
+      seenParams.push(params);
+      inputs = params.context ? [...bytes, params.context] : bytes;
+      contents = inputs.map((b) => b.slice());
+      if (fail) throw new Error('provider failed');
+    };
+    const checkWiped = (...expected: Uint8Array[]) => {
+      eql(contents, expected);
+      eql(
+        inputs,
+        expected.map((b) => new Uint8Array(b.length))
+      );
+    };
     const subtle = {
       importKey: async (_format: string, keyData: Uint8Array) => {
         seenImportedKeys.push(keyData);
@@ -152,14 +164,11 @@ describe('WebCrypto', () => {
         return {};
       },
       sign: async (params: any, _key: any, data: Uint8Array) => {
-        seenSignParams.push(params);
-        seenSignMsg = data;
+        capture(params, data);
         return new ArrayBuffer(webDsa44.lengths.signature);
       },
       verify: async (params: any, _key: any, signature: Uint8Array, data: Uint8Array) => {
-        seenVerifyParams.push(params);
-        seenVerifySig = signature;
-        seenVerifyMsg = data;
+        capture(params, signature, data);
         return true;
       },
       encapsulateBits: async () => ({
@@ -176,9 +185,11 @@ describe('WebCrypto', () => {
       // Omitted, undefined, and empty context all omit `context` from the WebCrypto algorithm dict.
       for (const opts of [undefined, { context: undefined }, { context: new Uint8Array(0) }]) {
         await webDsa44.sign(msg, secretKey, opts);
+        checkWiped(msg);
         await webDsa44.verify(sig, msg, publicKey, opts);
+        checkWiped(sig, msg);
       }
-      for (const params of [...seenSignParams, ...seenVerifyParams]) {
+      for (const params of seenParams) {
         eql('context' in params, false);
         eql(params.name, 'ML-DSA-44');
       }
@@ -191,8 +202,7 @@ describe('WebCrypto', () => {
       mutMsg.fill(0);
       mutCtx.fill(0);
       await pendingSign;
-      eql(seenSignMsg, Uint8Array.of(9, 8, 7));
-      eql(seenSignParams[seenSignParams.length - 1].context, maxCtx);
+      checkWiped(Uint8Array.of(9, 8, 7), maxCtx);
 
       const mutSig = sig.slice();
       const mutVerifyMsg = Uint8Array.of(6, 5, 4);
@@ -204,9 +214,14 @@ describe('WebCrypto', () => {
       mutVerifyMsg.fill(0);
       mutVerifyCtx.fill(0);
       eql(await pendingVerify, true);
-      eql(seenVerifySig, sig);
-      eql(seenVerifyMsg, Uint8Array.of(6, 5, 4));
-      eql(seenVerifyParams[seenVerifyParams.length - 1].context, Uint8Array.of(0xaa, 0xbb));
+      checkWiped(sig, Uint8Array.of(6, 5, 4), Uint8Array.of(0xaa, 0xbb));
+
+      fail = true;
+      await rejects(webDsa44.sign(msg, secretKey, { context: maxCtx }), /provider failed/);
+      checkWiped(msg, maxCtx);
+      await rejects(webDsa44.verify(sig, msg, publicKey, { context: maxCtx }), /provider failed/);
+      checkWiped(sig, msg, maxCtx);
+      fail = false;
 
       // SharedArrayBuffer-backed public keys are copied to ArrayBuffer-backed views before import.
       if (typeof SharedArrayBuffer === 'function') {

@@ -453,12 +453,24 @@ function createWebCryptoSigner(
 
   // Snapshots the message and optional context after validation: the key import below awaits
   // before WebCrypto reads them. Empty context is normalized to omitted context per FIPS 204.
-  const snapshotInput = (msg: Uint8Array, context: Uint8Array | undefined) => {
+  const withInput = async <T>(
+    msg: Uint8Array,
+    context: Uint8Array | undefined,
+    use: (message: Uint8Array<ArrayBuffer>, params: typeof algorithm) => Promise<T>
+  ): Promise<T> => {
     const message = copyBytes(msg);
-    if (context === undefined || context.length === 0) return { message, params: algorithm };
-    const ctx = copyBytes(context);
-    if (ctx.length > 255) throw new RangeError('context should be 255 bytes or less');
-    return { message, params: Object.freeze({ name: webCryptoName, context: ctx }) };
+    let ctx: Uint8Array<ArrayBuffer> | undefined;
+    try {
+      if (context?.length) {
+        ctx = copyBytes(context);
+        if (ctx.length > 255) throw new RangeError('context should be 255 bytes or less');
+      }
+      const params = ctx ? Object.freeze({ name: webCryptoName, context: ctx }) : algorithm;
+      return await use(message, params);
+    } finally {
+      cleanBytes(message);
+      if (ctx) cleanBytes(ctx);
+    }
   };
 
   const sign = async (
@@ -469,10 +481,11 @@ function createWebCryptoSigner(
     const context = validateInput(msg, opts);
     abytes(secretKey, frozen.secretKey, 'secretKey');
     const subtle = _subtle();
-    const { message, params } = snapshotInput(msg, context);
-    const key = await importSecret(subtle, secretKey);
-    const signature = providerBytes(await subtle.sign(params, key, message), 'signature');
-    return abytes(signature, frozen.signature, 'signature');
+    return withInput(msg, context, async (message, params) => {
+      const key = await importSecret(subtle, secretKey);
+      const signature = providerBytes(await subtle.sign(params, key, message), 'signature');
+      return abytes(signature, frozen.signature, 'signature');
+    });
   };
 
   const verify = async (
@@ -485,17 +498,22 @@ function createWebCryptoSigner(
     const context = validateInput(msg, opts);
     abytes(publicKey, frozen.publicKey, 'publicKey');
     const subtle = _subtle();
-    const signature = copyBytes(sig);
-    const { message, params } = snapshotInput(msg, context);
-    const key = await codec.importPublic(
-      subtle,
-      algorithm,
-      copyBytes(publicKey),
-      SIGN_USAGES.public
-    );
-    const result = await subtle.verify(params, key, signature, message);
-    if (typeof result !== 'boolean') throw new TypeError('WebCrypto "verify" expected boolean');
-    return result;
+    return withInput(msg, context, async (message, params) => {
+      const signature = copyBytes(sig);
+      try {
+        const key = await codec.importPublic(
+          subtle,
+          algorithm,
+          copyBytes(publicKey),
+          SIGN_USAGES.public
+        );
+        const result = await subtle.verify(params, key, signature, message);
+        if (typeof result !== 'boolean') throw new TypeError('WebCrypto "verify" expected boolean');
+        return result;
+      } finally {
+        cleanBytes(signature);
+      }
+    });
   };
 
   const probeSupport = async (): Promise<boolean> => {
