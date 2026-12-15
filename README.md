@@ -34,12 +34,6 @@ Auditable & minimal JS implementation of post-quantum public-key cryptography.
 
 > `npm install @noble/post-quantum`
 
-We support all major platforms and runtimes.
-For React Native, you may need a
-[polyfill for getRandomValues](https://github.com/LinusU/react-native-get-random-values).
-A standalone file
-[noble-post-quantum.js](https://github.com/paulmillr/noble-post-quantum/releases) is also available.
-
 ```js
 // import * from '@noble/post-quantum'; // Error: use sub-imports instead
 import { ml_kem512, ml_kem768, ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
@@ -74,7 +68,6 @@ import {
 - [hybrid: X-Wing, KitchenSink and others](#hybrid-x-wing-kitchensink-and-others)
 - [webcrypto: wrapper around built-ins](#webcrypto-wrapper-around-built-ins)
 - [Security](#security)
-- [Contributing & testing](#contributing--testing)
 - [Speed](#speed)
 - [License](#license)
 
@@ -292,17 +285,51 @@ which is considered a cryptographically secure PRNG.
 
 Browsers have had weaknesses in the past - and could again - but implementing a userspace CSPRNG is even worse, as there’s no reliable userspace source of high-quality entropy.
 
-## Contributing & testing
+### Testing
 
-`npm install && npm run build && npm test` will build the code and run tests.
+`npm install && npm run build && npm test` builds the code and runs the main suite. It first
+runs the `test/misc/unrolled-*.js` generators with `--check`, verifying that generated NTT and
+coder kernels in `src` still match their spec-derived templates.
 
-`npm test` also runs the `test/misc/unrolled-*.js` generators with `--check`, which ensures the
-generated NTT and coder kernels in `src` are in sync with their spec-derived templates.
-Slow large-input and extended differential tests are available separately: `npm run test:slow`.
-Bun and Deno runs: `npm run test:bun`, `npm run test:deno`.
+- **Reference vectors:** NIST ACVP for ML-KEM (keyGen, encapDecap), ML-DSA (keyGen, sigGen,
+  sigVer) and SLH-DSA (keyGen, sigGen, sigVer); Wycheproof `mlkem_*` (keygen_seed, encaps,
+  decaps, semi-expanded decaps) and `mldsa_*` (verify, sign_seed, sign_noseed); Falcon
+  round-3, PQClean (incl. padded) and algorand/falcon deterministic KATs; hybrid vectors for
+  X-Wing, KitchenSink and ML-KEM + P-256 / P-384 / X25519 (incl. QSF)
+- **Daily coverage-guided fuzzing:** every day,
+  [noblefuzz](https://github.com/paulmillr/cryptofuzz/)
+  fuzzes the latest commit for ~2 hours. It is guided by branch coverage plus algorithm,
+  operation-combination, length-bucket and parameter-set features, mutates encoded keys,
+  signatures and ciphertexts, and checks results against Node's standard implementations and
+  official liboqs WASM. The corpus persists between runs; failures are saved as replayable
+  reproducers. The fuzzer is itself mutation-tested: it caught 38/38 deliberately injected
+  defect classes in noble-post-quantum
+- **Differential vs reference implementations:** byte-for-byte keygen / sign / verify /
+  encapsulate / decapsulate against frozen, spec-shaped pre-optimization sources of ML-KEM,
+  ML-DSA, SLH-DSA and Falcon in `test/misc/reference-*.ts`
+- **Kernel verification:** generators recompute FIPS 203 / 204 zeta tables and Falcon root
+  tables, exhaustively test Barrett reducers and `Compress_d` / `Decompress_d`, and prove
+  lazy-reduction bounds via interval analysis with per-step int32 overflow checks
+- **Property-based tests:** random seeds, inputs at random offsets (Uint8Array or Buffer) with
+  canary bytes, outputs must be freshly allocated; ML-KEM implicit rejection and non-canonical
+  coefficients, ML-DSA externalMu / prehash separation, structured corruption of SLH-DSA and
+  Falcon signatures, hybrid tail corruption
+- **Cross-checks:** `node:crypto` ML-KEM / ML-DSA / SLH-DSA (where the runtime provides them);
+  WebCrypto KEM wrappers against the pure-JS versions
+- **Misuse & hardening:** prototype pollution of options, unknown options, cross-realm and
+  subclassed typed arrays, inputs must not be mutated, aliased combiner outputs, secrets wiped
+  on throw, use after `clean()`, malformed provider output in WebCrypto wrappers
+- **Malformed encodings:** ML-KEM public keys with coefficients >= q, wrong secret-key hash,
+  malformed ML-DSA hints, wrong-length signatures, non-canonical or oversized Falcon inputs,
+  Falcon padded-signature malleability
 
-See [paulmillr.com/noble](https://paulmillr.com/noble/) for useful resources, articles,
-documentation and demos related to the library.
+Additional suites (`slow` also runs daily in CI):
+
+- `npm run test:slow` - all ACVP SLH-DSA test groups, exhaustive lazy-range sweeps, up to
+  100k differential iterations per parameter set against the reference implementations
+- `npm run test:bun` / `npm run test:deno` - main suite on Bun and Deno
+- `node test/crucible.ts` - harness for the
+  [Crucible](https://github.com/symbolicsoft/crucible) ML-KEM / ML-DSA batteries
 
 ## Speed
 
