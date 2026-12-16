@@ -110,8 +110,18 @@ const Z1F1024_MONT = cmodQ(((z1Q * 12277) % Q) * R_Q);
 const F1024_R2_MONT = cmodQ(12277 * R2_Q);
 const Z1F1024_R2_MONT = cmodQ(((z1Q * 12277) % Q) * R2_Q);
 
-const toBytes = (ta: ArrayBufferView): Uint8Array =>
-  new Uint8Array(ta.buffer, ta.byteOffset, ta.byteLength).slice();
+const toBytesU32 = (a: Uint32Array): Uint8Array => {
+  const out = new Uint8Array(a.length * 4);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < a.length; i++) dv.setUint32(i * 4, a[i], true);
+  return out;
+};
+const toBytesU64 = (a: BigUint64Array | readonly bigint[]): Uint8Array => {
+  const out = new Uint8Array(a.length * 8);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < a.length; i++) dv.setBigUint64(i * 8, a[i], true);
+  return out;
+};
 
 // GAUSS0 72-bit RCDT table (18 entries): split into u64 low + u32 high8
 const GAUSS0_RAW = [
@@ -314,10 +324,10 @@ function chachaQR4(
 export function genFalconModule() {
   const mod = new Module('falcon')
     // ---- Small read-only tables embedded in WASM ----
-    .mem('rc', array('u64', {}, 24), toBytes(new BigUint64Array(KECCAK_RC)))
-    .mem('gauss1024', array('u64', {}, 27), toBytes(GAUSS_1024_U64))
-    .mem('ntruInvN0', array('u32', {}, 11), toBytes(NTRU_P0_INVN_MONT))
-    .mem('ntruInvN1', array('u32', {}, 11), toBytes(NTRU_P1_INVN_MONT))
+    .mem('rc', array('u64', {}, 24), toBytesU64(KECCAK_RC))
+    .mem('gauss1024', array('u64', {}, 27), toBytesU64(GAUSS_1024_U64))
+    .mem('ntruInvN0', array('u32', {}, 11), toBytesU32(NTRU_P0_INVN_MONT))
+    .mem('ntruInvN1', array('u32', {}, 11), toBytesU32(NTRU_P1_INVN_MONT))
 
     // ---- One-time initialized read-only tables (never wiped; keeps WASM binary compact!) ----
     .mem('roots', array('f64', {}, 2048)) // copied once from JS COMPLEX_ROOTS
@@ -442,13 +452,14 @@ export function genFalconModule() {
 
     .fn('shakeAbsorb', ['u32'], 'void', (f, len) => {
       const { u32, u8 } = f.types;
+      const safeLen = u32.select(u32.gt(len, u32.const(4096)), u32.const(4096), len);
       const st8 = f.memory.kState.as8();
       const io = f.memory.ioBuf;
       const pos0 = f.memory.kRatePos[0].get();
       const [, posEnd] = whileLoop(
         f,
         [u32.const(0), pos0],
-        (i) => u32.lt(i, len),
+        (i) => u32.lt(i, safeLen),
         (i, p) => {
           st8[p].set(u32.xor(st8[p].get(), u32.from('u8', io[i].get())[0]));
           const pNext = u32.add(p, u32.const(1));
@@ -797,9 +808,9 @@ export function genFalconModule() {
                 return [u32.add(start, step), u32.sub(kCur, u32.const(1))];
               }
             );
-            // Barrett reduce after len = 16 and len = 128 to keep |a| well within i32
+            // Barrett reduce after len = 4 and len = 32 so |x1 - x0| <= 98,336 << 283,984 across all layers
             f.ifElse(
-              u32.or(u32.eq(len, u32.const(16)), u32.eq(len, u32.const(128))),
+              u32.or(u32.eq(len, u32.const(4)), u32.eq(len, u32.const(32))),
               [],
               () => {
                 whileLoop(
@@ -1297,7 +1308,7 @@ export function genFalconModule() {
         (i) => {
           const o = u32.shl(i, 2);
           const h4 = barrett4(f, p08[o].read('i32x4'), Q, BARRETT_Q);
-          const s4 = p18[o].read('i32x4');
+          const s4 = barrett4(f, p18[o].read('i32x4'), Q, BARRETT_Q);
           p18[o].write('i32x4', montMul4(f, s4, h4, Q, QINV));
           return [u32.add(i, u32.const(4))];
         }
@@ -1362,8 +1373,12 @@ export function genFalconModule() {
       const { u32, i32, u8 } = f.types;
       const n = u32.shl(u32.const(1), logn);
       const [hdr] = u32.from('u8', f.memory.ioBuf[0].get());
+      const badLen = u32.or(
+        u32.gt(pkLen, u32.const(4096)),
+        u32.gt(msgLen, u32.sub(u32.const(4096), pkLen))
+      );
       return f.ifElse(
-        u32.ne(hdr, logn),
+        u32.or(badLen, u32.ne(hdr, logn)),
         [i32.const(0)],
         () => [i32.const(0)],
         () => {
@@ -2157,7 +2172,11 @@ export function genFalconModule() {
           const [z0b] = f64.to('u32', f64.mul(f64.sub(e, z1F), f64.const(4294967296.0)));
           const [z1_64] = u64.from('u32', z1);
           const [z0b_64] = u64.from('u32', z0b);
-          const z64Pre = u64.shl(u64.or(u64.shl(z1_64, 32), z0b_64), 1);
+          const z64Pre = u64.select(
+            u32.ge(z1, u32.const(0x80000000)),
+            u64.const(BigInt('0xffffffffffffffff')),
+            u64.shl(u64.or(u64.shl(z1_64, 32), z0b_64), 1)
+          );
 
           // Clamp sh into [0, 63] matching `(sh | ((63 - sh) >>> 26)) & 63` without float->int trap
           const shClampedF = f64.min(f64.max(shF, f64.const(0.0)), f64.const(64.0));
@@ -2721,13 +2740,14 @@ export function genFalconModule() {
 
     .fn('kgShakeAbsorb', ['u32'], 'void', (f, len) => {
       const { u32, u8 } = f.types;
+      const safeLen = u32.select(u32.gt(len, u32.const(4096)), u32.const(4096), len);
       const st8 = f.memory.kgShake.as8();
       const io = f.memory.ioBuf;
       const pos0 = f.memory.kRatePos[0].get();
       const [, posEnd] = whileLoop(
         f,
         [u32.const(0), pos0],
-        (i) => u32.lt(i, len),
+        (i) => u32.lt(i, safeLen),
         (i, p) => {
           st8[p].set(u32.xor(st8[p].get(), u32.from('u8', io[i].get())[0]));
           const pNext = u32.add(p, u32.const(1));

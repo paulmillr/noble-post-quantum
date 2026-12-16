@@ -5,15 +5,12 @@
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
 import { shake256 } from '@awasm/noble';
-import {
-  abytes,
-  bytesToHex,
-  hexToBytes,
-  randomBytes,
-  type TypedArray,
-} from '@noble/hashes/utils.js';
+import { bytesToHex, hexToBytes, isLE, randomBytes, type TypedArray } from '@noble/hashes/utils.js';
 import falconWasm from './targets/wasm/falcon.ts';
 import {
+  _u8ByteLength,
+  _u8Subarray,
+  abytes,
   baswap64If,
   type BytesCoderLen,
   checkOptKeys,
@@ -188,8 +185,14 @@ type FalconWasmInst = ReturnType<typeof falconWasm> & {
   hmBuf: Uint16Array;
   pkOut: Uint16Array;
   fPool: Float64Array;
+  iPolysView?: DataView;
+  s2OutView?: DataView;
+  hmBufView?: DataView;
+  pkOutView?: DataView;
+  fPoolView?: DataView;
 };
 let _falconWasm: FalconWasmInst | undefined;
+let _falconBusy = false;
 function getFalconWasm(): FalconWasmInst {
   if (_falconWasm !== undefined) return _falconWasm;
   const w = falconWasm();
@@ -207,9 +210,57 @@ function getFalconWasm(): FalconWasmInst {
     hmBuf: new Uint16Array(buf, seg.hmBuf.byteOffset, 1024),
     pkOut: new Uint16Array(buf, seg.pkOut.byteOffset, 1024),
     fPool: new Float64Array(buf, seg.fPool.byteOffset, 32768),
+    iPolysView: isLE ? undefined : new DataView(buf, seg.iPolys.byteOffset, 8 * 1024 * 4),
+    s2OutView: isLE ? undefined : new DataView(buf, seg.s2Out.byteOffset, 1024 * 2),
+    hmBufView: isLE ? undefined : new DataView(buf, seg.hmBuf.byteOffset, 1024 * 2),
+    pkOutView: isLE ? undefined : new DataView(buf, seg.pkOut.byteOffset, 1024 * 2),
+    fPoolView: isLE ? undefined : new DataView(buf, seg.fPool.byteOffset, 32768 * 8),
   });
   return (_falconWasm = inst);
 }
+function withFalconWasm<T>(fn: (w: FalconWasmInst) => T): T {
+  if (_falconBusy) throw new Error('reentrant WASM call');
+  _falconBusy = true;
+  let w: FalconWasmInst | undefined;
+  try {
+    w = getFalconWasm();
+    return fn(w);
+  } finally {
+    if (w !== undefined) w.wipe();
+    _falconBusy = false;
+  }
+}
+
+const readIPoly = (w: FalconWasmInst, idx: number): number =>
+  isLE ? w.iPolys[idx] : w.iPolysView!.getInt32(idx << 2, true);
+const writeIPoly = (w: FalconWasmInst, idx: number, val: number): void => {
+  if (isLE) w.iPolys[idx] = val;
+  else w.iPolysView!.setInt32(idx << 2, val, true);
+};
+const readFPool = (w: FalconWasmInst, idx: number): number =>
+  isLE ? w.fPool[idx] : w.fPoolView!.getFloat64(idx << 3, true);
+const writeFPool = (w: FalconWasmInst, idx: number, val: number): void => {
+  if (isLE) w.fPool[idx] = val;
+  else w.fPoolView!.setFloat64(idx << 3, val, true);
+};
+const writeS2 = (w: FalconWasmInst, src: Int16Array): void => {
+  if (isLE) w.s2Out.set(src, 0);
+  else for (let i = 0; i < src.length; i++) w.s2OutView!.setInt16(i << 1, src[i], true);
+};
+const readS2 = (w: FalconWasmInst, n: number): Int16Array<ArrayBuffer> => {
+  if (isLE) return w.s2Out.slice(0, n) as Int16Array<ArrayBuffer>;
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) out[i] = w.s2OutView!.getInt16(i << 1, true);
+  return out;
+};
+const writeHm = (w: FalconWasmInst, src: Uint16Array): void => {
+  if (isLE) w.hmBuf.set(src, 0);
+  else for (let i = 0; i < src.length; i++) w.hmBufView!.setUint16(i << 1, src[i], true);
+};
+const readPkInto = (w: FalconWasmInst, dst: Uint16Array, n: number): void => {
+  if (isLE) dst.set(w.pkOut.subarray(0, n));
+  else for (let i = 0; i < n; i++) dst[i] = w.pkOutView!.getUint16(i << 1, true);
+};
 
 const FP_T0F = 4096;
 const FP_T1F = 5120;
@@ -218,12 +269,13 @@ const FP_Z1 = 7168;
 
 function wasmAbsorbBytes(w: FalconWasmInst, data: Uint8Array, kg = false): void {
   const io = w.ioBuf;
-  for (let off = 0; off < data.length; off += 4096) {
-    const end = Math.min(off + 4096, data.length);
-    const chunk = data.subarray(off, end);
+  const len = _u8ByteLength(data);
+  for (let off = 0; off < len; off += 4096) {
+    const end = Math.min(off + 4096, len);
+    const chunk = _u8Subarray(data, off, end);
     io.set(chunk, 0);
-    if (kg) w.kgShakeAbsorb(chunk.length);
-    else w.shakeAbsorb(chunk.length);
+    if (kg) w.kgShakeAbsorb(end - off);
+    else w.shakeAbsorb(end - off);
   }
 }
 
@@ -1250,13 +1302,12 @@ function wasmNtt26LoadBig(
   n: number,
   primeIdx: number
 ): void {
-  const ip = w.iPolys;
   const off = slot << 10;
   const p = primeIdx === 0 ? NTRU_P0 : NTRU_P1;
   for (let i = 0; i < n; i++) {
     let v = Number(src[i]) % p;
     if (v < 0) v += p;
-    ip[off + i] = v;
+    writeIPoly(w, off + i, v);
   }
   w.ntt26Load(slot, n, primeIdx);
 }
@@ -1281,13 +1332,12 @@ function mulNegacyclicBig(n: number, logn: number, b: BPoly, c: BPoly, same = fa
     const bound = n * Number(maxB) * Number(maxC);
     if (bound < NTRU_P01_HALF) {
       const w = getFalconWasm();
-      const ip = w.iPolys;
       wasmNtt26LoadBig(w, 0, b, n, 0);
       if (!same) wasmNtt26LoadBig(w, 1, c, n, 0);
       const out: BPoly = new Array(n);
       if (bound < NTRU_P0_HALF) {
         w.ntt26MulInv(0, 0, same ? 0 : 1, logn, 0, 1);
-        for (let i = 0; i < n; i++) out[i] = BigInt(ip[i]);
+        for (let i = 0; i < n; i++) out[i] = BigInt(readIPoly(w, i));
         return out;
       }
       w.ntt26MulInv(0, 0, same ? 0 : 1, logn, 0, 0);
@@ -1295,8 +1345,7 @@ function mulNegacyclicBig(n: number, logn: number, b: BPoly, c: BPoly, same = fa
       if (!same) wasmNtt26LoadBig(w, 2, c, n, 1);
       w.ntt26MulInv(1, 1, same ? 1 : 2, logn, 1, 0);
       w.ntt26CRT(0, 1, FP_Z0, n);
-      const fp = w.fPool;
-      for (let i = 0; i < n; i++) out[i] = BigInt(fp[FP_Z0 + i]);
+      for (let i = 0; i < n; i++) out[i] = BigInt(readFPool(w, FP_Z0 + i));
       return out;
     }
   }
@@ -1476,11 +1525,9 @@ function genFalcon(opts: FalconOpts): Falcon {
       const fgMinBits = BITLENGTH[depth].avg - 6 * BITLENGTH[depth].std;
       let scaleK = BigInt(Math.round(31 * llen - fgMinBits));
       const w = getFalconWasm();
-      const fp = w.fPool;
-      const ip = w.iPolys;
       for (let i = 0; i < n; i++) {
-        fp[FP_T0F + i] = Number(f[i] >> scalefg);
-        fp[FP_T1F + i] = Number(g[i] >> scalefg);
+        writeFPool(w, FP_T0F + i, Number(f[i] >> scalefg));
+        writeFPool(w, FP_T1F + i, Number(g[i] >> scalefg));
       }
       w.reduceInit(logn);
 
@@ -1503,45 +1550,48 @@ function genFalcon(opts: FalconOpts): Falcon {
         gPack = packBalancedBig(g, kronW);
       }
 
-      const kNumView = ip.subarray(3072, 3072 + n);
+      const kNumView = isLE ? w.iPolys.subarray(3072, 3072 + n) : new Int32Array(n);
       while (true) {
         let scaleFG = _31n * (FGlen - _10n);
         for (let i = 0; i < n; i++) {
-          fp[FP_Z0 + i] = Number(F[i] >> scaleFG);
-          fp[FP_Z1 + i] = Number(G[i] >> scaleFG);
+          writeFPool(w, FP_Z0 + i, Number(F[i] >> scaleFG));
+          writeFPool(w, FP_Z1 + i, Number(G[i] >> scaleFG));
         }
         const pdc = 2 ** Number(scaleFG - scalefg - scaleK);
         const maxK = w.reduceStep(logn, pdc);
         if (maxK < 0) return false;
         if (maxK > 0) {
+          if (!isLE) {
+            for (let i = 0; i < n; i++) kNumView[i] = readIPoly(w, 3072 + i);
+          }
           if (n <= 8) {
             this.subMulSchool(n, F, f, kNumView, scaleK);
             this.subMulSchool(n, G, g, kNumView, scaleK);
           } else if (useNTT && n * maxFGNum * maxK < NTRU_P01_HALF) {
             const onePrime = n * maxFGNum * maxK < NTRU_P0_HALF;
-            for (let i = 0; i < n; i++) ip[i] = kNumView[i];
+            for (let i = 0; i < n; i++) writeIPoly(w, i, kNumView[i]);
             w.ntt26Load(0, n, 0);
             if (onePrime) {
               w.ntt26MulInv(1, 0, 4, logn, 0, 1);
-              for (let i = 0; i < n; i++) F[i] -= BigInt(ip[1024 + i]) << scaleK;
+              for (let i = 0; i < n; i++) F[i] -= BigInt(readIPoly(w, 1024 + i)) << scaleK;
               w.ntt26MulInv(1, 0, 5, logn, 0, 1);
-              for (let i = 0; i < n; i++) G[i] -= BigInt(ip[1024 + i]) << scaleK;
+              for (let i = 0; i < n; i++) G[i] -= BigInt(readIPoly(w, 1024 + i)) << scaleK;
             } else {
               if (!loadedP1) {
                 wasmNtt26LoadBig(w, 6, f, n, 1);
                 wasmNtt26LoadBig(w, 7, g, n, 1);
                 loadedP1 = true;
               }
-              for (let i = 0; i < n; i++) ip[2048 + i] = kNumView[i];
+              for (let i = 0; i < n; i++) writeIPoly(w, 2048 + i, kNumView[i]);
               w.ntt26Load(2, n, 1);
               w.ntt26MulInv(1, 0, 4, logn, 0, 0);
               w.ntt26MulInv(3, 2, 6, logn, 1, 0);
               w.ntt26CRT(1, 3, FP_Z0, n);
-              for (let i = 0; i < n; i++) F[i] -= BigInt(fp[FP_Z0 + i]) << scaleK;
+              for (let i = 0; i < n; i++) F[i] -= BigInt(readFPool(w, FP_Z0 + i)) << scaleK;
               w.ntt26MulInv(1, 0, 5, logn, 0, 0);
               w.ntt26MulInv(3, 2, 7, logn, 1, 0);
               w.ntt26CRT(1, 3, FP_Z0, n);
-              for (let i = 0; i < n; i++) G[i] -= BigInt(fp[FP_Z0 + i]) << scaleK;
+              for (let i = 0; i < n; i++) G[i] -= BigInt(readFPool(w, FP_Z0 + i)) << scaleK;
             }
           } else {
             if (kronW === 0) {
@@ -1597,7 +1647,7 @@ function genFalcon(opts: FalconOpts): Falcon {
       //         ▷ (F, G) is reduced with respect to (f, g)
       return this.reduce(logn, f, g, F, G, logn_top);
     }
-    private solve(f: SPoly, g: SPoly) {
+    private solve(f: SPoly, g: SPoly): [SPoly, SPoly] | false {
       const n = 1 << logn;
       const bf = Array.from(f).map(BigInt);
       const bg = Array.from(g).map(BigInt);
@@ -1609,15 +1659,17 @@ function genFalcon(opts: FalconOpts): Falcon {
       for (let i = 0; i < n; i++) {
         const x = bF[i];
         const y = bG[i];
-        if (x < -127 || x > +127 || y < -127 || y > +127) return false;
+        if (x < -127 || x > +127 || y < -127 || y > +127) {
+          cleanBytes(F, G);
+          return false;
+        }
         F[i] = Number(x);
         G[i] = Number(y);
       }
       return [F, G];
     }
     generate(): [SPoly, SPoly, SPoly, SPoly, IPoly] {
-      const w = getFalconWasm();
-      try {
+      return withFalconWasm((w) => {
         w.kgShakeInit();
         wasmAbsorbBytes(w, this.seed, true);
         w.kgShakeFinalize();
@@ -1631,15 +1683,22 @@ function genFalcon(opts: FalconOpts): Falcon {
           const pub = new Uint16Array(N);
           f.set(w.sPolys.subarray(0, N));
           g.set(w.sPolys.subarray(1024, 1024 + N));
-          pub.set(w.pkOut.subarray(0, N));
-          const solved = this.solve(f, g);
-          if (solved === false) continue;
+          readPkInto(w, pub, N);
+          let solved: [SPoly, SPoly] | false;
+          try {
+            solved = this.solve(f, g);
+          } catch (e) {
+            cleanBytes(f, g);
+            throw e;
+          }
+          if (solved === false) {
+            cleanBytes(f, g);
+            continue;
+          }
           return [f, g, solved[0], solved[1], pub]; // f g F G h
         }
         throw new Error("can't generate key");
-      } finally {
-        w.wipe();
-      }
+      });
     }
   }
   const modqBytesLen = 14 * (N / 8);
@@ -1834,32 +1893,28 @@ function genFalcon(opts: FalconOpts): Falcon {
     throw new Error('Falcon signing retry limit exceeded');
   };
 
-  // Shared WASM signing core: expects hm already loaded in w.hmBuf (or passed in).
-  const signWasm = (
-    sk: Uint8Array,
+  // Shared WASM signing core (caller holds withFalconWasm lock): expects hm already loaded in w.hmBuf (or passed in).
+  const signWasmUnlocked = (
+    w: FalconWasmInst,
+    f: SPoly,
+    g: SPoly,
+    F: SPoly,
     hm: IPoly | null,
     seed: Uint8Array,
     maxLen: number,
     compress: boolean
   ): Uint8Array<ArrayBuffer> | Int16Array<ArrayBuffer> => {
-    const [f, g, F] = secretKeyCoder.decode(sk);
-    const w = getFalconWasm();
-    try {
-      w.sPolys.set(f, 0);
-      w.sPolys.set(g, 1024);
-      w.sPolys.set(F, 2048);
-      if (hm !== null) w.hmBuf.set(hm, 0);
-      w.shakeInit();
-      wasmAbsorbBytes(w, seed);
-      w.shakeFinalize();
-      const res = w.signPoint(logn, maxLen, compress ? 1 : 0);
-      if (res < 0) throwSignErr(res);
-      if (compress) return w.ioBuf.slice(0, res);
-      return w.s2Out.slice(0, N);
-    } finally {
-      w.wipe();
-      cleanBytes(f, g, F);
-    }
+    w.sPolys.set(f, 0);
+    w.sPolys.set(g, 1024);
+    w.sPolys.set(F, 2048);
+    if (hm !== null) writeHm(w, hm);
+    w.shakeInit();
+    wasmAbsorbBytes(w, seed);
+    w.shakeFinalize();
+    const res = w.signPoint(logn, maxLen, compress ? 1 : 0);
+    if (res < 0) throwSignErr(res);
+    if (compress) return w.ioBuf.slice(0, res);
+    return readS2(w, N);
   };
 
   const signRaw = (
@@ -1870,48 +1925,73 @@ function genFalcon(opts: FalconOpts): Falcon {
   ): SignatureRaw => {
     abytes(msg, undefined, 'msg');
     abytes(sk, secretKeyCoder.bytesLen, 'secretKey');
-    // One snapshot of the key for both the coins and the basis: a key changing mid-call
-    // (e.g. a SharedArrayBuffer) must not mix seeds and bases from different keys.
+    // One snapshot of key and message for both coins and signing: inputs changing mid-call
+    // (e.g. a SharedArrayBuffer) must not mix seeds, messages, and bases.
     const ownedSk = copyBytes(sk);
+    const ownedMsg = copyBytes(msg);
     try {
       // The provider runs after the msg/secretKey checks above and returns the public 40-byte
       // nonce r and the sampler seed, in that order.
-      const { nonce, seed } = coins(ownedSk, msg);
-      const w = getFalconWasm();
+      const { nonce, seed } = coins(ownedSk, ownedMsg);
+      const ownedNonce = copyBytes(nonce);
+      const ownedSeed = copyBytes(seed);
       try {
-        // Compute c <- HashToPoint(r || m, q, n) directly into w.hmBuf
-        w.nonce.set(nonce, 0);
-        w.shakeInit();
-        w.shakeAbsorbNonce();
-        wasmAbsorbBytes(w, msg);
-        w.shakeFinalize();
-        w.hashToPointFromShake(logn);
-        const s2 = signWasm(ownedSk, null, seed, maxLen, true) as Uint8Array<ArrayBuffer>;
-        return { s2, nonce, msg };
+        const [f, g, F] = secretKeyCoder.decode(ownedSk);
+        try {
+          const s2 = withFalconWasm((w) => {
+            // Compute c <- HashToPoint(r || m, q, n) directly into w.hmBuf
+            w.nonce.set(ownedNonce, 0);
+            w.shakeInit();
+            w.shakeAbsorbNonce();
+            wasmAbsorbBytes(w, ownedMsg);
+            w.shakeFinalize();
+            w.hashToPointFromShake(logn);
+            return signWasmUnlocked(
+              w,
+              f,
+              g,
+              F,
+              null,
+              ownedSeed,
+              maxLen,
+              true
+            ) as Uint8Array<ArrayBuffer>;
+          });
+          return { s2, nonce: ownedNonce, msg: ownedMsg };
+        } finally {
+          cleanBytes(f, g, F);
+        }
       } finally {
+        cleanBytes(ownedSeed);
         cleanBytes(seed);
       }
+    } catch (e) {
+      cleanBytes(ownedMsg);
+      throw e;
     } finally {
       cleanBytes(ownedSk);
     }
   };
 
   const verifyRaw = (pk: Uint8Array, s2: Int16Array, nonce: Uint8Array, msg: Uint8Array) => {
-    const w = getFalconWasm();
-    w.s2Out.set(s2, 0);
-    w.nonce.set(nonce, 0);
-    if (pk.length + msg.length <= 4096) {
+    const pkLen = _u8ByteLength(pk);
+    const msgLen = _u8ByteLength(msg);
+    return withFalconWasm((w) => {
+      writeS2(w, s2);
+      w.nonce.set(nonce, 0);
+      if (pkLen + msgLen <= 4096) {
+        w.ioBuf.set(pk, 0);
+        w.ioBuf.set(msg, pkLen);
+        return w.verifyFast(logn, pkLen, msgLen) === 1;
+      }
+      w.shakeInit();
+      w.shakeAbsorbNonce();
+      wasmAbsorbBytes(w, msg);
+      w.shakeFinalize();
+      w.hashToPointFromShake(logn);
       w.ioBuf.set(pk, 0);
-      w.ioBuf.set(msg, pk.length);
-      return w.verifyFast(logn, pk.length, msg.length) === 1;
-    }
-    w.shakeInit();
-    w.shakeAbsorbNonce();
-    wasmAbsorbBytes(w, msg);
-    w.shakeFinalize();
-    w.hashToPointFromShake(logn);
-    w.ioBuf.set(pk, 0);
-    return w.verifyPoint(logn) === 1;
+      return w.verifyPoint(logn) === 1;
+    });
   };
 
   const info = Object.freeze({ type: 'falcon' });
@@ -2001,10 +2081,13 @@ function genFalcon(opts: FalconOpts): Falcon {
   // No seed-length check: third-party vectors seed keygen with SHAKE256 over arbitrary bytes.
   const keygenRaw = (seed: Uint8Array) => {
     const [f, g, F, _G, pub] = new NTRU(logn, seed).generate();
-    const sk = secretKeyCoder.encode([f, g, F]);
-    const pk = publicKeyCoder.encode(pub);
-    cleanBytes(f, g, F, _G);
-    return { publicKey: pk, secretKey: sk };
+    try {
+      const sk = secretKeyCoder.encode([f, g, F]);
+      const pk = publicKeyCoder.encode(pub);
+      return { publicKey: pk, secretKey: sk };
+    } finally {
+      cleanBytes(f, g, F, _G);
+    }
   };
   const tests = Object.freeze({
     publicKeyCoder: Object.freeze(publicKeyCoder),
@@ -2022,23 +2105,25 @@ function genFalcon(opts: FalconOpts): Falcon {
     seed?: Uint8Array
   ): { publicKey: Uint8Array<ArrayBuffer>; secretKey: Uint8Array<ArrayBuffer> } => {
     const randSeed = seed === undefined;
-    if (randSeed) seed = randomBytes(48);
-    abytes(seed!, 48, 'seed');
-    const res = keygenRaw(seed!);
-    if (randSeed) cleanBytes(seed!);
-    return res;
+    const s = randSeed ? randomBytes(48) : seed;
+    try {
+      abytes(s, 48, 'seed');
+      return keygenRaw(s);
+    } finally {
+      if (randSeed) cleanBytes(s);
+    }
   };
   const getPublicKey = (sk: Uint8Array): Uint8Array<ArrayBuffer> => {
     abytes(sk, secretKeyCoder.bytesLen, 'secretKey');
     const [f, g, F] = secretKeyCoder.decode(sk);
-    const w = getFalconWasm();
     try {
-      w.sPolys.set(f, 0);
-      w.sPolys.set(g, 1024);
-      if (w.getPublicKey(logn) !== 0) throw new RangeError('invalid secretKey: non-invertible f');
-      return w.ioBuf.slice(0, publicKeyCoder.bytesLen);
+      return withFalconWasm((w) => {
+        w.sPolys.set(f, 0);
+        w.sPolys.set(g, 1024);
+        if (w.getPublicKey(logn) !== 0) throw new RangeError('invalid secretKey: non-invertible f');
+        return w.ioBuf.slice(0, publicKeyCoder.bytesLen);
+      });
     } finally {
-      w.wipe();
       cleanBytes(f, g, F);
     }
   };
@@ -2047,8 +2132,12 @@ function genFalcon(opts: FalconOpts): Falcon {
     sk: Uint8Array,
     sigOpts: FalconSigOpts = {}
   ): Uint8Array<ArrayBuffer> => {
-    const { s2, nonce } = signRaw(sk, msg, opts.maxS2Len, getCoins(sigOpts));
-    return detachedCoder.encode({ nonce, s2 });
+    const { s2, nonce, msg: ownedMsg } = signRaw(sk, msg, opts.maxS2Len, getCoins(sigOpts));
+    try {
+      return detachedCoder.encode({ nonce, s2 });
+    } finally {
+      cleanBytes(ownedMsg);
+    }
   };
   /** Verify one detached Falcon signature.
    * Returns `false` for malformed detached signature encodings, non-canonical detached signatures
@@ -2077,8 +2166,12 @@ function genFalcon(opts: FalconOpts): Falcon {
     keygen,
     getPublicKey,
     seal(msg: Uint8Array, sk: Uint8Array, sigOpts: FalconSigOpts = {}) {
-      const { s2, nonce } = signRaw(sk, msg, opts.maxS2Len, getCoins(sigOpts));
-      return SignatureCoder.encode({ msg, nonce, s2 });
+      const { s2, nonce, msg: ownedMsg } = signRaw(sk, msg, opts.maxS2Len, getCoins(sigOpts));
+      try {
+        return SignatureCoder.encode({ msg: ownedMsg, nonce, s2 });
+      } finally {
+        cleanBytes(ownedMsg);
+      }
     },
     open(sig: Uint8Array, pk: Uint8Array, verOpts: VerOpts = {}) {
       checkVerOpts(verOpts);
@@ -2182,7 +2275,20 @@ function genFalcon(opts: FalconOpts): Falcon {
           : internalOpts.random!(48);
         try {
           abytes(seed, 48, 'seed');
-          return signWasm(ownedSk, hm, seed, 0, false) as Int16Array<ArrayBuffer>;
+          const ownedSeed = copyBytes(seed);
+          try {
+            const [f, g, F] = secretKeyCoder.decode(ownedSk);
+            try {
+              return withFalconWasm(
+                (w) =>
+                  signWasmUnlocked(w, f, g, F, hm, ownedSeed, 0, false) as Int16Array<ArrayBuffer>
+              );
+            } finally {
+              cleanBytes(f, g, F);
+            }
+          } finally {
+            cleanBytes(ownedSeed);
+          }
         } finally {
           if (ownSeed) cleanBytes(seed);
         }
@@ -2199,11 +2305,12 @@ function genFalcon(opts: FalconOpts): Falcon {
       // Public verify only gets decoded s2 (|s2[i]| <= 2047), but here the caller gives any s2.
       // A coefficient of q or more, in absolute value, is never part of a short s2.
       for (let i = 0; i < N; i++) if (ownedS2[i] >= Q || ownedS2[i] <= -Q) return false;
-      const w = getFalconWasm();
-      w.ioBuf.set(ownedPk, 0);
-      w.s2Out.set(ownedS2, 0);
-      w.hmBuf.set(hm, 0);
-      return w.verifyPoint(logn) === 1;
+      return withFalconWasm((w) => {
+        w.ioBuf.set(ownedPk, 0);
+        writeS2(w, ownedS2);
+        writeHm(w, hm);
+        return w.verifyPoint(logn) === 1;
+      });
     },
   });
   const res = {

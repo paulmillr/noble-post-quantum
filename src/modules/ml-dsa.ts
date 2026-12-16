@@ -94,8 +94,15 @@ const TABLES = (() => {
   const fMont2 = cmodQ(Number((BigInt(F) * BigInt(R2_MOD_Q)) % BigInt(Q)));
   const z1fMont2 = cmodQ(Number((BigInt(z1Raw) * BigInt(F) * BigInt(R2_MOD_Q)) % BigInt(Q)));
 
-  const rcBytes = new Uint8Array(new BigUint64Array(KECCAK_RC).buffer);
-  const toBytes = (a: Int32Array) => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+  const rcBytes = new Uint8Array(KECCAK_RC.length * 8);
+  const rcView = new DataView(rcBytes.buffer);
+  for (let i = 0; i < KECCAK_RC.length; i++) rcView.setBigUint64(i * 8, KECCAK_RC[i], true);
+  const toBytes = (a: Int32Array): Uint8Array => {
+    const out = new Uint8Array(a.length * 4);
+    const dv = new DataView(out.buffer);
+    for (let i = 0; i < a.length; i++) dv.setInt32(i * 4, a[i], true);
+    return out;
+  };
 
   return {
     rcBytes,
@@ -557,8 +564,8 @@ export function genMlDsa() {
       const { u32, u64, u64x2 } = f.types;
       const st = f.memory.kState2;
       for (let i = 0; i < 8; i++) st[i].set(u64x2.splat(f.memory.rhoPrime[i].get()));
-      const w8a = u64.fromN('u32', u32.or(n0, u32.const(0x1f0000)));
-      const w8b = u64.fromN('u32', u32.or(n1, u32.const(0x1f0000)));
+      const w8a = u64.fromN('u32', u32.or(u32.and(n0, u32.const(0xffff)), u32.const(0x1f0000)));
+      const w8b = u64.fromN('u32', u32.or(u32.and(n1, u32.const(0xffff)), u32.const(0x1f0000)));
       st[8].set(u64x2.fromN('u64', [w8a, w8b]));
       const Z2 = u64x2.const(BigInt(0));
       for (let i = 9; i < 25; i++) st[i].set(i === 16 ? u64x2.const(PAD_HI_64) : Z2);
@@ -588,7 +595,7 @@ export function genMlDsa() {
       const { u32, u64 } = f.types;
       const st = f.memory.kState1;
       for (let i = 0; i < 8; i++) st[i].set(f.memory.rhoPrime[i].get());
-      st[8].set(u64.fromN('u32', u32.or(n0, u32.const(0x1f0000))));
+      st[8].set(u64.fromN('u32', u32.or(u32.and(n0, u32.const(0xffff)), u32.const(0x1f0000))));
       for (let i = 9; i < 25; i++) st[i].set(u64.const(i === 16 ? PAD_HI_64 : BigInt(0)));
       f.doWhile(
         [u32.const(0)],
@@ -683,8 +690,8 @@ export function genMlDsa() {
         const { u32, u64, u64x2 } = f.types;
         const st = f.memory.kState2;
         for (let i = 0; i < 8; i++) st[i].set(u64x2.splat(f.memory.rhoPrime[i].get()));
-        const w8a = u64.fromN('u32', u32.or(k0, u32.const(0x1f0000)));
-        const w8b = u64.fromN('u32', u32.or(k1, u32.const(0x1f0000)));
+        const w8a = u64.fromN('u32', u32.or(u32.and(k0, u32.const(0xffff)), u32.const(0x1f0000)));
+        const w8b = u64.fromN('u32', u32.or(u32.and(k1, u32.const(0xffff)), u32.const(0x1f0000)));
         st[8].set(u64x2.fromN('u64', [w8a, w8b]));
         const Z2 = u64x2.const(BigInt(0));
         for (let i = 9; i < 25; i++) st[i].set(i === 16 ? u64x2.const(PAD_HI_64) : Z2);
@@ -710,7 +717,7 @@ export function genMlDsa() {
       const { u32, u64 } = f.types;
       const st = f.memory.kState1;
       for (let i = 0; i < 8; i++) st[i].set(f.memory.rhoPrime[i].get());
-      st[8].set(u64.fromN('u32', u32.or(k0, u32.const(0x1f0000))));
+      st[8].set(u64.fromN('u32', u32.or(u32.and(k0, u32.const(0xffff)), u32.const(0x1f0000))));
       for (let i = 9; i < 25; i++) st[i].set(u64.const(i === 16 ? PAD_HI_64 : BigInt(0)));
       f.doN([], u32.const(5), (blk) => {
         f.functions._keccakF1.call();
@@ -1779,9 +1786,9 @@ export function genMlDsa() {
             const gamma2I = i32.fromN('u32', gamma2);
             const negGamma2I = i32.neg(gamma2I);
 
-            f.doWhile(
+            const [, doneFinal] = f.doWhile(
               [u32.const(0), u32.const(0)],
-              (_kappa, done) => u32.eqz(done),
+              (kappa, done) => u32.and(u32.eqz(done), u32.le(u32.add(kappa, L), u32.const(65536))),
               (kappa, _done) => {
                 // ExpandMask(rhoPrime, kappa..kappa+L-1) -> POLY_Y[0..L-1]
                 f.doN([], lPairs, (p) => {
@@ -1969,28 +1976,35 @@ export function genMlDsa() {
               }
             );
 
-            // Pack signature: cTilde || packZ(zOut[0..L-1]) || hintBuf[0..omega+K]
-            const sig8 = f.memory.sig.as8();
-            const cTilde8 = f.memory.cTilde.as8();
-            f.doN([], cTildeLen, (i) => {
-              sig8[i].set(cTilde8[i].get());
-              return [];
-            });
-            f.doN([], L, (i) => {
-              f.functions._packZ.call(
-                u32.add(cTildeLen, u32.mul(i, zPolyBytes)),
-                u32.add(u32.const(POLY_Z), i),
-                gamma1
-              );
-              return [];
-            });
-            const hintOff = u32.add(cTildeLen, u32.mul(L, zPolyBytes));
-            const hBuf = f.memory.hintBuf.as8();
-            f.doN([], u32.add(omega, K), (i) => {
-              sig8[u32.add(hintOff, i)].set(hBuf[i].get());
-              return [];
-            });
-            return [u32.const(0)];
+            return f.ifElse(
+              u32.eqz(doneFinal),
+              [u32.const(0)],
+              () => [u32.const(2)],
+              () => {
+                // Pack signature: cTilde || packZ(zOut[0..L-1]) || hintBuf[0..omega+K]
+                const sig8 = f.memory.sig.as8();
+                const cTilde8 = f.memory.cTilde.as8();
+                f.doN([], cTildeLen, (i) => {
+                  sig8[i].set(cTilde8[i].get());
+                  return [];
+                });
+                f.doN([], L, (i) => {
+                  f.functions._packZ.call(
+                    u32.add(cTildeLen, u32.mul(i, zPolyBytes)),
+                    u32.add(u32.const(POLY_Z), i),
+                    gamma1
+                  );
+                  return [];
+                });
+                const hintOff = u32.add(cTildeLen, u32.mul(L, zPolyBytes));
+                const hBuf = f.memory.hintBuf.as8();
+                f.doN([], u32.add(omega, K), (i) => {
+                  sig8[u32.add(hintOff, i)].set(hBuf[i].get());
+                  return [];
+                });
+                return [u32.const(0)];
+              }
+            );
           }
         );
         return ret;

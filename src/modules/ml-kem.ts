@@ -93,8 +93,15 @@ const TABLES = (() => {
   }
 
   const z1fMont = cmodQ(z1 * F * 65536);
-  const rcBytes = new Uint8Array(new BigUint64Array(KECCAK_RC).buffer);
-  const toBytes = (a: Int16Array) => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+  const rcBytes = new Uint8Array(KECCAK_RC.length * 8);
+  const rcView = new DataView(rcBytes.buffer);
+  for (let i = 0; i < KECCAK_RC.length; i++) rcView.setBigUint64(i * 8, KECCAK_RC[i], true);
+  const toBytes = (a: Int16Array): Uint8Array => {
+    const out = new Uint8Array(a.length * 2);
+    const dv = new DataView(out.buffer);
+    for (let i = 0; i < a.length; i++) dv.setInt16(i * 2, a[i], true);
+    return out;
+  };
 
   return {
     rcBytes,

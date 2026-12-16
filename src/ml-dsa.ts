@@ -12,6 +12,7 @@ import { shake256 } from '@awasm/noble';
 import { abool } from '@noble/hashes/utils.js';
 import mlDsaWasm from './targets/wasm/ml-dsa.ts';
 import {
+  _u8ByteLength,
   abytes,
   type CHash,
   checkHash,
@@ -27,6 +28,20 @@ import {
   validateVerOpts,
   type VerOpts,
 } from './utils.ts';
+
+let _mlDsaBusy = false;
+function withMlDsaWasm<T>(fn: (w: ReturnType<typeof mlDsaWasm>) => T): T {
+  if (_mlDsaBusy) throw new Error('reentrant WASM call');
+  _mlDsaBusy = true;
+  let w: ReturnType<typeof mlDsaWasm> | undefined;
+  try {
+    w = mlDsaWasm();
+    return fn(w);
+  } finally {
+    if (w !== undefined) w.wipe();
+    _mlDsaBusy = false;
+  }
+}
 
 /** Internal ML-DSA options. */
 export type DSAInternalOpts = {
@@ -677,34 +692,31 @@ function getDilithium(opts_: DilithiumOpts): DSA {
     keygen: (seed?: Uint8Array) => {
       const randSeed = seed === undefined;
       const s = randSeed ? randomBytes(32) : seed;
-      const w = mlDsaWasm();
-      const seg = w.segments;
       try {
         abytes(s, 32, 'seed');
-        seg.seed.set(s, 0);
-        w.keygen(K, L, ETA);
-        return {
-          publicKey: seg.pk.slice(0, PK_LEN),
-          secretKey: seg.sk.slice(0, SK_LEN),
-        };
+        return withMlDsaWasm((w) => {
+          const seg = w.segments;
+          seg.seed.set(s, 0);
+          w.keygen(K, L, ETA);
+          return {
+            publicKey: seg.pk.slice(0, PK_LEN),
+            secretKey: seg.sk.slice(0, SK_LEN),
+          };
+        });
       } finally {
-        w.wipe();
         if (randSeed) cleanBytes(s);
       }
     },
     getPublicKey: (secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
       abytes(secretKey, SK_LEN, 'secretKey');
-      const w = mlDsaWasm();
-      const seg = w.segments;
-      try {
+      return withMlDsaWasm((w) => {
+        const seg = w.segments;
         seg.sk.set(secretKey);
         if (w.getPublicKey(K, L, ETA)) {
           throw new Error(`malformed key s1/s2 outside of ETA range [-${ETA}, ${ETA}]`);
         }
         return seg.pk.slice(0, PK_LEN);
-      } finally {
-        w.wipe();
-      }
+      });
     },
     // NOTE: random is optional.
     sign: (
@@ -724,34 +736,39 @@ function getDilithium(opts_: DilithiumOpts): DSA {
           : random === undefined
             ? randomBytes(signRandBytes)
             : (random as Uint8Array);
-      const w = mlDsaWasm();
-      const seg = w.segments;
       let computedMu: Uint8Array | undefined;
       try {
         abytes(rnd, 32, 'extraEntropy');
         abytes(secretKey, SK_LEN, 'secretKey');
-        seg.sk.set(secretKey);
-        seg.rnd.set(rnd);
-        let hasMu = 0;
-        let msgLen = 0;
-        if (externalMu) {
-          seg.mu.set(msg);
-          hasMu = 1;
-        } else if (msg.length <= MAX_INLINE_MSG) {
-          seg.msg.set(msg);
-          msgLen = msg.length;
-        } else {
-          const tr = secretKey.subarray(64, 64 + TR_BYTES);
-          computedMu = shake256.chunks([tr, msg], { dkLen: CRH_BYTES });
-          seg.mu.set(computedMu);
-          hasMu = 1;
-        }
-        if (w.sign(K, L, ETA, GAMMA1, GAMMA2, TAU, OMEGA, C_TILDE_BYTES, hasMu, msgLen)) {
-          throw new Error(`malformed key s1/s2 outside of ETA range [-${ETA}, ${ETA}]`);
-        }
-        return seg.sig.slice(0, SIG_LEN);
+        return withMlDsaWasm((w) => {
+          const seg = w.segments;
+          seg.sk.set(secretKey);
+          seg.rnd.set(rnd);
+          let hasMu = 0;
+          let msgLen = 0;
+          const mLen = _u8ByteLength(msg);
+          if (externalMu) {
+            seg.mu.set(msg);
+            hasMu = 1;
+          } else if (mLen <= MAX_INLINE_MSG) {
+            seg.msg.set(msg);
+            msgLen = mLen;
+          } else {
+            const tr = seg.sk.subarray(64, 64 + TR_BYTES);
+            computedMu = shake256.chunks([tr, msg], { dkLen: CRH_BYTES });
+            seg.mu.set(computedMu);
+            hasMu = 1;
+          }
+          const err = w.sign(K, L, ETA, GAMMA1, GAMMA2, TAU, OMEGA, C_TILDE_BYTES, hasMu, msgLen);
+          if (err === 1) {
+            throw new Error(`malformed key s1/s2 outside of ETA range [-${ETA}, ${ETA}]`);
+          }
+          if (err !== 0) {
+            throw new Error('signing failed: rejection sampling exceeded limit');
+          }
+          return seg.sig.slice(0, SIG_LEN);
+        });
       } finally {
-        w.wipe();
         if (ownRnd) cleanBytes(rnd);
         if (computedMu !== undefined) cleanBytes(computedMu);
       }
@@ -768,29 +785,27 @@ function getDilithium(opts_: DilithiumOpts): DSA {
       else abytes(msg, undefined, 'msg');
       abytes(publicKey, PK_LEN, 'publicKey');
       abytes(sig, SIG_LEN, 'signature');
-      const w = mlDsaWasm();
-      const seg = w.segments;
-      try {
+      return withMlDsaWasm((w) => {
+        const seg = w.segments;
         seg.sig.set(sig);
         seg.pk.set(publicKey);
         let hasMu = 0;
         let msgLen = 0;
+        const mLen = _u8ByteLength(msg);
         if (externalMu) {
           seg.mu.set(msg);
           hasMu = 1;
-        } else if (msg.length <= MAX_INLINE_MSG) {
+        } else if (mLen <= MAX_INLINE_MSG) {
           seg.msg.set(msg);
-          msgLen = msg.length;
+          msgLen = mLen;
         } else {
-          const tr = shake256(publicKey, { dkLen: TR_BYTES });
+          const tr = shake256(seg.pk.subarray(0, PK_LEN), { dkLen: TR_BYTES });
           const mu = shake256.chunks([tr, msg], { dkLen: CRH_BYTES });
           seg.mu.set(mu);
           hasMu = 1;
         }
         return w.verify(K, L, ETA, GAMMA1, GAMMA2, TAU, OMEGA, C_TILDE_BYTES, hasMu, msgLen) === 1;
-      } finally {
-        w.wipe();
-      }
+      });
     },
   });
   return Object.freeze({
@@ -805,12 +820,14 @@ function getDilithium(opts_: DilithiumOpts): DSA {
       const M = getMessage(msg, opts.context);
       // `context` is consumed by getMessage() above; forwarding it would make the internal
       // surface accept a key it never reads.
-      const res = internal.sign(M, secretKey, {
-        extraEntropy: opts.extraEntropy,
-        externalMu: false,
-      });
-      cleanBytes(M);
-      return res;
+      try {
+        return internal.sign(M, secretKey, {
+          extraEntropy: opts.extraEntropy,
+          externalMu: false,
+        });
+      } finally {
+        cleanBytes(M);
+      }
     },
     verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
       opts = validateVerOpts(opts);
@@ -834,12 +851,14 @@ function getDilithium(opts_: DilithiumOpts): DSA {
           opts = validateSigOpts(opts);
           const M = getMessagePrehash(rawHash, msg, opts.context);
           // As above: getMessagePrehash() consumes `context`, so it must not travel further.
-          const res = internal.sign(M, secretKey, {
-            extraEntropy: opts.extraEntropy,
-            externalMu: false,
-          });
-          cleanBytes(M);
-          return res;
+          try {
+            return internal.sign(M, secretKey, {
+              extraEntropy: opts.extraEntropy,
+              externalMu: false,
+            });
+          } finally {
+            cleanBytes(M);
+          }
         },
         verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
           opts = validateVerOpts(opts);

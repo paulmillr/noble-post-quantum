@@ -265,6 +265,7 @@ export function genSlhSha2() {
   //   nodes / nodesOut: 20,480 * 32 = 655,360 B (163,840 u32s each)
   const BUF_WORDS = 163840; // 640 KiB
   const mod = new Module('slh_sha2')
+    .mem('kInit', array('u32', {}, 1))
     .mem('k256', array('u32', {}, 64))
     .mem('k512', array('u64', {}, 80))
     .mem('mid256', array('u32', {}, 8))
@@ -283,20 +284,48 @@ export function genSlhSha2() {
     .mem('scalarIn', array('u32', { swapEndianness: true }, 68 * 8)) // 2,176 B
     .mem('scalarOut', array('u32', { swapEndianness: true }, 8)) // 32 B
 
-    // Thread-safe lazy initialization of SHA-256 & SHA-512 round constants
-    .fn('_initK', [], 'void', (f) => {
-      const { u32, u64 } = f.types;
-      const c0 = f.flags.threads
-        ? (f.memory.k256[0] as any).atomics.load()
-        : f.memory.k256[0].get();
-      f.ifElse(u32.eqz(c0), [], () => {
-        for (let i = 63; i >= 1; i--) f.memory.k256[i].set(u32.const(SHA256_K[i]));
-        for (let i = 79; i >= 0; i--) f.memory.k512[i].set(u64.const(SHA512_K[i]));
-        const k0 = u32.const(SHA256_K[0]);
-        if (f.flags.threads) (f.memory.k256[0] as any).atomics.store(k0);
-        else f.memory.k256[0].set(k0);
-      });
-    })
+    // Thread-safe 3-state atomic lazy initialization of SHA-256 & SHA-512 round constants
+    .fn(
+      '_initK',
+      [],
+      'void',
+      (f) => {
+        const { u32, u64 } = f.types;
+        if (f.flags.threads) {
+          const st = (f.memory.kInit[0] as any).atomics.load();
+          f.ifElse(u32.ne(st, u32.const(2)), [], () => {
+            const prev = (f.memory.kInit[0] as any).atomics.compareExchange(
+              u32.const(0),
+              u32.const(1)
+            );
+            f.ifElse(
+              u32.eqz(prev),
+              [],
+              () => {
+                for (let i = 0; i < 64; i++) f.memory.k256[i].set(u32.const(SHA256_K[i]));
+                for (let i = 0; i < 80; i++) f.memory.k512[i].set(u64.const(SHA512_K[i]));
+                (f.memory.kInit[0] as any).atomics.store(u32.const(2));
+              },
+              () => {
+                f.forLoop(
+                  [],
+                  () => u32.ne((f.memory.kInit[0] as any).atomics.load(), u32.const(2)),
+                  () => [],
+                  () => []
+                );
+              }
+            );
+          });
+        } else {
+          f.ifElse(u32.eqz(f.memory.kInit[0].get()), [], () => {
+            for (let i = 0; i < 64; i++) f.memory.k256[i].set(u32.const(SHA256_K[i]));
+            for (let i = 0; i < 80; i++) f.memory.k512[i].set(u64.const(SHA512_K[i]));
+            f.memory.kInit[0].set(u32.const(2));
+          });
+        }
+      },
+      { export: false }
+    )
 
     // Precompute mid256 = SHA256_compress(IV, pubSeed || 0^(64-N))
     // and (if useSha512) mid512 = SHA512_compress(IV, pubSeed || 0^(128-N))
@@ -533,12 +562,19 @@ export function genSlhSha2() {
           w4Arr.push(u32.or(hShift, u32.shr(treeIdx, 16)));
           w5HiArr.push(u32.shl(treeIdx, 16));
           const inBase = u32.shl(idx, 3); // 2 * 4 = 8 u32 words per pair
-          for (let w = 0; w < 8; w++) {
-            const wi = w === 0 ? inBase : u32.add(inBase, u32.const(w));
-            xCols[w].push(
-              u32.select(srcSel, f.memory.nodesOut[wi].get(), f.memory.nodes[wi].get())
-            );
-          }
+          const xs = f.ifElse(
+            srcSel,
+            Array.from({ length: 8 }, () => u32.const(0)),
+            () =>
+              Array.from({ length: 8 }, (_, w) =>
+                f.memory.nodesOut[w === 0 ? inBase : u32.add(inBase, u32.const(w))].get()
+              ),
+            () =>
+              Array.from({ length: 8 }, (_, w) =>
+                f.memory.nodes[w === 0 ? inBase : u32.add(inBase, u32.const(w))].get()
+              )
+          );
+          for (let w = 0; w < 8; w++) xCols[w].push(xs[w]);
         }
         const X = xCols.map((col) => packLanes(T, lanes, col));
         const W = buildBlock256(
@@ -618,36 +654,38 @@ export function genSlhSha2() {
           const w4_32 = u32.or(hShift, u32.shr(treeIdx, 16));
           const w5Hi_32 = u32.shl(treeIdx, 16);
           const inBase = u32.mul(idx, pairWords);
-          const x: Val<'u32'>[] = [];
-          for (let i = 0; i < 12; i++) {
-            const wi = i === 0 ? inBase : u32.add(inBase, u32.const(i));
-            x.push(u32.select(srcSel, f.memory.nodesOut[wi].get(), f.memory.nodes[wi].get()));
-          }
+          const x: Val<'u32'>[] = f.ifElse(
+            srcSel,
+            Array.from({ length: 12 }, () => u32.const(0)),
+            () =>
+              Array.from({ length: 12 }, (_, i) =>
+                f.memory.nodesOut[i === 0 ? inBase : u32.add(inBase, u32.const(i))].get()
+              ),
+            () =>
+              Array.from({ length: 12 }, (_, i) =>
+                f.memory.nodes[i === 0 ? inBase : u32.add(inBase, u32.const(i))].get()
+              )
+          );
           const [x12, x13, x14, x15] = f.ifElse(
             is32,
             [u32.const(0), u32.const(0), u32.const(0), u32.const(0)],
-            () => [
-              u32.select(
+            () =>
+              f.ifElse(
                 srcSel,
-                f.memory.nodesOut[u32.add(inBase, u32.const(12))].get(),
-                f.memory.nodes[u32.add(inBase, u32.const(12))].get()
-              ),
-              u32.select(
-                srcSel,
-                f.memory.nodesOut[u32.add(inBase, u32.const(13))].get(),
-                f.memory.nodes[u32.add(inBase, u32.const(13))].get()
-              ),
-              u32.select(
-                srcSel,
-                f.memory.nodesOut[u32.add(inBase, u32.const(14))].get(),
-                f.memory.nodes[u32.add(inBase, u32.const(14))].get()
-              ),
-              u32.select(
-                srcSel,
-                f.memory.nodesOut[u32.add(inBase, u32.const(15))].get(),
-                f.memory.nodes[u32.add(inBase, u32.const(15))].get()
-              ),
-            ]
+                [u32.const(0), u32.const(0), u32.const(0), u32.const(0)],
+                () => [
+                  f.memory.nodesOut[u32.add(inBase, u32.const(12))].get(),
+                  f.memory.nodesOut[u32.add(inBase, u32.const(13))].get(),
+                  f.memory.nodesOut[u32.add(inBase, u32.const(14))].get(),
+                  f.memory.nodesOut[u32.add(inBase, u32.const(15))].get(),
+                ],
+                () => [
+                  f.memory.nodes[u32.add(inBase, u32.const(12))].get(),
+                  f.memory.nodes[u32.add(inBase, u32.const(13))].get(),
+                  f.memory.nodes[u32.add(inBase, u32.const(14))].get(),
+                  f.memory.nodes[u32.add(inBase, u32.const(15))].get(),
+                ]
+              )
           );
           x.push(x12, x13, x14, x15);
           // Shift all 32-bit words right by 16 bits starting after w5Hi_32 (22 bytes of adrsC = 5.5 u32s)

@@ -1556,6 +1556,40 @@ describe('Falcon internal (external hash point)', () => {
     throws(() => falcon.falcon512.internal.verify(s2, hp.slice(1), publicKey), RangeError);
     throws(() => falcon.falcon512.internal.verify(s2, hp, publicKey.slice(1)), RangeError);
   });
+  it('Falcon-1024 verifyPoint does not overflow i32 in _nttInverseQ on large-NTT-peak inputs', () => {
+    const N = 1024;
+    // Reference negacyclic polynomial product h * s2 mod (x^N + 1, Q)
+    const mulNegacyclicQ = (h: Uint16Array, s2: Int16Array): Uint16Array => {
+      const out = new Uint16Array(N);
+      for (let k = 0; k < N; k++) {
+        let sum = 0;
+        for (let i = 0; i <= k; i++) sum += h[i] * s2[k - i];
+        for (let i = k + 1; i < N; i++) sum -= h[i] * s2[k + N - i];
+        out[k] = ((sum % Q) + Q) % Q;
+      }
+      return out;
+    };
+    const pkCoder = coders(falcon.falcon1024).publicKeyCoder;
+    // Construct h and small-norm s2 with huge forward-NTT magnitudes (up to ~125,000)
+    // and ||s2||^2 << L2BOUND_1024 (70,265,242).
+    const cases: [Uint16Array, Int16Array][] = [
+      [new Uint16Array(N).fill(Q - 1), new Int16Array(N).fill(12)],
+      [
+        Uint16Array.from({ length: N }, (_, i) => (i & 1 ? 6144 : Q - 1)),
+        Int16Array.from({ length: N }, (_, i) => (i % 4 === 0 ? 200 : -150)),
+      ],
+    ];
+    for (const [h, s2] of cases) {
+      const pk = pkCoder.encode(h);
+      const c0 = mulNegacyclicQ(h, s2);
+      // Exact c0 = h * s2 mod Q => z1 = 0, so ||z1||^2 + ||s2||^2 = ||s2||^2 << L2BOUND_1024
+      deepStrictEqual(falcon.falcon1024.internal.verify(s2, c0, pk), true);
+      // Large perturbation in c0 must fail norm check
+      const badC0 = c0.slice();
+      for (let i = 0; i < N; i++) badC0[i] = (badC0[i] + 3000) % Q;
+      deepStrictEqual(falcon.falcon1024.internal.verify(s2, badC0, pk), false);
+    }
+  });
 });
 
 // should.opts.FAST = false;

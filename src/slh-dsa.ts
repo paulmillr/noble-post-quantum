@@ -30,6 +30,7 @@
 import { type HashInstance, sha256, sha512, shake256 } from '@awasm/noble';
 import { hmac } from '@awasm/noble/hmac.js';
 import { createView } from '@awasm/noble/utils.js';
+import { isLE } from '@noble/hashes/utils.js';
 import slhSha2Wasm from './targets/wasm/slh-sha2.ts';
 import slhShakeWasm from './targets/wasm/slh-shake.ts';
 import {
@@ -49,6 +50,9 @@ import {
   type SigOpts,
   type VerOpts,
 } from './utils.ts';
+
+// Tracks active WASM singletons across contexts to prevent reentrant corruption of shared linear memory.
+const _busySlhWasm = new WeakSet<object>();
 
 // Keys the internal SLH-DSA surface accepts. `context` is deliberately absent: the public
 // wrappers consume it when they format M' and must not forward it, because a key that is
@@ -740,21 +744,27 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       const ownSeed = seed === undefined;
       if (!ownSeed) abytes(seed, SEED_LEN, 'seed');
       const s = ownSeed ? randomBytes(SEED_LEN) : seed;
-      const secretSeed = s.subarray(0, N);
-      const secretPRF = s.subarray(N, 2 * N);
-      const publicSeed = s.subarray(2 * N, SEED_LEN);
-      const context = getContext(publicSeed, secretSeed, false) as FastContext;
       const topTreeAddr = new Uint8Array(ADDR_BYTES);
       const wotsAddr = new Uint8Array(ADDR_BYTES);
       const leafAddr = new Uint8Array(ADDR_BYTES);
-      const useWasm = Boolean(context.wasmMerkleSign);
-      const useBatched = !useWasm && Boolean(context.wotsFill && context.thashNFill);
-      const batch = useBatched ? createWotsBatch() : undefined;
-      const pkAddr = useWasm || useBatched ? undefined : new Uint8Array(ADDR_BYTES);
-      const wotsPk = useWasm || useBatched ? undefined : new Uint8Array(WOTS_BYTES);
-      const stack = useWasm || useBatched ? undefined : new Uint8Array(AUTH_BYTES);
-      const current = useWasm || useBatched ? undefined : new Uint8Array(2 * N);
+      let context: FastContext | undefined;
+      let batch: ReturnType<typeof createWotsBatch> | undefined;
+      let pkAddr: Uint8Array | undefined;
+      let wotsPk: Uint8Array | undefined;
+      let stack: Uint8Array | undefined;
+      let current: Uint8Array | undefined;
       try {
+        const secretSeed = s.subarray(0, N);
+        const secretPRF = s.subarray(N, 2 * N);
+        const publicSeed = s.subarray(2 * N, SEED_LEN);
+        context = getContext(publicSeed, secretSeed, false) as FastContext;
+        const useWasm = Boolean(context.wasmMerkleSign);
+        const useBatched = !useWasm && Boolean(context.wotsFill && context.thashNFill);
+        batch = useBatched ? createWotsBatch() : undefined;
+        pkAddr = useWasm || useBatched ? undefined : new Uint8Array(ADDR_BYTES);
+        wotsPk = useWasm || useBatched ? undefined : new Uint8Array(WOTS_BYTES);
+        stack = useWasm || useBatched ? undefined : new Uint8Array(AUTH_BYTES);
+        current = useWasm || useBatched ? undefined : new Uint8Array(2 * N);
         topTreeAddr[OFFSET_LAYER] = D - 1;
         wotsAddr[OFFSET_LAYER] = D - 1;
         const publicKey = new Uint8Array(PK_LEN);
@@ -805,7 +815,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
         return { publicKey, secretKey };
       } finally {
         if (batch) batch.clean();
-        context.clean();
+        if (context) context.clean();
         topTreeAddr.fill(0);
         wotsAddr.fill(0);
         leafAddr.fill(0);
@@ -831,28 +841,37 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       const ownRand = extraEntropy === undefined;
       const random: Uint8Array =
         extraEntropy === false ? pkSeed : ownRand ? randomBytes(N) : abytes(extraEntropy, N);
-      const context = getContext(pkSeed, skSeed, true) as FastContext;
-      const useWasm = Boolean(context.wasmMerkleSign && context.wasmForsSign);
-      const useBatched =
-        !useWasm && Boolean(context.wotsFill && context.forsLeavesFill && context.thashNFill);
-      const batch = useBatched ? createSignBatch() : undefined;
       const wotsAddr = new Uint8Array(ADDR_BYTES);
       const forsLeaf = new Uint8Array(ADDR_BYTES);
       const forsTreeAddr = new Uint8Array(ADDR_BYTES);
       const forsPkAddr = new Uint8Array(ADDR_BYTES);
       const treeAddr = new Uint8Array(ADDR_BYTES);
       const leafAddr = new Uint8Array(ADDR_BYTES);
-      const pkAddr = useWasm || useBatched ? undefined : new Uint8Array(ADDR_BYTES);
-      const forsRoots = useBatched ? undefined : new Uint8Array(K * N);
-      const forsStack = useWasm || useBatched ? undefined : new Uint8Array(A * N);
-      const htStack = useWasm || useBatched ? undefined : new Uint8Array(AUTH_BYTES);
-      const current = useWasm || useBatched ? undefined : new Uint8Array(2 * N);
-      const wotsPk = useWasm || useBatched ? undefined : new Uint8Array(WOTS_BYTES);
       const wotsSteps = new Uint32Array(WOTS_LEN);
       const root = new Uint8Array(N);
+      let context: FastContext | undefined;
+      let batch: ReturnType<typeof createSignBatch> | undefined;
+      let pkAddr: Uint8Array | undefined;
+      let forsRoots: Uint8Array | undefined;
+      let forsStack: Uint8Array | undefined;
+      let htStack: Uint8Array | undefined;
+      let current: Uint8Array | undefined;
+      let wotsPk: Uint8Array | undefined;
       let indices: Uint32Array | undefined;
       let R: Uint8Array | undefined;
       try {
+        abytes(msg, undefined, 'msg');
+        context = getContext(pkSeed, skSeed, true) as FastContext;
+        const useWasm = Boolean(context.wasmMerkleSign && context.wasmForsSign);
+        const useBatched =
+          !useWasm && Boolean(context.wotsFill && context.forsLeavesFill && context.thashNFill);
+        batch = useBatched ? createSignBatch() : undefined;
+        pkAddr = useWasm || useBatched ? undefined : new Uint8Array(ADDR_BYTES);
+        forsRoots = useBatched ? undefined : new Uint8Array(K * N);
+        forsStack = useWasm || useBatched ? undefined : new Uint8Array(A * N);
+        htStack = useWasm || useBatched ? undefined : new Uint8Array(AUTH_BYTES);
+        current = useWasm || useBatched ? undefined : new Uint8Array(2 * N);
+        wotsPk = useWasm || useBatched ? undefined : new Uint8Array(WOTS_BYTES);
         const SIG = new Uint8Array(SIG_LEN);
         // Generate randomizer R ← PRFmsg(SK.prf, opt_rand, M)
         R = context.PRFmsg(skPRF, random, msg);
@@ -1038,7 +1057,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
         return SIG;
       } finally {
         if (batch) batch.clean();
-        context.clean();
+        if (context) context.clean();
         if (R !== undefined) R.fill(0);
         if (ownRand) random.fill(0);
         if (indices !== undefined) indices.fill(0);
@@ -1068,9 +1087,10 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       // API misuse and throw (TypeError for non-bytes, RangeError for a wrong length); only
       // correctly-sized signatures that fail verification return false.
       abytes(sig, SIG_LEN, 'signature');
+      abytes(msg, undefined, 'msg');
       const pkSeed = publicKey.subarray(0, N);
       const pubRoot = publicKey.subarray(N, PK_LEN);
-      const context = getContext(pkSeed) as FastContext;
+      let context: FastContext | undefined;
       const wotsAddr = new Uint8Array(ADDR_BYTES);
       const forsTreeAddr = new Uint8Array(ADDR_BYTES);
       const forsPkAddr = new Uint8Array(ADDR_BYTES);
@@ -1083,6 +1103,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       const leafBuf = new Uint8Array(N);
       const root = new Uint8Array(N);
       try {
+        context = getContext(pkSeed) as FastContext;
         const random = sig.subarray(0, N);
         let { tree, leafIdx, md } = hashMessage(random, publicKey, msg, context);
         wotsAddr[OFFSET_TYPE] = AddressType.WOTS;
@@ -1188,7 +1209,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
         }
         return equalBytes(root, pubRoot);
       } finally {
-        context.clean();
+        if (context) context.clean();
       }
     },
   });
@@ -1204,9 +1225,11 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       const M = getMessage(msg, opts.context);
       // `context` is consumed by getMessage() above; forwarding it would make the internal
       // surface accept a key it never reads.
-      const res = internal.sign(M, secretKey, { extraEntropy: opts.extraEntropy });
-      cleanBytes(M);
-      return res;
+      try {
+        return internal.sign(M, secretKey, { extraEntropy: opts.extraEntropy });
+      } finally {
+        cleanBytes(M);
+      }
     },
     verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
       opts = validateVerOpts(opts);
@@ -1224,9 +1247,11 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
           opts = validateSigOpts(opts);
           const M = getMessagePrehash(rawHash, msg, opts.context);
           // As above: getMessagePrehash() consumes `context`, so it must not travel further.
-          const res = internal.sign(M, secretKey, { extraEntropy: opts.extraEntropy });
-          cleanBytes(M);
-          return res;
+          try {
+            return internal.sign(M, secretKey, { extraEntropy: opts.extraEntropy });
+          } finally {
+            cleanBytes(M);
+          }
         },
         verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
           opts = validateVerOpts(opts);
@@ -1602,13 +1627,49 @@ const genShake =
         }
         return scratch;
       };
-      const w = getWasm();
-      const seg = w.segments;
-      const wotsStepsU32 = new Uint32Array(seg.wotsSteps.buffer, seg.wotsSteps.byteOffset, 68);
-      const forsIdxsU32 = new Uint32Array(seg.forsIdxs.buffer, seg.forsIdxs.byteOffset, 36);
-      seg.pubSeed.set(pubSeed, 0);
-      if (skSeed) seg.skSeed.set(skSeed, 0);
-      w.initKey();
+      type ShakeWasm = ReturnType<SlhShakeFactory>;
+      let wInst: ShakeWasm | undefined;
+      let segInst: ShakeWasm['segments'] | undefined;
+      let wotsStepsU32: Uint32Array | undefined;
+      let wotsStepsView: DataView | undefined;
+      let forsIdxsU32: Uint32Array | undefined;
+      let forsIdxsView: DataView | undefined;
+      const ensureWasm = () => {
+        if (wInst === undefined) {
+          const w = getWasm();
+          if (_busySlhWasm.has(w)) throw new Error('reentrant WASM call');
+          _busySlhWasm.add(w);
+          try {
+            const seg = w.segments;
+            if (isLE) {
+              wotsStepsU32 = new Uint32Array(seg.wotsSteps.buffer, seg.wotsSteps.byteOffset, 68);
+              forsIdxsU32 = new Uint32Array(seg.forsIdxs.buffer, seg.forsIdxs.byteOffset, 36);
+            } else {
+              wotsStepsView = new DataView(seg.wotsSteps.buffer, seg.wotsSteps.byteOffset, 68 * 4);
+              forsIdxsView = new DataView(seg.forsIdxs.buffer, seg.forsIdxs.byteOffset, 36 * 4);
+            }
+            seg.pubSeed.set(pubSeed, 0);
+            if (skSeed) seg.skSeed.set(skSeed, 0);
+            else seg.skSeed.fill(0);
+            w.initKey();
+            wInst = w;
+            segInst = seg;
+          } catch (e) {
+            w.wipe();
+            _busySlhWasm.delete(w);
+            throw e;
+          }
+        }
+        return { w: wInst, seg: segInst! };
+      };
+      const setWotsSteps = (src: Uint32Array) => {
+        if (wotsStepsU32) wotsStepsU32.set(src, 0);
+        else for (let i = 0; i < src.length; i++) wotsStepsView!.setUint32(i * 4, src[i], true);
+      };
+      const setForsIdxs = (src: Uint32Array) => {
+        if (forsIdxsU32) forsIdxsU32.set(src, 0);
+        else for (let i = 0; i < src.length; i++) forsIdxsView!.setUint32(i * 4, src[i], true);
+      };
 
       const off1 = N + 32;
       const blk1 = new Uint8Array(off1 + N);
@@ -1749,8 +1810,9 @@ const genShake =
           rootOut,
           rootOff
         ) => {
+          const { w, seg } = ensureWasm();
           seg.baseAddr.set(wotsAddr, 0);
-          if (wotsSteps) wotsStepsU32.set(wotsSteps, 0);
+          if (wotsSteps) setWotsSteps(wotsSteps);
           w.wotsChains(0, LEAF_COUNT * WOTS_LEN, 16, WOTS_LEN, N, leafIdx);
           if (sigWotsOut && leafIdx < LEAF_COUNT) {
             sigWotsOut.set(seg.wotsSig.subarray(0, WOTS_BYTES), sigWotsOff);
@@ -1769,8 +1831,9 @@ const genShake =
           copyN(rootOut, rootOff, finalBuf, 0, N);
         },
         wasmForsSign: (forsLeafAddr, indices, sigOut, sigOff, forsRootsOut) => {
+          const { w, seg } = ensureWasm();
           seg.baseAddr.set(forsLeafAddr, 0);
-          forsIdxsU32.set(indices, 0);
+          setForsIdxs(indices);
           for (let treeBase = 0; treeBase < K; treeBase += FORS_TREES_PER_BATCH) {
             const treeCount = Math.min(FORS_TREES_PER_BATCH, K - treeBase);
             w.forsLeaves(0, treeCount * FORS_LEAF_COUNT, 16, FORS_LEAF_COUNT, treeBase, N);
@@ -1814,6 +1877,7 @@ const genShake =
           }
         },
         wasmForsVerify: (forsTreeAddr, indices, sig, sigOff, forsRootsOut) => {
+          const { w, seg } = ensureWasm();
           let off = sigOff;
           for (let i = 0; i < K; i++) {
             const idxOffset = i << A;
@@ -1835,8 +1899,9 @@ const genShake =
           }
         },
         wasmVerifyWotsLayer: (wotsAddr, wotsSteps, sig, sigOff, leafIdx, rootOut) => {
+          const { w, seg } = ensureWasm();
           seg.baseAddr.set(wotsAddr, 0);
-          wotsStepsU32.set(wotsSteps, 0);
+          setWotsSteps(wotsSteps);
           seg.wotsSig.set(sig.subarray(sigOff, sigOff + WOTS_BYTES), 0);
           w.verifyWotsChains(0, WOTS_LEN, 64, N);
           w.wotsPk(0, 1, 1, WOTS_LEN, N, leafIdx);
@@ -1849,7 +1914,16 @@ const genShake =
           rootOut.set(seg.scalarOut.subarray(0, N), 0);
         },
         clean: () => {
-          w.wipe();
+          if (wInst !== undefined) {
+            const w = wInst;
+            wInst = undefined;
+            segInst = undefined;
+            try {
+              w.wipe();
+            } finally {
+              _busySlhWasm.delete(w);
+            }
+          }
           if (scratch) scratch.clean();
           cleanBytes(blk1, blk2, prfBlk, thashOut, prfOut);
         },
@@ -1963,13 +2037,49 @@ const genSha =
         }
       };
 
-      const w = getWasm();
-      const seg = w.segments;
-      const wotsStepsU32 = new Uint32Array(seg.wotsSteps.buffer, seg.wotsSteps.byteOffset, 68);
-      const forsIdxsU32 = new Uint32Array(seg.forsIdxs.buffer, seg.forsIdxs.byteOffset, 36);
-      seg.pubSeed.set(pub_seed, 0);
-      if (sk_seed) seg.skSeed.set(sk_seed, 0);
-      w.initKey(N, useSha512);
+      type Sha2Wasm = ReturnType<SlhSha2Factory>;
+      let wInst: Sha2Wasm | undefined;
+      let segInst: Sha2Wasm['segments'] | undefined;
+      let wotsStepsU32: Uint32Array | undefined;
+      let wotsStepsView: DataView | undefined;
+      let forsIdxsU32: Uint32Array | undefined;
+      let forsIdxsView: DataView | undefined;
+      const ensureWasm = () => {
+        if (wInst === undefined) {
+          const w = getWasm();
+          if (_busySlhWasm.has(w)) throw new Error('reentrant WASM call');
+          _busySlhWasm.add(w);
+          try {
+            const seg = w.segments;
+            if (isLE) {
+              wotsStepsU32 = new Uint32Array(seg.wotsSteps.buffer, seg.wotsSteps.byteOffset, 68);
+              forsIdxsU32 = new Uint32Array(seg.forsIdxs.buffer, seg.forsIdxs.byteOffset, 36);
+            } else {
+              wotsStepsView = new DataView(seg.wotsSteps.buffer, seg.wotsSteps.byteOffset, 68 * 4);
+              forsIdxsView = new DataView(seg.forsIdxs.buffer, seg.forsIdxs.byteOffset, 36 * 4);
+            }
+            seg.pubSeed.set(pub_seed, 0);
+            if (sk_seed) seg.skSeed.set(sk_seed, 0);
+            else seg.skSeed.fill(0);
+            w.initKey(N, useSha512);
+            wInst = w;
+            segInst = seg;
+          } catch (e) {
+            w.wipe();
+            _busySlhWasm.delete(w);
+            throw e;
+          }
+        }
+        return { w: wInst, seg: segInst! };
+      };
+      const setWotsSteps = (src: Uint32Array) => {
+        if (wotsStepsU32) wotsStepsU32.set(src, 0);
+        else for (let i = 0; i < src.length; i++) wotsStepsView!.setUint32(i * 4, src[i], true);
+      };
+      const setForsIdxs = (src: Uint32Array) => {
+        if (forsIdxsU32) forsIdxsU32.set(src, 0);
+        else for (let i = 0; i < src.length; i++) forsIdxsView!.setUint32(i * 4, src[i], true);
+      };
 
       // §11.2 prefixes SHA2 PRF/F/H/T_l with `PK.seed || toByte(0, blockLen-N)`.
       const h0Prefix = new Uint8Array(h0.blockLen);
@@ -2034,13 +2144,21 @@ const genSha =
           return prfOut;
         },
         prfInto,
-        PRFmsg: (skPRF: Uint8Array, random: Uint8Array, msg: Uint8Array): Uint8Array<ArrayBuffer> =>
-          hmac
-            .create(h1, skPRF)
-            .update(random)
-            .update(msg)
-            .digest()
-            .subarray(0, N) as Uint8Array<ArrayBuffer>,
+        PRFmsg: (
+          skPRF: Uint8Array,
+          random: Uint8Array,
+          msg: Uint8Array
+        ): Uint8Array<ArrayBuffer> => {
+          const h = hmac.create(h1, skPRF);
+          try {
+            const full = h.update(random).update(msg).digest();
+            const out = full.slice(0, N);
+            cleanBytes(full);
+            return out;
+          } finally {
+            h.destroy();
+          }
+        },
         Hmsg: (R: Uint8Array, pk: Uint8Array, m: Uint8Array, outLen): Uint8Array<ArrayBuffer> => {
           const r = R.subarray(0, N);
           const digest = h1.chunks([r, pk, m]);
@@ -2156,8 +2274,9 @@ const genSha =
           rootOut,
           rootOff
         ) => {
+          const { w, seg } = ensureWasm();
           seg.baseAddr.set(wotsAddr, 0);
-          if (wotsSteps) wotsStepsU32.set(wotsSteps, 0);
+          if (wotsSteps) setWotsSteps(wotsSteps);
           w.wotsChains(0, LEAF_COUNT * WOTS_LEN, 16, WOTS_LEN, N, leafIdx);
           if (sigWotsOut && leafIdx < LEAF_COUNT) {
             sigWotsOut.set(seg.wotsSig.subarray(0, WOTS_BYTES), sigWotsOff);
@@ -2178,8 +2297,9 @@ const genSha =
           copyN(rootOut, rootOff, finalBuf, 0, N);
         },
         wasmForsSign: (forsLeafAddr, indices, sigOut, sigOff, forsRootsOut) => {
+          const { w, seg } = ensureWasm();
           seg.baseAddr.set(forsLeafAddr, 0);
-          forsIdxsU32.set(indices, 0);
+          setForsIdxs(indices);
           for (let treeBase = 0; treeBase < K; treeBase += FORS_TREES_PER_BATCH) {
             const treeCount = Math.min(FORS_TREES_PER_BATCH, K - treeBase);
             w.forsLeaves(0, treeCount * FORS_LEAF_COUNT, 16, FORS_LEAF_COUNT, treeBase, N);
@@ -2234,6 +2354,7 @@ const genSha =
           }
         },
         wasmForsVerify: (forsTreeAddr, indices, sig, sigOff, forsRootsOut) => {
+          const { w, seg } = ensureWasm();
           let off = sigOff;
           for (let i = 0; i < K; i++) {
             const idxOffset = i << A;
@@ -2255,8 +2376,9 @@ const genSha =
           }
         },
         wasmVerifyWotsLayer: (wotsAddr, wotsSteps, sig, sigOff, leafIdx, rootOut) => {
+          const { w, seg } = ensureWasm();
           seg.baseAddr.set(wotsAddr, 0);
-          wotsStepsU32.set(wotsSteps, 0);
+          setWotsSteps(wotsSteps);
           seg.wotsSig.set(sig.subarray(sigOff, sigOff + WOTS_BYTES), 0);
           w.verifyWotsChains(0, WOTS_LEN, 64, N);
           if (useSha512) w.wotsPk512(0, 1, 1, WOTS_LEN, N, leafIdx);
@@ -2270,7 +2392,16 @@ const genSha =
           rootOut.set(seg.scalarOut.subarray(0, N), 0);
         },
         clean: () => {
-          w.wipe();
+          if (wInst !== undefined) {
+            const w = wInst;
+            wInst = undefined;
+            segInst = undefined;
+            try {
+              w.wipe();
+            } finally {
+              _busySlhWasm.delete(w);
+            }
+          }
           if (h0Scratch) h0Scratch.clean();
           if (h1Scratch && h1Scratch !== h0Scratch) h1Scratch.clean();
           cleanBytes(h0Prefix, h1Prefix, blk1, blk2, prfBlk, h0out, h1out, prfOut);

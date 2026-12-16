@@ -165,6 +165,7 @@ function makeAdrs3(
 export function genSlhShake() {
   const BUF_U64 = 81920; // 640 KiB
   const mod = new Module('slh_shake')
+    .mem('rcInit', array('u32', {}, 1))
     .mem('rc', array('u64', {}, 24))
     .mem('pubSeed', array('u64', {}, 4)) // 32 B
     .mem('skSeed', array('u64', {}, 4)) // 32 B
@@ -185,7 +186,7 @@ export function genSlhShake() {
       [],
       'void',
       (f) => {
-        initKeccakRC(f, f.memory.rc);
+        initKeccakRC(f, f.memory.rc, f.memory.rcInit);
       },
       { export: true }
     )
@@ -352,31 +353,23 @@ export function genSlhShake() {
           const inBase = u32.mul(idx, pair64);
           const inRight = u32.add(inBase, n64);
           const rdPair = (base: Val<'u32'>) => {
-            const w0 = u64.select(
+            const rdFrom = (mem: any) => {
+              const w0 = mem[base].get();
+              const w1 = mem[u32.add(base, u32.const(1))].get();
+              const [w2] = f.ifElse(u32.ge(N, u32.const(24)), [u64.const(ZERO64)], () => [
+                mem[u32.add(base, u32.const(2))].get(),
+              ]);
+              const [w3] = f.ifElse(u32.eq(N, u32.const(32)), [u64.const(ZERO64)], () => [
+                mem[u32.add(base, u32.const(3))].get(),
+              ]);
+              return [w0, w1, w2, w3];
+            };
+            return f.ifElse(
               srcSel,
-              f.memory.nodesOut[base].get(),
-              f.memory.nodes[base].get()
+              [u64.const(ZERO64), u64.const(ZERO64), u64.const(ZERO64), u64.const(ZERO64)],
+              () => rdFrom(f.memory.nodesOut),
+              () => rdFrom(f.memory.nodes)
             );
-            const w1 = u64.select(
-              srcSel,
-              f.memory.nodesOut[u32.add(base, u32.const(1))].get(),
-              f.memory.nodes[u32.add(base, u32.const(1))].get()
-            );
-            const [w2] = f.ifElse(u32.ge(N, u32.const(24)), [u64.const(ZERO64)], () => [
-              u64.select(
-                srcSel,
-                f.memory.nodesOut[u32.add(base, u32.const(2))].get(),
-                f.memory.nodes[u32.add(base, u32.const(2))].get()
-              ),
-            ]);
-            const [w3] = f.ifElse(u32.eq(N, u32.const(32)), [u64.const(ZERO64)], () => [
-              u64.select(
-                srcSel,
-                f.memory.nodesOut[u32.add(base, u32.const(3))].get(),
-                f.memory.nodes[u32.add(base, u32.const(3))].get()
-              ),
-            ]);
-            return [w0, w1, w2, w3];
           };
           const lws = rdPair(inBase);
           const rws = rdPair(inRight);

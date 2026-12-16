@@ -23,9 +23,11 @@ import { falcon512 } from '../src/falcon.ts';
 import { ecSigner, expandSeedXof } from '../src/hybrid.ts';
 import { genCrystals, XOF128, XOF256 } from '../src/_crystals.ts';
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '../src/ml-dsa.ts';
+import mlDsaWasm from '../src/targets/wasm/ml-dsa.ts';
 import { ml_kem1024, ml_kem512, ml_kem768 } from '../src/ml-kem.ts';
 import { slh_dsa_sha2_128f, slh_dsa_shake_128f } from '../src/slh-dsa.ts';
 import {
+  abytes,
   copyBytes,
   getMask,
   getMessage,
@@ -1146,6 +1148,142 @@ describe('Basic', () => {
       throws(() => signer.sign(msg, keys.secretKey, new Opts()), /context/);
       eql(signer.sign(msg, keys.secretKey, runInNewContext('({})')), def);
       eql(signer.verify(def, msg, keys.publicKey, nullProto({})), true);
+    });
+  });
+
+  describe('WASM security regressions', () => {
+    it('rejects Proxy and forged .length Uint8Array inputs across schemes', () => {
+      const makeForgedLen = (realLen: number, fakeLen: number) => {
+        const b = new Uint8Array(realLen);
+        Object.defineProperty(b, 'length', { value: fakeLen });
+        return b;
+      };
+      // abytes itself
+      throws(() => abytes(new Proxy(new Uint8Array(32), {}), 32), TypeError);
+      throws(() => abytes(makeForgedLen(1, 32), 32), RangeError);
+
+      // ML-KEM
+      const kemKeys = ml_kem512.keygen(new Uint8Array(64).fill(1));
+      throws(() => ml_kem512.keygen(new Proxy(new Uint8Array(64), {})), TypeError);
+      throws(() => ml_kem512.keygen(makeForgedLen(1, 64)), RangeError);
+      throws(() => ml_kem512.encapsulate(new Proxy(kemKeys.publicKey, {})), TypeError);
+      throws(
+        () => ml_kem512.encapsulate(makeForgedLen(1, ml_kem512.lengths.publicKey)),
+        RangeError
+      );
+
+      // ML-DSA
+      const dsaKeys = ml_dsa44.keygen(new Uint8Array(32).fill(2));
+      const dsaSig = ml_dsa44.sign(new Uint8Array([1, 2, 3]), dsaKeys.secretKey, {
+        extraEntropy: false,
+      });
+      throws(() => ml_dsa44.keygen(new Proxy(new Uint8Array(32), {})), TypeError);
+      throws(() => ml_dsa44.sign(new Proxy(new Uint8Array(4), {}), dsaKeys.secretKey), TypeError);
+      throws(
+        () => ml_dsa44.verify(new Proxy(dsaSig, {}), new Uint8Array([1, 2, 3]), dsaKeys.publicKey),
+        TypeError
+      );
+      throws(
+        () =>
+          ml_dsa44.sign(new Uint8Array([1, 2, 3]), makeForgedLen(1, ml_dsa44.lengths.secretKey)),
+        RangeError
+      );
+
+      // SLH-DSA
+      const slhKeys = slh_dsa_sha2_128f.keygen(
+        new Uint8Array(slh_dsa_sha2_128f.lengths.seed!).fill(3)
+      );
+      throws(
+        () => slh_dsa_sha2_128f.sign(new Proxy(new Uint8Array(4), {}), slhKeys.secretKey),
+        TypeError
+      );
+      throws(
+        () =>
+          slh_dsa_sha2_128f.sign(
+            new Uint8Array([1]),
+            makeForgedLen(1, slh_dsa_sha2_128f.lengths.secretKey)
+          ),
+        RangeError
+      );
+
+      // Falcon
+      const fKeys = falcon512.keygen(new Uint8Array(48).fill(4));
+      const fSig = falcon512.sign(new Uint8Array([1, 2, 3]), fKeys.secretKey, {
+        extraEntropy: false,
+      });
+      throws(() => falcon512.keygen(new Proxy(new Uint8Array(48), {})), TypeError);
+      throws(() => falcon512.sign(new Proxy(new Uint8Array(4), {}), fKeys.secretKey), TypeError);
+      throws(() => falcon512.verify(fSig, makeForgedLen(4, 10000), fKeys.publicKey), RangeError);
+      throws(
+        () => falcon512.verify(fSig, new Proxy(new Uint8Array(4), {}), fKeys.publicKey),
+        TypeError
+      );
+    });
+
+    it('blocks reentrant WASM singleton calls and recovers cleanly', () => {
+      const keys = ml_dsa44.keygen(new Uint8Array(32).fill(5));
+      // Long message (> 4096 B) invokes shake256.chunks([tr, msg]) while ML-DSA WASM lock is held.
+      // Return the real length on every read, but attempt a reentrant ml_dsa44.keygen() once inside
+      // shake256.chunks (after abytes() has already validated length twice).
+      let reads = 0;
+      const msg = new Uint8Array(5000).fill(0x42);
+      Object.defineProperty(msg, 'length', {
+        get() {
+          reads++;
+          if (reads === 3) ml_dsa44.keygen(new Uint8Array(32).fill(6));
+          return 5000;
+        },
+      });
+      throws(
+        () => ml_dsa44.internal.sign(msg, keys.secretKey, { extraEntropy: false }),
+        /reentrant WASM call/
+      );
+      // Lock must have been released in finally so subsequent calls succeed.
+      const sig = ml_dsa44.sign(new Uint8Array([9, 8, 7]), keys.secretKey, { extraEntropy: false });
+      eql(ml_dsa44.verify(sig, new Uint8Array([9, 8, 7]), keys.publicKey), true);
+    });
+
+    it('ML-DSA caps rejection sampling at kappa < 65536 and returns error code 2', () => {
+      // Directly exercise the WASM sign() rejection-loop bound (kappa + L <= 65536) using a valid
+      // ML-DSA-44 key with omega = 0 and maximal t0 so every iteration fails hint count deterministically.
+      const sk = new Uint8Array(ml_dsa44.lengths.secretKey);
+      sk.fill(0x22, 128, 128 + 768); // s1 = 0, s2 = 0 (all coeffs 0 for ETA = 2)
+      sk.fill(0x00, 896); // t0 = +4096 (all coeffs maximal)
+      const w = mlDsaWasm();
+      try {
+        w.segments.sk.set(sk);
+        w.segments.rnd.fill(0);
+        w.segments.msg.set([1, 2, 3], 0);
+        const rc = w.sign(4, 4, 2, 131072, 95232, 39, 0, 32, 0, 3);
+        eql(rc, 2);
+      } finally {
+        w.wipe();
+      }
+    });
+
+    it('splitCoder.decode wipes previously decoded sub-coder buffers on error', () => {
+      let leaked: Uint8Array | undefined;
+      const first = {
+        bytesLen: 4,
+        encode: (b: Uint8Array) => b.slice(),
+        decode: (b: Uint8Array) => {
+          leaked = b.slice();
+          return leaked;
+        },
+      };
+      const second = {
+        bytesLen: 4,
+        encode: (b: Uint8Array) => b.slice(),
+        decode: () => {
+          throw new Error('boom');
+        },
+      };
+      const coder = splitCoder('test', first, second);
+      const input = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+      throws(() => coder.decode(input), /boom/);
+      eql(leaked, new Uint8Array(4));
+      // Caller input must remain untouched
+      eql(input, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
     });
   });
 });

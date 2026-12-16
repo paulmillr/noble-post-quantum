@@ -416,8 +416,8 @@ describe('SLH-DSA', () => {
   describe('wasm_threads parity', () => {
     it('matches single-threaded wasm across SHA2 and SHAKE variants', async () => {
       const threads = await import('../src/slh-dsa-threads.ts');
-      const { WP } = await import('@awasm/noble/workers.js');
       try {
+        await threads.init();
         const pairs = [
           ['sha2_128f', slh_dsa_sha2_128f, threads.slh_dsa_sha2_128f],
           ['sha2_192f', slh_dsa_sha2_192f, threads.slh_dsa_sha2_192f],
@@ -442,8 +442,16 @@ describe('SLH-DSA', () => {
           eql(mt.verify(bad, msg, km.publicKey), false, `${name} damaged verify`);
         }
       } finally {
-        await WP.stop();
+        threads.WP.stop();
       }
+      // After WP.stop(), init(timeoutMs) must reject cleanly instead of hanging indefinitely.
+      let rejected = false;
+      try {
+        await threads.init(50);
+      } catch (e) {
+        rejected = /worker pool did not come online/.test((e as Error).message);
+      }
+      eql(rejected, true, 'init() after WP.stop() should reject with timeout');
     });
   });
 });

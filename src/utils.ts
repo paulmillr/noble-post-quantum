@@ -125,10 +125,33 @@ export type TRet<T> = T extends unknown
                       : T
         : TypedRet<T>)
   : never;
+const _u8ByteLengthGetter: (this: Uint8Array) => number = /* @__PURE__ */ (() =>
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')!
+    .get!)();
+const _u8SubarrayMethod: (this: Uint8Array, start?: number, end?: number) => Uint8Array =
+  /* @__PURE__ */ (() => Object.getPrototypeOf(Uint8Array.prototype).subarray)();
+
+/**
+ * Reads the intrinsic `[[ByteLength]]` of a real `Uint8Array` (rejecting `Proxy` and forged `.length`).
+ * @internal
+ */
+export function _u8ByteLength(value: Uint8Array): number {
+  return _u8ByteLengthGetter.call(value);
+}
+
+/**
+ * Slices a `Uint8Array` via the intrinsic `%TypedArray%.prototype.subarray` without invoking subclass overrides.
+ * @internal
+ */
+export function _u8Subarray(value: Uint8Array, start?: number, end?: number): Uint8Array {
+  return _u8SubarrayMethod.call(value, start, end);
+}
+
 /**
  * Asserts that a value is a byte array and optionally checks its length.
  * Returns the original reference unchanged on success, and currently also accepts Node `Buffer`
- * values through the upstream validator.
+ * values through the upstream validator. Rejects `Proxy` wrappers and forged `.length` getters
+ * using the intrinsic `%TypedArray%.prototype.byteLength` slot check.
  * This helper throws on malformed input, so APIs that must return `false` need to guard lengths
  * before decoding or before calling it.
  * @example
@@ -137,7 +160,29 @@ export type TRet<T> = T extends unknown
  * abytes(new Uint8Array([1]), 1);
  * ```
  */
-const abytesDoc: typeof abytes = abytes;
+const abytesDoc: typeof abytes = ((
+  value: Uint8Array,
+  length?: number,
+  title = ''
+): Uint8Array<ArrayBuffer> => {
+  abytes_(value, length, title);
+  let realLen: number;
+  try {
+    realLen = _u8ByteLengthGetter.call(value);
+  } catch {
+    const prefix = title ? `"${title}" ` : '';
+    throw new TypeError(`${prefix}expected Uint8Array, not Proxy`);
+  }
+  if (length !== undefined && realLen !== length) {
+    const prefix = title ? `"${title}" ` : '';
+    throw new RangeError(`${prefix}expected Uint8Array of length ${length}, got ${realLen}`);
+  }
+  if (value.length !== realLen) {
+    const prefix = title ? `"${title}" ` : '';
+    throw new RangeError(`${prefix}Uint8Array length mismatch`);
+  }
+  return value as Uint8Array<ArrayBuffer>;
+}) as typeof abytes;
 export { abytesDoc as abytes };
 /**
  * Concatenates byte arrays into a new `Uint8Array`.
@@ -586,7 +631,7 @@ export function splitCoder<T extends (number | BytesCoderLen<any>)[]>(
         const c = lengths[i];
         const l = getLength(c);
         const b: Uint8Array = typeof c === 'number' ? (bufs[i] as any) : c.encode(bufs[i]);
-        abytes_(b, l, label);
+        abytesDoc(b, l, label);
         res.set(b, pos);
         if (typeof c !== 'number') b.fill(0); // clean
         pos += l;
@@ -594,15 +639,24 @@ export function splitCoder<T extends (number | BytesCoderLen<any>)[]>(
       return res;
     },
     decode: (buf: Uint8Array) => {
-      abytes_(buf, bytesLen, label);
-      const res = [];
-      for (const c of lengths) {
-        const l = getLength(c);
-        const b = buf.subarray(0, l);
-        res.push(typeof c === 'number' ? b : c.decode(b));
-        buf = buf.subarray(l);
+      abytesDoc(buf, bytesLen, label);
+      const res: any[] = [];
+      try {
+        for (const c of lengths) {
+          const l = getLength(c);
+          const b = buf.subarray(0, l);
+          res.push(typeof c === 'number' ? b : c.decode(b));
+          buf = buf.subarray(l);
+        }
+        return res as SplitOut<T>;
+      } catch (e) {
+        for (let i = 0; i < res.length; i++) {
+          if (typeof lengths[i] !== 'number' && ArrayBuffer.isView(res[i])) {
+            new Uint8Array(res[i].buffer, res[i].byteOffset, res[i].byteLength).fill(0);
+          }
+        }
+        throw e;
       }
-      return res as SplitOut<T>;
     },
   } as any;
 }

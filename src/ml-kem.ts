@@ -24,6 +24,20 @@ import { shake128 } from '@awasm/noble';
 import mlKemWasm from './targets/wasm/ml-kem.ts';
 import { abytes, copyBytes, equalBytes, getMask, type KEM, randomBytes } from './utils.ts';
 
+let _mlKemBusy = false;
+function withMlKemWasm<T>(fn: (w: ReturnType<typeof mlKemWasm>) => T): T {
+  if (_mlKemBusy) throw new Error('reentrant WASM call');
+  _mlKemBusy = true;
+  let w: ReturnType<typeof mlKemWasm> | undefined;
+  try {
+    w = mlKemWasm();
+    return fn(w);
+  } finally {
+    if (w !== undefined) w.wipe();
+    _mlKemBusy = false;
+  }
+}
+
 /** Key encapsulation mechanism interface */
 
 const N = 256; // Kyber (not FIPS-203) supports different lengths, but all std modes were using 256
@@ -683,18 +697,18 @@ function createKyber(params: KEMParam): MLKEM {
     keygen: (seed?: Uint8Array) => {
       const ownSeed = seed === undefined;
       const s = ownSeed ? randomBytes(seedLen) : seed;
-      const w = mlKemWasm();
-      const seg = w.segments;
       try {
         abytes(s, seedLen, 'seed');
-        seg.seed.set(s);
-        w.keygen(K, ETA1);
-        return {
-          publicKey: seg.pk.slice(0, pkLen),
-          secretKey: seg.sk.slice(0, skLen),
-        };
+        return withMlKemWasm((w) => {
+          const seg = w.segments;
+          seg.seed.set(s);
+          w.keygen(K, ETA1);
+          return {
+            publicKey: seg.pk.slice(0, pkLen),
+            secretKey: seg.sk.slice(0, skLen),
+          };
+        });
       } finally {
-        w.wipe();
         if (ownSeed) s.fill(0);
       }
     },
@@ -705,58 +719,51 @@ function createKyber(params: KEMParam): MLKEM {
     encapsulate: (publicKey: Uint8Array, msg?: Uint8Array) => {
       const ownMsg = msg === undefined;
       const m = ownMsg ? randomBytes(msgLen) : msg;
-      const w = mlKemWasm();
-      const seg = w.segments;
       try {
         abytes(publicKey, pkLen, 'publicKey');
         abytes(m, msgLen, 'message');
-        seg.pk.set(publicKey);
-        seg.msg.set(m);
-        if (w.encapsulate(K, ETA1, du, dv)) {
-          throw new Error('ML-KEM.encapsulate: wrong publicKey modulus');
-        }
-        return {
-          cipherText: seg.ct.slice(0, ctLen),
-          sharedSecret: seg.ss.slice(0, 32),
-        };
+        return withMlKemWasm((w) => {
+          const seg = w.segments;
+          seg.pk.set(publicKey);
+          seg.msg.set(m);
+          if (w.encapsulate(K, ETA1, du, dv)) {
+            throw new Error('ML-KEM.encapsulate: wrong publicKey modulus');
+          }
+          return {
+            cipherText: seg.ct.slice(0, ctLen),
+            sharedSecret: seg.ss.slice(0, 32),
+          };
+        });
       } finally {
-        w.wipe();
         if (ownMsg) m.fill(0);
       }
     },
     decapsulate: (cipherText: Uint8Array, secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
       abytes(secretKey, skLen, 'secretKey'); // 768*k + 96
       abytes(cipherText, ctLen, 'cipherText');
-      const w = mlKemWasm();
-      const seg = w.segments;
-      try {
+      return withMlKemWasm((w) => {
+        const seg = w.segments;
         seg.ct.set(cipherText);
         seg.sk.set(secretKey);
         if (w.decapsulate(K, ETA1, du, dv)) {
           throw new Error('invalid secretKey: hash check failed');
         }
         return seg.ss.slice(0, 32);
-      } finally {
-        w.wipe();
-      }
+      });
     },
     prepare: (publicKey: Uint8Array): KEMPrepared => {
       abytes(publicKey, pkLen, 'publicKey');
       const ek = copyBytes(publicKey); // detach from the caller before caching
-      const w = mlKemWasm();
-      const seg = w.segments;
-      let cachedA: Uint8Array<ArrayBuffer>;
-      let cachedTHat: Uint8Array<ArrayBuffer>;
-      let publicKeyHash: Uint8Array<ArrayBuffer>;
-      try {
+      const { cachedA, cachedTHat, publicKeyHash } = withMlKemWasm((w) => {
+        const seg = w.segments;
         seg.pk.set(ek);
         if (w.prepare(K)) throw new Error('ML-KEM.prepare: wrong publicKey modulus');
-        cachedA = seg.polys.slice(0, aBytes);
-        cachedTHat = seg.polys.slice(tHatOff, tHatOff + tHatBytes);
-        publicKeyHash = seg.pkHash.slice(0, 32);
-      } finally {
-        w.wipe();
-      }
+        return {
+          cachedA: seg.polys.slice(0, aBytes),
+          cachedTHat: seg.polys.slice(tHatOff, tHatOff + tHatBytes),
+          publicKeyHash: seg.pkHash.slice(0, 32),
+        };
+      });
       let cleaned = false;
       return Object.freeze({
         publicKey: ek,
@@ -766,17 +773,19 @@ function createKyber(params: KEMParam): MLKEM {
           const m = ownMsg ? randomBytes(msgLen) : msg;
           try {
             abytes(m, msgLen, 'message');
-            seg.polys.set(cachedA, 0);
-            seg.polys.set(cachedTHat, tHatOff);
-            seg.pkHash.set(publicKeyHash);
-            seg.msg.set(m);
-            w.encapsulatePrepared(K, ETA1, du, dv);
-            return {
-              cipherText: seg.ct.slice(0, ctLen),
-              sharedSecret: seg.ss.slice(0, 32),
-            };
+            return withMlKemWasm((w) => {
+              const seg = w.segments;
+              seg.polys.set(cachedA, 0);
+              seg.polys.set(cachedTHat, tHatOff);
+              seg.pkHash.set(publicKeyHash);
+              seg.msg.set(m);
+              w.encapsulatePrepared(K, ETA1, du, dv);
+              return {
+                cipherText: seg.ct.slice(0, ctLen),
+                sharedSecret: seg.ss.slice(0, 32),
+              };
+            });
           } finally {
-            w.wipe();
             if (ownMsg) m.fill(0);
           }
         },
@@ -784,21 +793,21 @@ function createKyber(params: KEMParam): MLKEM {
           if (cleaned) throw new Error('ML-KEM.decapsulate: prepared key used after clean()');
           abytes(secretKey, skLen, 'secretKey');
           abytes(cipherText, ctLen, 'cipherText');
-          const ekEmbedded = secretKey.subarray(dkPkeLen, dkPkeLen + pkLen);
-          const storedHash = secretKey.subarray(dkPkeLen + pkLen, skLen - 32);
-          if (!equalBytes(ekEmbedded, ek) || !equalBytes(storedHash, publicKeyHash))
-            throw new Error('ML-KEM.decapsulate: secretKey does not match prepared publicKey');
-          try {
+          return withMlKemWasm((w) => {
+            const seg = w.segments;
+            // Snapshot secretKey and cipherText into WASM memory once before checking ek/hash to prevent TOCTOU.
+            seg.ct.set(cipherText);
+            seg.sk.set(secretKey);
+            const ekEmbedded = seg.sk.subarray(dkPkeLen, dkPkeLen + pkLen);
+            const storedHash = seg.sk.subarray(dkPkeLen + pkLen, skLen - 32);
+            if (!equalBytes(ekEmbedded, ek) || !equalBytes(storedHash, publicKeyHash))
+              throw new Error('ML-KEM.decapsulate: secretKey does not match prepared publicKey');
             seg.polys.set(cachedA, 0);
             seg.polys.set(cachedTHat, tHatOff);
             seg.pkHash.set(publicKeyHash);
-            seg.ct.set(cipherText);
-            seg.sk.set(secretKey);
             w.decapsulatePrepared(K, ETA1, du, dv);
             return seg.ss.slice(0, 32);
-          } finally {
-            w.wipe();
-          }
+          });
         },
         clean: () => {
           if (!cleaned) {

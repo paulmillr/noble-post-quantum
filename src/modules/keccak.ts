@@ -55,17 +55,39 @@ const KECCAK_PI_ROT = (() => {
 const KECCAK_COMP_LANES = [1, 7, 8, 14, 17, 22] as const;
 
 export function initKeccakRC(
-  f: Pick<Scope<any, any>, 'types' | 'flags' | 'ifElse'>,
-  rcMem: any
+  f: Pick<Scope<any, any>, 'types' | 'flags' | 'ifElse' | 'forLoop'>,
+  rcMem: any,
+  stateMem: any
 ): void {
-  const { u64 } = f.types;
-  const rc0 = f.flags.threads ? rcMem[0].atomics.load() : rcMem[0].get();
-  f.ifElse(u64.eqz(rc0) as any, [], () => {
-    for (let i = 23; i >= 1; i--) rcMem[i].set(u64.const(KECCAK_RC[i]));
-    const v0 = u64.const(KECCAK_RC[0]);
-    if (f.flags.threads) rcMem[0].atomics.store(v0);
-    else rcMem[0].set(v0);
-  });
+  const { u32, u64 } = f.types;
+  if (f.flags.threads) {
+    // 3-state atomic init: 0 = uninit, 1 = initializing, 2 = ready
+    const st = stateMem[0].atomics.load();
+    f.ifElse(u32.ne(st, u32.const(2)), [], () => {
+      const prev = stateMem[0].atomics.compareExchange(u32.const(0), u32.const(1));
+      f.ifElse(
+        u32.eqz(prev),
+        [],
+        () => {
+          for (let i = 0; i < 24; i++) rcMem[i].set(u64.const(KECCAK_RC[i]));
+          stateMem[0].atomics.store(u32.const(2));
+        },
+        () => {
+          f.forLoop(
+            [],
+            () => u32.ne(stateMem[0].atomics.load(), u32.const(2)),
+            () => [],
+            () => []
+          );
+        }
+      );
+    });
+  } else {
+    f.ifElse(u32.eqz(stateMem[0].get()), [], () => {
+      for (let i = 0; i < 24; i++) rcMem[i].set(u64.const(KECCAK_RC[i]));
+      stateMem[0].set(u32.const(2));
+    });
+  }
 }
 
 /** 1-lane u64 Keccak-f[1600] using XKCP 6-complemented lanes. */
