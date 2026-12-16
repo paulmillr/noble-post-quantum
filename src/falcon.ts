@@ -8,13 +8,11 @@ import { shake256 } from '@awasm/noble';
 import {
   abytes,
   bytesToHex,
-  createView,
   hexToBytes,
   randomBytes,
-  swap32IfBE,
   type TypedArray,
-  u32,
 } from '@noble/hashes/utils.js';
+import falconWasm from './targets/wasm/falcon.ts';
 import {
   baswap64If,
   type BytesCoderLen,
@@ -180,59 +178,59 @@ const headerCoder = <T>(tag: number, restCoder: BytesCoderLen<T>): BytesCoderLen
   };
 };
 
+// Lazy WASM128 SIMD Falcon instance with typed memory views and one-time table init.
+type FalconWasmInst = ReturnType<typeof falconWasm> & {
+  ioBuf: Uint8Array;
+  nonce: Uint8Array;
+  iPolys: Int32Array;
+  sPolys: Int8Array;
+  s2Out: Int16Array;
+  hmBuf: Uint16Array;
+  pkOut: Uint16Array;
+  fPool: Float64Array;
+};
+let _falconWasm: FalconWasmInst | undefined;
+function getFalconWasm(): FalconWasmInst {
+  if (_falconWasm !== undefined) return _falconWasm;
+  const w = falconWasm();
+  const rootBytes = u8f(baswap64If(Float64Array.from(COMPLEX_ROOTS)));
+  const seg = w.segments;
+  seg.roots.set(rootBytes);
+  w.initTables();
+  const buf = seg.ioBuf.buffer;
+  const inst: FalconWasmInst = Object.assign({}, w, {
+    ioBuf: seg.ioBuf,
+    nonce: seg.nonce,
+    iPolys: new Int32Array(buf, seg.iPolys.byteOffset, 8 * 1024),
+    sPolys: new Int8Array(buf, seg.sPolys.byteOffset, 4 * 1024),
+    s2Out: new Int16Array(buf, seg.s2Out.byteOffset, 1024),
+    hmBuf: new Uint16Array(buf, seg.hmBuf.byteOffset, 1024),
+    pkOut: new Uint16Array(buf, seg.pkOut.byteOffset, 1024),
+    fPool: new Float64Array(buf, seg.fPool.byteOffset, 32768),
+  });
+  return (_falconWasm = inst);
+}
+
+const FP_T0F = 4096;
+const FP_T1F = 5120;
+const FP_Z0 = 6144;
+const FP_Z1 = 7168;
+
+function wasmAbsorbBytes(w: FalconWasmInst, data: Uint8Array, kg = false): void {
+  const io = w.ioBuf;
+  for (let off = 0; off < data.length; off += 4096) {
+    const end = Math.min(off + 4096, data.length);
+    const chunk = data.subarray(off, end);
+    io.set(chunk, 0);
+    if (kg) w.kgShakeAbsorb(chunk.length);
+    else w.shakeAbsorb(chunk.length);
+  }
+}
+
 // Falcon-specific Golomb-Rice compressed format:
 // Vec<[1bit sign, 7 bit low, array(1 terminated).length==high <<7]>.
-// Single-pass canonical encoder/decoder matching Algorithm 17 / Algorithm 18.
+// Single-pass canonical decoder matching Algorithm 18.
 const COMP_LIMIT = 2047;
-function compEncode(data: Int16Array, n: number, maxLen?: number): Uint8Array<ArrayBuffer> | null {
-  if (data.length !== n) throw new Error('wrong length');
-  const limit = maxLen !== undefined ? maxLen : n * 3;
-  const out = new Uint8Array(limit);
-  let buf = 0;
-  let bufLen = 0;
-  let pos = 0;
-  for (let i = 0; i < n; i++) {
-    let v = data[i];
-    if (!Number.isInteger(v) || v < -COMP_LIMIT || v > COMP_LIMIT) {
-      cleanBytes(out);
-      if (maxLen !== undefined && Number.isInteger(v)) return null;
-      throw new Error(`data[${i}]=${v} out of range`);
-    }
-    const sign = v < 0 ? 1 : 0;
-    if (v < 0) v = -v;
-    buf = (buf << 8) | (sign << 7) | (v & 0x7f);
-    bufLen += 8;
-    const high = (v >>> 7) + 1;
-    buf = (buf << high) | 1;
-    bufLen += high;
-    while (bufLen >= 8) {
-      bufLen -= 8;
-      if (pos >= limit) {
-        if (maxLen !== undefined) {
-          cleanBytes(out);
-          return null;
-        }
-        throw new Error('compressed buffer overflow');
-      }
-      out[pos++] = (buf >>> bufLen) & 0xff;
-      buf &= (1 << bufLen) - 1;
-    }
-  }
-  if (bufLen > 0) {
-    if (pos >= limit) {
-      if (maxLen !== undefined) {
-        cleanBytes(out);
-        return null;
-      }
-      throw new Error('compressed buffer overflow');
-    }
-    out[pos++] = (buf << (8 - bufLen)) & 0xff;
-  }
-  if (pos === out.length) return out;
-  const res = out.slice(0, pos);
-  cleanBytes(out);
-  return res;
-}
 function compDecode(data: Uint8Array, n: number, padded: boolean): Int16Array<ArrayBuffer> {
   const res = new Int16Array(n);
   const len = data.length;
@@ -322,19 +320,12 @@ type SPoly = Int8Array; // Small poly (f/g/F/G)
 type IPoly = Uint16Array<ArrayBuffer>; // Integer poly mod Q
 
 // Constants
-// ChaCha20 state words 0..3, "expand 32-byte k" (RFC 8439 §2.3).
-const CHACHA_SIGMA0 = 0x61707865;
-const CHACHA_SIGMA1 = 0x3320646e;
-const CHACHA_SIGMA2 = 0x79622d32;
-const CHACHA_SIGMA3 = 0x6b206574;
 // Falcon's randomized hashing salt r is always 320 bits / 40 bytes, and the same width
 // also drives the detached and attached signature wire formats.
 const NONCELEN = 40;
-const MAX_SIGN_ATTEMPTS = 1024;
 
 // Falcon's public modulus q = 12289 is also the NTT parameter chosen in round 3.
 const Q: number = 12289; // 12 * 1024 + 1
-// Falcon's midpoint floor(q/2); the only live use is the mirrored G-reconstruction reduction below.
 const Qhalf: number = Q >> 1;
 const QBig = BigInt(Q);
 const _0n = /* @__PURE__ */ BigInt(0);
@@ -342,14 +333,8 @@ const _1n = /* @__PURE__ */ BigInt(1);
 const _10n = /* @__PURE__ */ BigInt(10);
 const _25n = /* @__PURE__ */ BigInt(25);
 const _31n = /* @__PURE__ */ BigInt(31);
-//const R = 4091; // 2^16 mod q
 // This 16-bit Montgomery kernel uses R = 2^16, so mul(x, R2) converts x into Montgomery form.
 const R2 = 10952; // 2^32 mod q
-// falcon.pdf page 55 says "1/q mod 2^16",
-// but the reduction formula and the round-3 Falcon code both require -1/q.
-const Q0I = 12287; // -1/q mod 2^16
-const F_INV_Q = 1.0 / Q;
-const F_MINUS_INV_Q = -F_INV_Q;
 // Round-3 bigint keygen keeps these tables coupled: MAX_BL_SMALL and MAX_BL_LARGE are measured
 // 31-bit word bounds, and BITLENGTH is the measured avg/stddev heuristic. Edits must recheck the
 // next-depth relation and the current 31 * wordCount headroom used by reduce().
@@ -374,51 +359,6 @@ const BITLENGTH = [
   { avg: 3138, std: 13 },
   { avg: 6308, std: 25 },
 ];
-// First entry is P(x = 0); the remaining entries are conditional tail thresholds scaled by 2^63,
-// split into three 21-bit limbs [l0, l1, l2] for branchless 32-bit comparisons in gaussSingle().
-// Smaller Falcon dimensions reuse the N = 1024, q = 12289 table by summing 2^(10-logn) draws.
-const GAUSS_1024_LIMBS = /* @__PURE__ */ (() => {
-  const raw = [
-    '1283868770400643928',
-    '6416574995475331444',
-    '4078260278032692663',
-    '2353523259288686585',
-    '1227179971273316331',
-    '575931623374121527',
-    '242543240509105209',
-    '91437049221049666',
-    '30799446349977173',
-    '9255276791179340',
-    '2478152334826140',
-    '590642893610164',
-    '125206034929641',
-    '23590435911403',
-    '3948334035941',
-    '586753615614',
-    '77391054539',
-    '9056793210',
-    '940121950',
-    '86539696',
-    '7062824',
-    '510971',
-    '32764',
-    '1862',
-    '94',
-    '4',
-    '0',
-  ];
-  const mask21 = BigInt(0x1fffff);
-  const s21 = BigInt(21);
-  const s42 = BigInt(42);
-  const out = new Uint32Array(raw.length * 3);
-  for (let i = 0; i < raw.length; i++) {
-    const v = BigInt(raw[i]);
-    out[i * 3] = Number(v & mask21);
-    out[i * 3 + 1] = Number((v >> s21) & mask21);
-    out[i * 3 + 2] = Number((v >> s42) & mask21);
-  }
-  return out;
-})();
 
 // Exact binary64 1/sigma payloads from round-3 fpr.h. Nearby decimal spellings round 1 ULP low in
 // JS, so keep these as decoded bit patterns and recheck the raw payloads after edits.
@@ -452,36 +392,6 @@ const SIGMA_MIN = /* @__PURE__ */ Object.freeze([
   f64b(BigInt('4608433670533905013')),
   f64b(BigInt('4608525754002622308')),
 ]);
-// Upper end of the SamplerZ proof interval from Falcon section 3.9.1. The per-leaf sigma is
-// derived from the reconstructed private basis, so imported keys must be checked against it.
-const SIGMA_MAX = 1.8205;
-
-// Falcon Table 3.1 RCDT values for chi, split into 24-bit limbs; storage is [high, mid, low],
-// so gaussian0() intentionally compares them against v0, v1, v2 in reverse order. The final
-// RCDT[18] = 0 row is omitted because the algorithm iterates only over i = 0..17.
-const GAUSS0 = new Uint32Array([
-  10745844, 3068844, 3741698, 5559083, 1580863, 8248194, 2260429, 13669192, 2736639, 708981,
-  4421575, 10046180, 169348, 7122675, 4136815, 30538, 13063405, 7650655, 4132, 14505003, 7826148,
-  417, 16768101, 11363290, 31, 8444042, 8086568, 1, 12844466, 265321, 0, 1232676, 13644283, 0,
-  38047, 9111839, 0, 870, 6138264, 0, 14, 12545723, 0, 0, 3104126, 0, 0, 28824, 0, 0, 198, 0, 0, 1,
-]);
-
-// Inclusive floor(beta^2) signature-acceptance bounds indexed by logn; the Falcon PDF publishes
-// only Falcon-512 and Falcon-1024 directly, while the smaller rows are mirrored from the round-3
-// NIST submission package.
-const L2BOUND = [
-  0, // unused
-  101498,
-  208714,
-  428865,
-  892039,
-  1852696,
-  3842630,
-  7959734,
-  16468416,
-  34034726,
-  70265242,
-];
 
 // 32kb in hex.
 // Could be 4x smaller by using 2 bytes per root. However, that would mean using sin/cos.
@@ -1077,91 +987,7 @@ function checkNTTForward(a: Int32Array, n: number): void {
 }
 // END generated Falcon NTT
 
-const barrettQ = (v: number): number =>
-  (v - Math.imul((Math.imul(v, BARRETT_Q) + 33554432) >> 26, Q)) | 0;
-const canonQ = (v: number): number => {
-  const r = barrettQ(v);
-  let c = r + ((r >> 31) & Q);
-  c -= Q & ~((c - Q) >> 31);
-  return c;
-};
-const mont16Q = (p: number): number => (p - Math.imul((Math.imul(p, QINV) << 16) >> 16, Q)) >> 16;
-
-// Falcon's q-field Montgomery kernel for scalar inversion (used once per batch inversion).
-const intField = {
-  mul(x: number, y: number) {
-    let z = Math.imul(x, y);
-    let w = Math.imul(Q, Math.imul(z, Q0I) & 0xffff);
-    z = ((z + w) >>> 16) - Q;
-    z += Q & (z >> 31);
-    return z >>> 0;
-  },
-  inv(y: number): number {
-    // y^(q-2) mod q -> returns y^-1 * R mod q
-    if (y === 0) throw new Error('divison by zero');
-    const e00 = this.mul(y, R2); // e0 = 1
-    const e01 = this.mul(e00, e00); // 2 * e0 = 2
-    const e02 = this.mul(e01, e00); // e1 + e0 = 3
-    const e03 = this.mul(e02, e01); // e3 = e2 + e1 = 5
-    const e04 = this.mul(e03, e03); // e4 = 2 * e3 = 10
-    const e05 = this.mul(e04, e04); // e5 = 2 * e4 = 20
-    const e06 = this.mul(e05, e05); // e6 = 2 * e5 = 40
-    const e07 = this.mul(e06, e06); // e7 = 2 * e6 = 80
-    const e08 = this.mul(e07, e07); // e8 = 2 * e7 = 160
-    const e09 = this.mul(e08, e02); // e9 = e8 + e2 = 163
-    const e10 = this.mul(e09, e08); // e10 = e9 + e8 = 323
-    const e11 = this.mul(e10, e10); // e11 = 2 * e10 = 646
-    const e12 = this.mul(e11, e11); // e12 = 2 * e11 = 1292
-    const e13 = this.mul(e12, e09); // e13 = e12 + e9 = 1455
-    const e14 = this.mul(e13, e13); // e14 = 2 * e13 = 2910
-    const e15 = this.mul(e14, e14); // e15 = 2 * e14 = 5820
-    const e16 = this.mul(e15, e10); // e16 = e15 + e10 = 6143
-    const e17 = this.mul(e16, e16); // e17 = 2 * e16 = 12286
-    const e18 = this.mul(e17, e00); // e18 = e17 + e0 = 12287
-    return e18;
-  },
-};
-
-// Montgomery batch inversion of NTT(f): checks every lane is nonzero and writes
-// f_i^-1 * R (extraR=false) or f_i^-1 * R^2 (extraR=true) into `out`.
-function batchInvertNTT(fNtt: Int32Array, out: Int32Array, n: number, extraR: boolean): void {
-  const pref = new Int32Array(n);
-  try {
-    let cur = canonQ(fNtt[0]);
-    if (cur === 0) throw new RangeError('invalid secretKey: non-invertible f');
-    fNtt[0] = cur;
-    pref[0] = cur;
-    for (let i = 1; i < n; i++) {
-      const ti = canonQ(fNtt[i]);
-      if (ti === 0) throw new RangeError('invalid secretKey: non-invertible f');
-      fNtt[i] = ti;
-      cur = intField.mul(cur, ti);
-      pref[i] = cur;
-    }
-    let acc = intField.inv(cur); // prod(ti)^-1 * R^n
-    if (extraR) acc = intField.mul(acc, R2); // prod(ti)^-1 * R^(n+1)
-    for (let i = n - 1; i > 0; i--) {
-      out[i] = intField.mul(acc, pref[i - 1]);
-      acc = intField.mul(acc, fNtt[i]);
-    }
-    out[0] = acc;
-  } finally {
-    pref.fill(0);
-  }
-}
-
-function smallSqnorm(f: SPoly, n: number): number {
-  let s = 0;
-  let ng = 0;
-  for (let u = 0; u < n; u++) {
-    const z = f[u];
-    s = (s + z * z) >>> 0;
-    ng |= s;
-  }
-  return (s | -(ng >>> 31)) >>> 0;
-}
-
-// Bit-exact flat Float64Array FFT / iFFT / split / merge / LDL* tree kernels.
+// Bit-exact flat Float64Array FFT / iFFT / LDL* kernels (retained for __tests parity).
 // Layout matches round-3 Falcon: f[0..hn-1] = real parts, f[hn..n-1] = imaginary parts.
 function flatFFT(f: Float64Array, logn: number): void {
   const n = 1 << logn;
@@ -1221,114 +1047,8 @@ function flatIFFT(f: Float64Array, logn: number): void {
   for (let i = 0; i < n; i++) f[i] *= ni;
 }
 
-function splitFFTf(
-  f0: Float64Array,
-  f0Off: number,
-  f1: Float64Array,
-  f1Off: number,
-  f: Float64Array,
-  fOff: number,
-  logn: number
-): void {
-  const n = 1 << logn;
-  const hn = n >> 1;
-  const qn = hn >> 1;
-  if (logn === 1) {
-    f0[f0Off] = f[fOff];
-    f1[f1Off] = f[fOff + 1];
-    return;
-  }
-  for (let i = 0; i < qn; i++) {
-    const idx = fOff + (i << 1);
-    const aRe = f[idx];
-    const aIm = f[idx + hn];
-    const bRe = f[idx + 1];
-    const bIm = f[idx + 1 + hn];
-    f0[f0Off + i] = (aRe + bRe) * 0.5;
-    f0[f0Off + i + qn] = (aIm + bIm) * 0.5;
-    const dRe = aRe - bRe;
-    const dIm = aIm - bIm;
-    const rIdx = (i + hn) << 1;
-    const wRe = COMPLEX_ROOTS[rIdx];
-    const wIm = -COMPLEX_ROOTS[rIdx + 1];
-    f1[f1Off + i] = (dRe * wRe - dIm * wIm) * 0.5;
-    f1[f1Off + i + qn] = (dRe * wIm + dIm * wRe) * 0.5;
-  }
-}
-
-function splitSelfAdjFFTf(
-  f0: Float64Array,
-  f0Off: number,
-  f1: Float64Array,
-  f1Off: number,
-  f: Float64Array,
-  fOff: number,
-  logn: number
-): void {
-  const n = 1 << logn;
-  const hn = n >> 1;
-  const qn = hn >> 1;
-  if (logn === 1) {
-    f0[f0Off] = f[fOff];
-    f1[f1Off] = 0.0;
-    return;
-  }
-  for (let i = 0; i < qn; i++) {
-    const idx = fOff + (i << 1);
-    const aRe = f[idx];
-    const aIm = f[idx + hn];
-    const bRe = f[idx + 1];
-    const bIm = f[idx + 1 + hn];
-    f0[f0Off + i] = (aRe + bRe) * 0.5;
-    f0[f0Off + i + qn] = (aIm + bIm) * 0.5;
-    const dRe = aRe - bRe;
-    const rIdx = (i + hn) << 1;
-    f1[f1Off + i] = COMPLEX_ROOTS[rIdx] * dRe * 0.5;
-    f1[f1Off + i + qn] = -COMPLEX_ROOTS[rIdx + 1] * dRe * 0.5;
-  }
-}
-
-function mergeFFTf(
-  f: Float64Array,
-  fOff: number,
-  f0: Float64Array,
-  f0Off: number,
-  f1: Float64Array,
-  f1Off: number,
-  logn: number
-): void {
-  const n = 1 << logn;
-  const hn = n >> 1;
-  const qn = hn >> 1;
-  if (logn === 1) {
-    f[fOff] = f0[f0Off];
-    f[fOff + 1] = f1[f1Off];
-    return;
-  }
-  for (let i = 0; i < qn; i++) {
-    const aRe = f0[f0Off + i];
-    const aIm = f0[f0Off + i + qn];
-    const bRe = f1[f1Off + i];
-    const bIm = f1[f1Off + i + qn];
-    const rIdx = (i + hn) << 1;
-    const wRe = COMPLEX_ROOTS[rIdx];
-    const wIm = COMPLEX_ROOTS[rIdx + 1];
-    const cRe = bRe * wRe - bIm * wIm;
-    const cIm = bRe * wIm + bIm * wRe;
-    const idx = fOff + (i << 1);
-    f[idx] = aRe + cRe;
-    f[idx + hn] = aIm + cIm;
-    f[idx + 1] = aRe - cRe;
-    f[idx + 1 + hn] = aIm - cIm;
-  }
-}
-
-const ffldlTreeSize = (logn: number): number => (logn + 1) << logn;
-
 // Algorithm 8: LDL*(G) on flat [re..., im...] halves of length hn each:
-// l10 = conj(g01 / g00) and d11 = g11 - |g01|^2 / g00. g00 and g11 are self-adjoint, so only
-// their real halves enter the arithmetic and d11 keeps g11's imaginary half. The Gram inputs are
-// read-only: buildLDLTree() aliases g00 and g11 for both children of a node.
+// l10 = conj(g01 / g00) and d11 = g11 - |g01|^2 / g00.
 function ldlFlat(
   l10: Float64Array,
   l10Off: number,
@@ -1353,107 +1073,6 @@ function ldlFlat(
     l10[l10Off + i] = muRe;
     l10[l10Off + i + hn] = -muIm;
   }
-}
-
-// Precompute the flat LDL* tree T for basis B in FFT form and validate every leaf sigma'.
-function buildLDLTree(
-  lognTop: number,
-  b00: Float64Array,
-  b01: Float64Array,
-  b10: Float64Array,
-  b11: Float64Array
-): Float64Array<ArrayBuffer> {
-  const nTop = 1 << lognTop;
-  const hnTop = nTop >> 1;
-  const tree = new Float64Array(ffldlTreeSize(lognTop));
-  const g00 = new Float64Array(nTop);
-  const g01 = new Float64Array(nTop);
-  const g11 = new Float64Array(nTop);
-  const tmp = new Float64Array(nTop * 8);
-  const invSig = INV_SIGMA[lognTop];
-  const sigMin = SIGMA_MIN[lognTop];
-  try {
-    for (let i = 0; i < hnTop; i++) {
-      const r00 = b00[i];
-      const i00 = b00[i + hnTop];
-      const r01 = b01[i];
-      const i01 = b01[i + hnTop];
-      const r10 = b10[i];
-      const i10 = b10[i + hnTop];
-      const r11 = b11[i];
-      const i11 = b11[i + hnTop];
-      g00[i] = r00 * r00 + i00 * i00 + r01 * r01 + i01 * i01;
-      const uRe = r00 * r10 - i00 * -i10;
-      const uIm = r00 * -i10 + i00 * r10;
-      const vRe = r01 * r11 - i01 * -i11;
-      const vIm = r01 * -i11 + i01 * r11;
-      g01[i] = uRe + vRe;
-      g01[i + hnTop] = uIm + vIm;
-      g11[i] = r10 * r10 + i10 * i10 + r11 * r11 + i11 * i11;
-    }
-    const rec = (
-      tOff: number,
-      logn: number,
-      g00Buf: Float64Array,
-      g00Off: number,
-      g01Buf: Float64Array,
-      g01Off: number,
-      g11Buf: Float64Array,
-      g11Off: number,
-      tmpOff: number
-    ): void => {
-      if (logn === 0) {
-        const leaf = Math.sqrt(g00Buf[g00Off]) * invSig;
-        const sigmaPrime = 1 / leaf;
-        if (!(sigmaPrime >= sigMin && sigmaPrime <= SIGMA_MAX))
-          throw new RangeError('invalid secretKey: sampler sigma out of range');
-        tree[tOff] = leaf;
-        return;
-      }
-      const n = 1 << logn;
-      const hn = n >> 1;
-      const d11Off = tmpOff;
-      ldlFlat(tree, tOff, tmp, d11Off, g00Buf, g00Off, g01Buf, g01Off, g11Buf, g11Off, hn);
-      const d00_0 = tmpOff + n;
-      const d00_1 = d00_0 + hn;
-      const d11_0 = d00_1 + hn;
-      const d11_1 = d11_0 + hn;
-      splitSelfAdjFFTf(tmp, d00_0, tmp, d00_1, g00Buf, g00Off, logn);
-      splitSelfAdjFFTf(tmp, d11_0, tmp, d11_1, tmp, d11Off, logn);
-      const subSize = ffldlTreeSize(logn - 1);
-      // Left child = T0 (from g00), Right child = T1 (from d11).
-      rec(tOff + n, logn - 1, tmp, d00_0, tmp, d00_1, tmp, d00_0, d11_1 + hn);
-      rec(tOff + n + subSize, logn - 1, tmp, d11_0, tmp, d11_1, tmp, d11_0, d11_1 + hn);
-    };
-    rec(0, lognTop, g00, 0, g01, 0, g11, 0, 0);
-    return tree;
-  } catch (e) {
-    tree.fill(0);
-    throw e;
-  } finally {
-    g00.fill(0);
-    g01.fill(0);
-    g11.fill(0);
-    tmp.fill(0);
-  }
-}
-
-// Unrolled Algorithm 13: ApproxExp(x, ccs) — exact Horner evaluation with zero allocations.
-function ApproxExp(x: number, ccs: number): number {
-  const y = -x;
-  let z = 0.000000002073772366009083061987;
-  z = z * y + 0.000000025299506379442070029551;
-  z = z * y + 0.000000275607356160477811864927;
-  z = z * y + 0.000002755586350219122514855659;
-  z = z * y + 0.000024801566833585381209939524;
-  z = z * y + 0.000198412739277311890541063977;
-  z = z * y + 0.001388888894063186997887560103;
-  z = z * y + 0.008333333327800835146903501993;
-  z = z * y + 0.041666666666110491190622155955;
-  z = z * y + 0.166666666666984014666397229121;
-  z = z * y + 0.500000000000019206858326015208;
-  z = z * y + 0.99999999999999489297408672428;
-  return ccs * (1.0 + z * y);
 }
 
 // Actual api
@@ -1550,110 +1169,13 @@ export type Falcon = Signer & {
   internal: FalconInternal;
 };
 
-// 26-bit Float64-exact NTT primes (p = k * 2048 + 1 < 2^26, so p^2 < 2^52 < 2^53)
+// 26-bit NTRU NTT primes (exact 32-bit unsigned Montgomery NTT in WASM)
 // and balanced Kronecker BigInt helpers for exact NTRUSolve polynomial arithmetic.
-const NTRU_P0 = 67104769; // 32766 * 2048 + 1, primitive root 17
-const NTRU_P1 = 67090433; // 32759 * 2048 + 1, primitive root 3
-const NTRU_INV_P0 = 1 / NTRU_P0;
-const NTRU_INV_P1 = 1 / NTRU_P1;
+const NTRU_P0 = 67104769;
+const NTRU_P1 = 67090433;
 const NTRU_P0_HALF = 33552384; // (P0 - 1) / 2
 const NTRU_P01 = NTRU_P0 * NTRU_P1; // 4502088159254777 < 2^52 (exact in Float64)
 const NTRU_P01_HALF = Math.floor(NTRU_P01 / 2);
-
-const powModF64 = (a: number, e: number, p: number): number => {
-  let r = 1;
-  a %= p;
-  while (e > 0) {
-    if (e & 1) r = (r * a) % p;
-    a = (a * a) % p;
-    e >>>= 1;
-  }
-  return r;
-};
-
-const NTRU_NTT = /* @__PURE__ */ (() => {
-  const build = (p: number, g: number) => {
-    const psi = powModF64(g, (p - 1) / 2048, p);
-    const invPsi = powModF64(psi, p - 2, p);
-    const zetas = new Float64Array(1024);
-    const izetas = new Float64Array(1024);
-    const invN = new Float64Array(11);
-    for (let i = 0; i < 1024; i++) {
-      let brv = 0;
-      for (let b = 0, x = i; b < 10; b++, x >>= 1) brv = (brv << 1) | (x & 1);
-      zetas[i] = powModF64(psi, brv, p);
-      izetas[i] = powModF64(invPsi, brv, p);
-    }
-    for (let l = 0; l <= 10; l++) invN[l] = powModF64(1 << l, p - 2, p);
-    return { zetas, izetas, invN };
-  };
-  return {
-    t0: build(NTRU_P0, 17),
-    t1: build(NTRU_P1, 3),
-    p0InvP1: powModF64(NTRU_P0, NTRU_P1 - 2, NTRU_P1),
-  };
-})();
-
-function ntt26Fwd(a: Float64Array, n: number, p: number, invP: number, zetas: Float64Array): void {
-  let k = 1;
-  for (let len = n >> 1; len >= 1; len >>= 1) {
-    for (let start = 0; start < n; start += len << 1) {
-      const z = zetas[k++];
-      for (let j = start, end = start + len; j < end; j++) {
-        const aj = a[j];
-        const prod = a[j + len] * z;
-        let t = prod - Math.floor(prod * invP) * p;
-        if (t >= p) t -= p;
-        else if (t < 0) t += p;
-        let u = aj + t;
-        if (u >= p) u -= p;
-        let v = aj - t;
-        if (v < 0) v += p;
-        a[j] = u;
-        a[j + len] = v;
-      }
-    }
-  }
-}
-
-function ntt26Inv(
-  a: Float64Array,
-  n: number,
-  logn: number,
-  p: number,
-  invP: number,
-  izetas: Float64Array,
-  invN: Float64Array
-): void {
-  for (let len = 1; len < n; len <<= 1) {
-    let k = n / (len << 1);
-    for (let start = 0; start < n; start += len << 1) {
-      const z = izetas[k++];
-      for (let j = start, end = start + len; j < end; j++) {
-        const aj = a[j];
-        const ajl = a[j + len];
-        let u = aj + ajl;
-        if (u >= p) u -= p;
-        let d = aj - ajl;
-        if (d < 0) d += p;
-        const prod = d * z;
-        let v = prod - Math.floor(prod * invP) * p;
-        if (v >= p) v -= p;
-        else if (v < 0) v += p;
-        a[j] = u;
-        a[j + len] = v;
-      }
-    }
-  }
-  const s = invN[logn];
-  for (let i = 0; i < n; i++) {
-    const prod = a[i] * s;
-    let v = prod - Math.floor(prod * invP) * p;
-    if (v >= p) v -= p;
-    else if (v < 0) v += p;
-    a[i] = v;
-  }
-}
 
 function bigIntBitLen(x: bigint): number {
   if (x === _0n) return 0;
@@ -1721,53 +1243,26 @@ function unpackBalancedNegacyclic(P: bigint, n: number, W: number): BPoly {
   return res;
 }
 
-const ntt26Mod = (prod: number, p: number, invP: number): number => {
-  let v = prod - Math.floor(prod * invP) * p;
-  if (v >= p) v -= p;
-  else if (v < 0) v += p;
-  return v;
-};
-
-function ntt26Load(
-  dst: Float64Array,
-  src: BPoly | Int32Array,
+function wasmNtt26LoadBig(
+  w: FalconWasmInst,
+  slot: number,
+  src: BPoly,
   n: number,
-  p: number,
-  invP: number,
-  zetas: Float64Array
+  primeIdx: number
 ): void {
+  const ip = w.iPolys;
+  const off = slot << 10;
+  const p = primeIdx === 0 ? NTRU_P0 : NTRU_P1;
   for (let i = 0; i < n; i++) {
     let v = Number(src[i]) % p;
     if (v < 0) v += p;
-    dst[i] = v;
+    ip[off + i] = v;
   }
-  ntt26Fwd(dst, n, p, invP, zetas);
+  w.ntt26Load(slot, n, primeIdx);
 }
-
-function ntt26MulInv(
-  out: Float64Array,
-  a: Float64Array,
-  b: Float64Array,
-  n: number,
-  logn: number,
-  p: number,
-  invP: number,
-  t: { izetas: Float64Array; invN: Float64Array }
-): void {
-  for (let i = 0; i < n; i++) out[i] = ntt26Mod(a[i] * b[i], p, invP);
-  ntt26Inv(out, n, logn, p, invP, t.izetas, t.invN);
-}
-
-const crt26 = (x0: number, x1: number): number => {
-  let d = x1 - (x0 % NTRU_P1);
-  if (d < 0) d += NTRU_P1;
-  let v = x0 + ntt26Mod(d * NTRU_NTT.p0InvP1, NTRU_P1, NTRU_INV_P1) * NTRU_P0;
-  if (v > NTRU_P01_HALF) v -= NTRU_P01;
-  return v;
-};
 
 // Exact negacyclic product b * c mod (x^n + 1) over Z:
-// dispatches to schoolbook (n <= 16), 1- or 2-prime 26-bit Float64 NTT, or balanced Kronecker.
+// dispatches to schoolbook (n <= 16), 1- or 2-prime WASM 26-bit Montgomery NTT, or balanced Kronecker.
 function mulNegacyclicBig(n: number, logn: number, b: BPoly, c: BPoly, same = false): BPoly {
   if (n <= 16) {
     const out: BPoly = new Array(n);
@@ -1785,27 +1280,23 @@ function mulNegacyclicBig(n: number, logn: number, b: BPoly, c: BPoly, same = fa
   if (maxB <= MAX_SAFE_BIG && maxC <= MAX_SAFE_BIG) {
     const bound = n * Number(maxB) * Number(maxC);
     if (bound < NTRU_P01_HALF) {
-      const { t0, t1 } = NTRU_NTT;
-      const a0 = new Float64Array(n);
-      ntt26Load(a0, b, n, NTRU_P0, NTRU_INV_P0, t0.zetas);
-      const b0 = same ? a0 : new Float64Array(n);
-      if (!same) ntt26Load(b0, c, n, NTRU_P0, NTRU_INV_P0, t0.zetas);
-      ntt26MulInv(a0, a0, b0, n, logn, NTRU_P0, NTRU_INV_P0, t0);
+      const w = getFalconWasm();
+      const ip = w.iPolys;
+      wasmNtt26LoadBig(w, 0, b, n, 0);
+      if (!same) wasmNtt26LoadBig(w, 1, c, n, 0);
       const out: BPoly = new Array(n);
       if (bound < NTRU_P0_HALF) {
-        for (let i = 0; i < n; i++) {
-          let v = a0[i];
-          if (v > NTRU_P0_HALF) v -= NTRU_P0;
-          out[i] = BigInt(v);
-        }
+        w.ntt26MulInv(0, 0, same ? 0 : 1, logn, 0, 1);
+        for (let i = 0; i < n; i++) out[i] = BigInt(ip[i]);
         return out;
       }
-      const a1 = new Float64Array(n);
-      ntt26Load(a1, b, n, NTRU_P1, NTRU_INV_P1, t1.zetas);
-      const b1 = same ? a1 : new Float64Array(n);
-      if (!same) ntt26Load(b1, c, n, NTRU_P1, NTRU_INV_P1, t1.zetas);
-      ntt26MulInv(a1, a1, b1, n, logn, NTRU_P1, NTRU_INV_P1, t1);
-      for (let i = 0; i < n; i++) out[i] = BigInt(crt26(a0[i], a1[i]));
+      w.ntt26MulInv(0, 0, same ? 0 : 1, logn, 0, 0);
+      wasmNtt26LoadBig(w, 1, b, n, 1);
+      if (!same) wasmNtt26LoadBig(w, 2, c, n, 1);
+      w.ntt26MulInv(1, 1, same ? 1 : 2, logn, 1, 0);
+      w.ntt26CRT(0, 1, FP_Z0, n);
+      const fp = w.fPool;
+      for (let i = 0; i < n; i++) out[i] = BigInt(fp[FP_Z0 + i]);
       return out;
     }
   }
@@ -1815,7 +1306,7 @@ function mulNegacyclicBig(n: number, logn: number, b: BPoly, c: BPoly, same = fa
   return unpackBalancedNegacyclic(B * C, n, W);
 }
 
-// Extended Euclidean modular inverse for NTRUSolve base case (n = 1, positive a, m).
+// Lehmer's Extended Euclidean modular inverse for NTRUSolve base case (n = 1, positive a, m).
 function invertBigInt(a: bigint, m: bigint): bigint | null {
   if (m <= _1n) return null;
   let r0 = m;
@@ -1823,6 +1314,65 @@ function invertBigInt(a: bigint, m: bigint): bigint | null {
   let t0 = _0n;
   let t1 = _1n;
   while (r1 !== _0n) {
+    const hex0 = r0.toString(16);
+    const bl = hex0.length * 4;
+    if (bl > 52) {
+      const shift = BigInt(bl - 50);
+      let x = Number(r0 >> shift);
+      let y = Number(r1 >> shift);
+      let A = 1;
+      let B = 0;
+      let C = 0;
+      let D = 1;
+      let even = true;
+      for (;;) {
+        if (even) {
+          if (y + C <= 0 || y + D <= 0) break;
+          const q = Math.floor((x + B) / (y + D));
+          if (q !== Math.floor((x + A) / (y + C))) break;
+          const nr = x - q * y;
+          const nA = A - q * C;
+          const nB = B - q * D;
+          if (nA > 0x2000000 || nA < -0x2000000 || nB > 0x2000000 || nB < -0x2000000) break;
+          x = y;
+          y = nr;
+          A = C;
+          B = D;
+          C = nA;
+          D = nB;
+        } else {
+          if (y + D <= 0 || y + C <= 0) break;
+          const q = Math.floor((x + A) / (y + C));
+          if (q !== Math.floor((x + B) / (y + D))) break;
+          const nr = x - q * y;
+          const nA = A - q * C;
+          const nB = B - q * D;
+          if (nA > 0x2000000 || nA < -0x2000000 || nB > 0x2000000 || nB < -0x2000000) break;
+          x = y;
+          y = nr;
+          A = C;
+          B = D;
+          C = nA;
+          D = nB;
+        }
+        even = !even;
+      }
+      if (B !== 0) {
+        const Ab = BigInt(A);
+        const Bb = BigInt(B);
+        const Cb = BigInt(C);
+        const Db = BigInt(D);
+        const nr0 = Ab * r0 + Bb * r1;
+        const nr1 = Cb * r0 + Db * r1;
+        const nt0 = Ab * t0 + Bb * t1;
+        const nt1 = Cb * t0 + Db * t1;
+        r0 = nr0;
+        r1 = nr1;
+        t0 = nt0;
+        t1 = nt1;
+        continue;
+      }
+    }
     const q = r0 / r1;
     const r2 = r0 - q * r1;
     r0 = r1;
@@ -1838,81 +1388,13 @@ function invertBigInt(a: bigint, m: bigint): bigint | null {
 function genFalcon(opts: FalconOpts): Falcon {
   const { N } = opts;
   const logn = Math.log2(N);
-  const fMont = N === 512 ? NTT_TABLES.f512Mont : NTT_TABLES.f1024Mont;
-  const z1fMont = N === 512 ? NTT_TABLES.z1f512Mont : NTT_TABLES.z1f1024Mont;
-  const fR2Mont = N === 512 ? NTT_TABLES.f512R2Mont : NTT_TABLES.f1024R2Mont;
-  const z1fR2Mont = N === 512 ? NTT_TABLES.z1f512R2Mont : NTT_TABLES.z1f1024R2Mont;
-  // Kinda like FFT Sampler: single function, but a lot of private deps and internal rng stake
+  // Kinda like FFT Sampler: single function, but a lot of private deps and internal rng state
   class NTRU {
     private logn: number;
-    private shake: ReturnType<typeof shake256.create>;
-    private rngBuf = new Uint8Array(256);
-    private rngPos = 256;
+    private seed: Uint8Array;
     constructor(logn: number, seed: Uint8Array) {
       this.logn = logn;
-      this.shake = shake256.create().update(seed);
-    }
-    private gaussSingle(): number {
-      const g = 1 << (10 - this.logn);
-      const buf = this.rngBuf;
-      const g0_0 = GAUSS_1024_LIMBS[0];
-      const g0_1 = GAUSS_1024_LIMBS[1];
-      const g0_2 = GAUSS_1024_LIMBS[2];
-      let val = 0;
-      for (let i = 0; i < g; i++) {
-        if (this.rngPos === 256) {
-          this.shake.xofInto(buf);
-          this.rngPos = 0;
-        }
-        const p = this.rngPos;
-        this.rngPos = p + 16;
-        // Split 63-bit little-endian r1 and r2 into three 21-bit limbs for branchless comparison.
-        const u0 = buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16) | (buf[p + 3] << 24);
-        const u1 =
-          buf[p + 4] | (buf[p + 5] << 8) | (buf[p + 6] << 16) | ((buf[p + 7] & 0x7f) << 24);
-        const sign = buf[p + 7] >>> 7;
-        const r1_0 = u0 & 0x1fffff;
-        const r1_1 = ((u0 >>> 21) | (u1 << 11)) & 0x1fffff;
-        const r1_2 = (u1 >>> 10) & 0x1fffff;
-        let f = (r1_0 - g0_0) >>> 31;
-        f = (((r1_1 - g0_1) | 0) - f) >>> 31;
-        f = (((r1_2 - g0_2) | 0) - f) >>> 31;
-
-        const w0 = buf[p + 8] | (buf[p + 9] << 8) | (buf[p + 10] << 16) | (buf[p + 11] << 24);
-        const w1 =
-          buf[p + 12] | (buf[p + 13] << 8) | (buf[p + 14] << 16) | ((buf[p + 15] & 0x7f) << 24);
-        const r2_0 = w0 & 0x1fffff;
-        const r2_1 = ((w0 >>> 21) | (w1 << 11)) & 0x1fffff;
-        const r2_2 = (w1 >>> 10) & 0x1fffff;
-        let v = 0;
-        for (let k = 1, o = 3; k < 27; k++, o += 3) {
-          let lt = (r2_0 - GAUSS_1024_LIMBS[o]) >>> 31;
-          lt = (((r2_1 - GAUSS_1024_LIMBS[o + 1]) | 0) - lt) >>> 31;
-          lt = (((r2_2 - GAUSS_1024_LIMBS[o + 2]) | 0) - lt) >>> 31;
-          const tBit = lt ^ 1;
-          v |= k & -(tBit & (f ^ 1));
-          f |= tBit;
-        }
-        val += sign === 1 ? -v : v;
-      }
-      return val;
-    }
-    private polyGauss(): SPoly {
-      const n = 1 << this.logn;
-      let mod2 = 0; // xor sum of previous elements
-      const f = new Int8Array(n);
-      for (let u = 0; u < n; u++) {
-        let s;
-        while (true) {
-          s = this.gaussSingle();
-          if (s < -127 || s > 127) continue;
-          if (u === n - 1) if ((mod2 ^ (s & 1)) === 0) continue;
-          break;
-        }
-        if (u < n - 1) mod2 ^= s & 1;
-        f[u] = s;
-      }
-      return f;
+      this.seed = seed;
     }
     private galoisNorm(logn: number, a: BPoly): BPoly {
       const n = 1 << logn;
@@ -1984,7 +1466,6 @@ function genFalcon(opts: FalconOpts): Falcon {
     }
     private reduce(logn: number, f: BPoly, g: BPoly, F: BPoly, G: BPoly, logn_top: number) {
       const n = 1 << logn;
-      const hn = n >> 1;
       const depth = logn_top - logn;
       const slen = MAX_BL_SMALL[depth];
       const llen = MAX_BL_LARGE[depth];
@@ -1994,24 +1475,14 @@ function genFalcon(opts: FalconOpts): Falcon {
       const fgMaxBits = BITLENGTH[depth].avg + 6 * BITLENGTH[depth].std;
       const fgMinBits = BITLENGTH[depth].avg - 6 * BITLENGTH[depth].std;
       let scaleK = BigInt(Math.round(31 * llen - fgMinBits));
-      const rt3 = new Float64Array(n);
-      const rt4 = new Float64Array(n);
+      const w = getFalconWasm();
+      const fp = w.fPool;
+      const ip = w.iPolys;
       for (let i = 0; i < n; i++) {
-        rt3[i] = Number(f[i] >> scalefg);
-        rt4[i] = Number(g[i] >> scalefg);
+        fp[FP_T0F + i] = Number(f[i] >> scalefg);
+        fp[FP_T1F + i] = Number(g[i] >> scalefg);
       }
-      flatFFT(rt3, logn);
-      flatFFT(rt4, logn);
-      const rt5 = new Float64Array(hn);
-      for (let i = 0; i < hn; i++) {
-        rt3[i + hn] = -rt3[i + hn];
-        rt4[i + hn] = -rt4[i + hn];
-        const r3 = rt3[i];
-        const i3 = rt3[i + hn];
-        const r4 = rt4[i];
-        const i4 = rt4[i + hn];
-        rt5[i] = 1.0 / (r3 * r3 + i3 * i3 + r4 * r4 + i4 * i4);
-      }
+      w.reduceInit(logn);
 
       // Precompute reusable NTT / Kronecker representations of invariant (f, g) across iterations.
       const maxF = maxPolyAbsBig(f);
@@ -2019,108 +1490,58 @@ function genFalcon(opts: FalconOpts): Falcon {
       const maxFG = maxF > maxG ? maxF : maxG;
       const useNTT = n >= 32 && maxFG <= BigInt(10000000);
       const maxFGNum = useNTT ? Number(maxFG) : 0;
-      let f0: Float64Array | null = null;
-      let g0: Float64Array | null = null;
-      let f1: Float64Array | null = null;
-      let g1: Float64Array | null = null;
-      let k0: Float64Array | null = null;
-      let k1: Float64Array | null = null;
-      let p0: Float64Array | null = null;
-      let p1: Float64Array | null = null;
+      let loadedP1 = false;
       let kronW = 0;
       let fPack = _0n;
       let gPack = _0n;
       if (useNTT) {
-        const { t0 } = NTRU_NTT;
-        f0 = new Float64Array(n);
-        g0 = new Float64Array(n);
-        k0 = new Float64Array(n);
-        p0 = new Float64Array(n);
-        ntt26Load(f0, f, n, NTRU_P0, NTRU_INV_P0, t0.zetas);
-        ntt26Load(g0, g, n, NTRU_P0, NTRU_INV_P0, t0.zetas);
+        wasmNtt26LoadBig(w, 4, f, n, 0);
+        wasmNtt26LoadBig(w, 5, g, n, 0);
       } else if (n >= 16) {
         kronW = bigIntBitLen(maxFG) + 31 + logn + 2;
         fPack = packBalancedBig(f, kronW);
         gPack = packBalancedBig(g, kronW);
       }
 
-      const Fx = new Float64Array(n);
-      const Gx = new Float64Array(n);
-      const kNum = new Int32Array(n);
+      const kNumView = ip.subarray(3072, 3072 + n);
       while (true) {
         let scaleFG = _31n * (FGlen - _10n);
         for (let i = 0; i < n; i++) {
-          Fx[i] = Number(F[i] >> scaleFG);
-          Gx[i] = Number(G[i] >> scaleFG);
+          fp[FP_Z0 + i] = Number(F[i] >> scaleFG);
+          fp[FP_Z1 + i] = Number(G[i] >> scaleFG);
         }
-        flatFFT(Gx, logn);
-        flatFFT(Fx, logn);
-        for (let i = 0; i < hn; i++) {
-          const gr = Gx[i];
-          const gi = Gx[i + hn];
-          const r4 = rt4[i];
-          const i4 = rt4[i + hn];
-          const t2r = gr * r4 - gi * i4;
-          const t2i = gr * i4 + gi * r4;
-          const fr = Fx[i];
-          const fi = Fx[i + hn];
-          const r3 = rt3[i];
-          const i3 = rt3[i + hn];
-          const t1r = fr * r3 - fi * i3;
-          const t1i = fr * i3 + fi * r3;
-          const invN = rt5[i];
-          Gx[i] = (t2r + t1r) * invN;
-          Gx[i + hn] = (t2i + t1i) * invN;
-        }
-        flatIFFT(Gx, logn);
         const pdc = 2 ** Number(scaleFG - scalefg - scaleK);
-        let maxK = 0;
-        for (let i = 0; i < n; i++) {
-          const BOUND = 2147483647.0;
-          const val = Gx[i] * pdc;
-          if (!(val > -BOUND && val < BOUND)) return false;
-          const ki = Math.round(val) | 0;
-          kNum[i] = ki;
-          const aki = ki < 0 ? -ki : ki;
-          if (aki > maxK) maxK = aki;
-        }
+        const maxK = w.reduceStep(logn, pdc);
+        if (maxK < 0) return false;
         if (maxK > 0) {
           if (n <= 8) {
-            this.subMulSchool(n, F, f, kNum, scaleK);
-            this.subMulSchool(n, G, g, kNum, scaleK);
+            this.subMulSchool(n, F, f, kNumView, scaleK);
+            this.subMulSchool(n, G, g, kNumView, scaleK);
           } else if (useNTT && n * maxFGNum * maxK < NTRU_P01_HALF) {
-            const { t0, t1 } = NTRU_NTT;
             const onePrime = n * maxFGNum * maxK < NTRU_P0_HALF;
-            ntt26Load(k0!, kNum, n, NTRU_P0, NTRU_INV_P0, t0.zetas);
+            for (let i = 0; i < n; i++) ip[i] = kNumView[i];
+            w.ntt26Load(0, n, 0);
             if (onePrime) {
-              ntt26MulInv(p0!, k0!, f0!, n, logn, NTRU_P0, NTRU_INV_P0, t0);
-              for (let i = 0; i < n; i++) {
-                let v = p0![i];
-                if (v > NTRU_P0_HALF) v -= NTRU_P0;
-                F[i] -= BigInt(v) << scaleK;
-              }
-              ntt26MulInv(p0!, k0!, g0!, n, logn, NTRU_P0, NTRU_INV_P0, t0);
-              for (let i = 0; i < n; i++) {
-                let v = p0![i];
-                if (v > NTRU_P0_HALF) v -= NTRU_P0;
-                G[i] -= BigInt(v) << scaleK;
-              }
+              w.ntt26MulInv(1, 0, 4, logn, 0, 1);
+              for (let i = 0; i < n; i++) F[i] -= BigInt(ip[1024 + i]) << scaleK;
+              w.ntt26MulInv(1, 0, 5, logn, 0, 1);
+              for (let i = 0; i < n; i++) G[i] -= BigInt(ip[1024 + i]) << scaleK;
             } else {
-              if (f1 === null) {
-                f1 = new Float64Array(n);
-                g1 = new Float64Array(n);
-                k1 = new Float64Array(n);
-                p1 = new Float64Array(n);
-                ntt26Load(f1, f, n, NTRU_P1, NTRU_INV_P1, t1.zetas);
-                ntt26Load(g1, g, n, NTRU_P1, NTRU_INV_P1, t1.zetas);
+              if (!loadedP1) {
+                wasmNtt26LoadBig(w, 6, f, n, 1);
+                wasmNtt26LoadBig(w, 7, g, n, 1);
+                loadedP1 = true;
               }
-              ntt26Load(k1!, kNum, n, NTRU_P1, NTRU_INV_P1, t1.zetas);
-              ntt26MulInv(p0!, k0!, f0!, n, logn, NTRU_P0, NTRU_INV_P0, t0);
-              ntt26MulInv(p1!, k1!, f1, n, logn, NTRU_P1, NTRU_INV_P1, t1);
-              for (let i = 0; i < n; i++) F[i] -= BigInt(crt26(p0![i], p1![i])) << scaleK;
-              ntt26MulInv(p0!, k0!, g0!, n, logn, NTRU_P0, NTRU_INV_P0, t0);
-              ntt26MulInv(p1!, k1!, g1!, n, logn, NTRU_P1, NTRU_INV_P1, t1);
-              for (let i = 0; i < n; i++) G[i] -= BigInt(crt26(p0![i], p1![i])) << scaleK;
+              for (let i = 0; i < n; i++) ip[2048 + i] = kNumView[i];
+              w.ntt26Load(2, n, 1);
+              w.ntt26MulInv(1, 0, 4, logn, 0, 0);
+              w.ntt26MulInv(3, 2, 6, logn, 1, 0);
+              w.ntt26CRT(1, 3, FP_Z0, n);
+              for (let i = 0; i < n; i++) F[i] -= BigInt(fp[FP_Z0 + i]) << scaleK;
+              w.ntt26MulInv(1, 0, 5, logn, 0, 0);
+              w.ntt26MulInv(3, 2, 7, logn, 1, 0);
+              w.ntt26CRT(1, 3, FP_Z0, n);
+              for (let i = 0; i < n; i++) G[i] -= BigInt(fp[FP_Z0 + i]) << scaleK;
             }
           } else {
             if (kronW === 0) {
@@ -2128,7 +1549,7 @@ function genFalcon(opts: FalconOpts): Falcon {
               fPack = packBalancedBig(f, kronW);
               gPack = packBalancedBig(g, kronW);
             }
-            const kPack = packBalancedI32(kNum, kronW);
+            const kPack = packBalancedI32(kNumView, kronW);
             const kf = unpackBalancedNegacyclic(fPack * kPack, n, kronW);
             const kg = unpackBalancedNegacyclic(gPack * kPack, n, kronW);
             for (let i = 0; i < n; i++) {
@@ -2177,33 +1598,11 @@ function genFalcon(opts: FalconOpts): Falcon {
       return this.reduce(logn, f, g, F, G, logn_top);
     }
     private solve(f: SPoly, g: SPoly) {
-      // Algorithm 5: NTRUGen(φ, q)
-      // (Page 34)
-      // Require: A monic polynomial φ ∈ Z[x] of degree n, a modulus q
-      // Ensure: Polynomials f, g, F, G
-      // 1: σ{f,g} ← 1.17√q/2n ▷ σ{f,g} is chosen so that E[||(f, g)||] = 1.17√q
-      // 2: for i from 0 to n-1 do
-      // 3:     fᵢ ← DZ,σ{f,g},0 ▷ See also (3.29)
-      // 4:     gᵢ ← DZ,σ{f,g},0
-      // 5: f ← Σᵢ fᵢxⁱ ▷ f ∈ Z[x]/(φ)
-      // 6: g ← Σᵢ gᵢxⁱ ▷ g ∈ Z[x]/(φ)
-      // 7: if NTT(f) contains 0 as a coefficient then ▷ Check that f is invertible mod q
-      // 8:     restart
-      // 9: γ ← max{||(g, -f)||, ||( (qf*)/(ff*+gg*), (qg*)/(ff*+gg*) )||}
-      //    ▷ Using (3.9) with (3.8) or (3.10)
-      // 10: if γ > 1.17√q then ▷ Check that γ = ||B||_GS is short
-      // 11:     restart
-      // 12: F, G ← NTRUSolve_{n,q}(f, g) ▷ Computing F, G such that fG - gF = q mod φ
-      // 13: if (F, G) = ⊥ then
-      // 14:     restart
-      // 15: return f, g, F, G
       const n = 1 << logn;
       const bf = Array.from(f).map(BigInt);
       const bg = Array.from(g).map(BigInt);
       const bF = new Array(n);
       const bG = new Array(n);
-      // 12: F, G ← NTRUSolve_{n,q}(f, g)
-      //     ▷ Computing F, G such that fG - gF = q mod φ
       if (!this.solveBranch(logn, bf, bg, bF, bG)) return false;
       const F = new Int8Array(n);
       const G = new Int8Array(n);
@@ -2217,73 +1616,29 @@ function genFalcon(opts: FalconOpts): Falcon {
       return [F, G];
     }
     generate(): [SPoly, SPoly, SPoly, SPoly, IPoly] {
+      const w = getFalconWasm();
       try {
-        let max = 1_000_000;
-        let curr = 0;
-        while (true) {
-          if (curr++ === max) throw new Error("can't generate key");
-          const f = this.polyGauss();
-          const g = this.polyGauss();
-          let lim = 1 << (opts.fgBits - 1);
-          for (let u = 0; u < N; u++) {
-            if (f[u] >= lim || f[u] <= -lim || g[u] >= lim || g[u] <= -lim) {
-              lim = -1;
-              break;
-            }
-          }
-          if (lim < 0) continue;
-          const normf = smallSqnorm(f, N);
-          const normg = smallSqnorm(g, N);
-          const norm = (normf + normg) | -((normf | normg) >>> 31);
-          // Cheap integer prefilter for the same 1.17^2*q Gram-Schmidt bound;
-          // ceil(BNORM_MAX) = 16823.
-          if (norm >= 16823) continue;
-          const hn = N >> 1;
-          const rt1 = new Float64Array(N);
-          const rt2 = new Float64Array(N);
-          for (let u = 0; u < N; u++) {
-            rt1[u] = f[u];
-            rt2[u] = g[u];
-          }
-          flatFFT(rt1, logn);
-          flatFFT(rt2, logn);
-          for (let u = 0; u < hn; u++) {
-            const r1 = rt1[u];
-            const i1 = rt1[u + hn];
-            const r2 = rt2[u];
-            const i2 = rt2[u + hn];
-            const invN = 1.0 / (r1 * r1 + i1 * i1 + r2 * r2 + i2 * i2);
-            rt1[u] = r1 * Q * invN;
-            rt1[u + hn] = -i1 * Q * invN;
-            rt2[u] = r2 * Q * invN;
-            rt2[u + hn] = -i2 * Q * invN;
-          }
-          flatIFFT(rt1, logn);
-          flatIFFT(rt2, logn);
-          // Separate reals and then imaginary to enforce numerical stability
-          let bnorm = 0;
-          for (let u = 0; u < hn; u++) {
-            bnorm += rt1[u] * rt1[u];
-            bnorm += rt2[u] * rt2[u];
-          }
-          for (let u = 0; u < hn; u++) {
-            bnorm += rt1[u + hn] * rt1[u + hn];
-            bnorm += rt2[u + hn] * rt2[u + hn];
-          }
-          if (!(bnorm < BNORM_MAX)) continue;
-          let pub;
-          try {
-            pub = computePublic(f, g);
-          } catch (_) {
-            continue;
-          }
+        w.kgShakeInit();
+        wasmAbsorbBytes(w, this.seed, true);
+        w.kgShakeFinalize();
+        let remaining = 1_000_000;
+        while (remaining > 0) {
+          const ok = w.kgSampleCandidate(this.logn, opts.fgBits, remaining);
+          if (!ok) throw new Error("can't generate key");
+          remaining--;
+          const f = new Int8Array(N);
+          const g = new Int8Array(N);
+          const pub = new Uint16Array(N);
+          f.set(w.sPolys.subarray(0, N));
+          g.set(w.sPolys.subarray(1024, 1024 + N));
+          pub.set(w.pkOut.subarray(0, N));
           const solved = this.solve(f, g);
           if (solved === false) continue;
           return [f, g, solved[0], solved[1], pub]; // f g F G h
         }
+        throw new Error("can't generate key");
       } finally {
-        this.shake.destroy();
-        this.rngBuf.fill(0);
+        w.wipe();
       }
     }
   }
@@ -2471,556 +1826,38 @@ function genFalcon(opts: FalconOpts): Falcon {
   const SignatureCoder = (opts.padded ? SignatureCoderPadded : SignatureCoderBasic)(logn);
   const detachedCoder = SignatureCoderDetached(logn);
 
-  function computePublic(f: SPoly, g: SPoly): IPoly {
-    const fNtt = new Int32Array(N);
-    const invF = new Int32Array(N);
-    const h = new Int32Array(N);
-    try {
-      for (let i = 0; i < N; i++) {
-        fNtt[i] = f[i];
-        h[i] = g[i];
-      }
-      nttForward(fNtt, N);
-      batchInvertNTT(fNtt, invF, N, false); // invF[i] = f_i^-1 * R
-      nttForward(h, N);
-      for (let i = 0; i < N; i++) h[i] = mont16Q(Math.imul(barrettQ(h[i]), invF[i]));
-      nttInverse(h, N, fMont, z1fMont);
-      const res = new Uint16Array(N);
-      for (let i = 0; i < N; i++) res[i] = canonQ(h[i]);
-      return res;
-    } finally {
-      fNtt.fill(0);
-      invF.fill(0);
-      h.fill(0);
-    }
-  }
+  const throwSignErr = (code: number): never => {
+    if (code === -1) throw new RangeError('invalid secretKey: non-invertible f');
+    if (code === -2) throw new Error('Coefficient out of bounds');
+    if (code === -3) throw new RangeError('invalid secretKey: invalid NTRU basis');
+    if (code === -4) throw new RangeError('invalid secretKey: sampler sigma out of range');
+    throw new Error('Falcon signing retry limit exceeded');
+  };
 
-  // Reconstruct the omitted secret-key limb G as g*F/f mod q, then mirror round-3 Falcon's centered
-  // reduction and small-coefficient check. Validate the exact basis before using it for signing.
-  function completePrivate(f: SPoly, g: SPoly, F: SPoly): Int8Array {
-    const t1 = new Int32Array(N);
-    const t2 = new Int32Array(N);
-    const tt = new Int32Array(N);
-    const invF = new Int32Array(N);
-    const G = new Int8Array(N);
-    try {
-      for (let i = 0; i < N; i++) {
-        t1[i] = g[i];
-        t2[i] = F[i];
-        tt[i] = f[i];
-      }
-      nttForward(tt, N);
-      batchInvertNTT(tt, invF, N, true); // invF[i] = f_i^-1 * R^2
-      nttForward(t1, N);
-      nttForward(t2, N);
-      for (let i = 0; i < N; i++) {
-        const gF = mont16Q(Math.imul(barrettQ(t1[i]), barrettQ(t2[i]))); // g*F*R^-1
-        t1[i] = mont16Q(Math.imul(gF, invF[i])); // g*F/f (normal domain)
-      }
-      nttInverse(t1, N, fMont, z1fMont);
-      for (let u = 0; u < N; u++) {
-        let w = canonQ(t1[u]);
-        // This mirrors round-3 Falcon's secret-key G reconstruction, not a generic centered reduction
-        // helper: the threshold is floor(q/2), and w = Qhalf maps to -Qhalf - 1 here on purpose.
-        w -= Q & ~-((w - Qhalf) >>> 31);
-        const gi = w | 0;
-        if (gi < -127 || gi > 127) {
-          cleanBytes(G);
-          throw new Error('Coefficient out of bounds');
-        }
-        G[u] = gi;
-      }
-      // In Z[x]/(x^N + 1), f*G - g*F - q vanishes modulo q by construction. Each
-      // coefficient has magnitude at most 2 * N * 127^2 + q, below q * CHECK_Q.
-      // Vanishing modulo the second prime therefore proves exact equality.
-      for (let i = 0; i < N; i++) {
-        t1[i] = f[i];
-        t2[i] = g[i];
-        tt[i] = F[i];
-        invF[i] = G[i];
-      }
-      checkNTTForward(t1, N);
-      checkNTTForward(t2, N);
-      checkNTTForward(tt, N);
-      checkNTTForward(invF, N);
-      let mismatch = 0;
-      for (let i = 0; i < N; i++)
-        mismatch |= (Math.imul(t1[i], invF[i]) - Math.imul(t2[i], tt[i]) - Q) % CHECK_Q;
-      if (mismatch !== 0) {
-        cleanBytes(G);
-        throw new RangeError('invalid secretKey: invalid NTRU basis');
-      }
-      return G;
-    } finally {
-      t1.fill(0);
-      t2.fill(0);
-      tt.fill(0);
-      invF.fill(0);
-    }
-  }
-  function hashToPointInto(
-    nonce: Uint8Array,
-    msg: Uint8Array,
-    out: Int32Array | Uint16Array
-  ): void {
-    const h = shake256.create().update(nonce).update(msg);
-    const blockLen = Math.ceil((2 * N + (N >>> 3)) / shake256.blockLen) * shake256.blockLen;
-    const block = new Uint8Array(blockLen);
-    const kQ = 5 * Q;
-    try {
-      let i = 0;
-      while (i < N) {
-        h.xofInto(block);
-        for (let p = 0; p < blockLen && i < N; p += 2) {
-          const w = (block[p] << 8) | block[p + 1];
-          if (w < kQ) {
-            let r = w;
-            if (r >= 24578) r -= 24578;
-            if (r >= 24578) r -= 24578;
-            if (r >= Q) r -= Q;
-            out[i++] = r;
-          }
-        }
-      }
-    } finally {
-      h.destroy();
-      cleanBytes(block);
-    }
-  }
-  function HashToPoint(nonce: Uint8Array, msg: Uint8Array): IPoly {
-    const c = new Uint16Array(N);
-    hashToPointInto(nonce, msg, c);
-    return c;
-  }
-  // Flat Float64Array Falcon fast Fourier sampler with scalar-register ChaCha20 PRNG.
-  class FFSampler {
-    private logn: number;
-    private sigMin: number;
-    // Shake
-    private shake: ReturnType<typeof shake256.create>;
-    private shakeBuf: Uint8Array;
-    private seedWords: Uint32Array;
-    private ctrView: DataView;
-    // ChaCha (8 interleaved blocks = 512 bytes)
-    private ctrLo = 0;
-    private ctrHi = 0;
-    private buf: Uint8Array;
-    private buf32: Uint32Array;
-    private pos: number;
-    // Precomputed LDL* tree + caller-owned recursion scratch
-    private tree: Float64Array<ArrayBuffer>;
-    private scratch: Float64Array<ArrayBuffer>;
-
-    constructor(
-      logn: number,
-      seed: Uint8Array,
-      b00: Float64Array,
-      b01: Float64Array,
-      b10: Float64Array,
-      b11: Float64Array
-    ) {
-      this.logn = logn;
-      this.sigMin = SIGMA_MIN[logn];
-      this.tree = buildLDLTree(logn, b00, b01, b10, b11);
-      this.scratch = new Float64Array((1 << logn) * 8);
-      this.shake = shake256.create().update(seed);
-      this.shakeBuf = new Uint8Array(56);
-      this.seedWords = u32(this.shakeBuf.subarray(0, 48));
-      this.ctrView = createView(this.shakeBuf.subarray(48, 56));
-      this.buf = new Uint8Array(512);
-      this.buf32 = u32(this.buf);
-      this.pos = 512;
-    }
-    destroy() {
-      this.shake.destroy();
-      cleanBytes(this.shakeBuf, this.buf);
-      this.tree.fill(0);
-      this.scratch.fill(0);
-    }
-    private refill(): void {
-      const sw = this.seedWords;
-      const s4 = sw[0];
-      const s5 = sw[1];
-      const s6 = sw[2];
-      const s7 = sw[3];
-      const s8 = sw[4];
-      const s9 = sw[5];
-      const s10 = sw[6];
-      const s11 = sw[7];
-      const s12 = sw[8];
-      const s13 = sw[9];
-      const s14b = sw[10];
-      const s15b = sw[11];
-      const out32 = this.buf32;
-      let lo = this.ctrLo;
-      let hi = this.ctrHi;
-      for (let i = 0; i < 8; i++) {
-        const s14 = s14b ^ lo;
-        const s15 = s15b ^ hi;
-        lo = (lo + 1) >>> 0;
-        if (lo === 0) hi = (hi + 1) >>> 0;
-        let x0 = CHACHA_SIGMA0;
-        let x1 = CHACHA_SIGMA1;
-        let x2 = CHACHA_SIGMA2;
-        let x3 = CHACHA_SIGMA3;
-        let x4 = s4;
-        let x5 = s5;
-        let x6 = s6;
-        let x7 = s7;
-        let x8 = s8;
-        let x9 = s9;
-        let x10 = s10;
-        let x11 = s11;
-        let x12 = s12;
-        let x13 = s13;
-        let x14 = s14;
-        let x15 = s15;
-        for (let r = 0; r < 10; r++) {
-          x0 = (x0 + x4) | 0;
-          x12 ^= x0;
-          x12 = (x12 << 16) | (x12 >>> 16);
-          x8 = (x8 + x12) | 0;
-          x4 ^= x8;
-          x4 = (x4 << 12) | (x4 >>> 20);
-          x0 = (x0 + x4) | 0;
-          x12 ^= x0;
-          x12 = (x12 << 8) | (x12 >>> 24);
-          x8 = (x8 + x12) | 0;
-          x4 ^= x8;
-          x4 = (x4 << 7) | (x4 >>> 25);
-          x1 = (x1 + x5) | 0;
-          x13 ^= x1;
-          x13 = (x13 << 16) | (x13 >>> 16);
-          x9 = (x9 + x13) | 0;
-          x5 ^= x9;
-          x5 = (x5 << 12) | (x5 >>> 20);
-          x1 = (x1 + x5) | 0;
-          x13 ^= x1;
-          x13 = (x13 << 8) | (x13 >>> 24);
-          x9 = (x9 + x13) | 0;
-          x5 ^= x9;
-          x5 = (x5 << 7) | (x5 >>> 25);
-          x2 = (x2 + x6) | 0;
-          x14 ^= x2;
-          x14 = (x14 << 16) | (x14 >>> 16);
-          x10 = (x10 + x14) | 0;
-          x6 ^= x10;
-          x6 = (x6 << 12) | (x6 >>> 20);
-          x2 = (x2 + x6) | 0;
-          x14 ^= x2;
-          x14 = (x14 << 8) | (x14 >>> 24);
-          x10 = (x10 + x14) | 0;
-          x6 ^= x10;
-          x6 = (x6 << 7) | (x6 >>> 25);
-          x3 = (x3 + x7) | 0;
-          x15 ^= x3;
-          x15 = (x15 << 16) | (x15 >>> 16);
-          x11 = (x11 + x15) | 0;
-          x7 ^= x11;
-          x7 = (x7 << 12) | (x7 >>> 20);
-          x3 = (x3 + x7) | 0;
-          x15 ^= x3;
-          x15 = (x15 << 8) | (x15 >>> 24);
-          x11 = (x11 + x15) | 0;
-          x7 ^= x11;
-          x7 = (x7 << 7) | (x7 >>> 25);
-          x0 = (x0 + x5) | 0;
-          x15 ^= x0;
-          x15 = (x15 << 16) | (x15 >>> 16);
-          x10 = (x10 + x15) | 0;
-          x5 ^= x10;
-          x5 = (x5 << 12) | (x5 >>> 20);
-          x0 = (x0 + x5) | 0;
-          x15 ^= x0;
-          x15 = (x15 << 8) | (x15 >>> 24);
-          x10 = (x10 + x15) | 0;
-          x5 ^= x10;
-          x5 = (x5 << 7) | (x5 >>> 25);
-          x1 = (x1 + x6) | 0;
-          x12 ^= x1;
-          x12 = (x12 << 16) | (x12 >>> 16);
-          x11 = (x11 + x12) | 0;
-          x6 ^= x11;
-          x6 = (x6 << 12) | (x6 >>> 20);
-          x1 = (x1 + x6) | 0;
-          x12 ^= x1;
-          x12 = (x12 << 8) | (x12 >>> 24);
-          x11 = (x11 + x12) | 0;
-          x6 ^= x11;
-          x6 = (x6 << 7) | (x6 >>> 25);
-          x2 = (x2 + x7) | 0;
-          x13 ^= x2;
-          x13 = (x13 << 16) | (x13 >>> 16);
-          x8 = (x8 + x13) | 0;
-          x7 ^= x8;
-          x7 = (x7 << 12) | (x7 >>> 20);
-          x2 = (x2 + x7) | 0;
-          x13 ^= x2;
-          x13 = (x13 << 8) | (x13 >>> 24);
-          x8 = (x8 + x13) | 0;
-          x7 ^= x8;
-          x7 = (x7 << 7) | (x7 >>> 25);
-          x3 = (x3 + x4) | 0;
-          x14 ^= x3;
-          x14 = (x14 << 16) | (x14 >>> 16);
-          x9 = (x9 + x14) | 0;
-          x4 ^= x9;
-          x4 = (x4 << 12) | (x4 >>> 20);
-          x3 = (x3 + x4) | 0;
-          x14 ^= x3;
-          x14 = (x14 << 8) | (x14 >>> 24);
-          x9 = (x9 + x14) | 0;
-          x4 ^= x9;
-          x4 = (x4 << 7) | (x4 >>> 25);
-        }
-        // Interleave like Falcon's AVX2 layout (by u32 chunks from 8 parallel chacha20).
-        out32[i] = (x0 + CHACHA_SIGMA0) | 0;
-        out32[i + 8] = (x1 + CHACHA_SIGMA1) | 0;
-        out32[i + 16] = (x2 + CHACHA_SIGMA2) | 0;
-        out32[i + 24] = (x3 + CHACHA_SIGMA3) | 0;
-        out32[i + 32] = (x4 + s4) | 0;
-        out32[i + 40] = (x5 + s5) | 0;
-        out32[i + 48] = (x6 + s6) | 0;
-        out32[i + 56] = (x7 + s7) | 0;
-        out32[i + 64] = (x8 + s8) | 0;
-        out32[i + 72] = (x9 + s9) | 0;
-        out32[i + 80] = (x10 + s10) | 0;
-        out32[i + 88] = (x11 + s11) | 0;
-        out32[i + 96] = (x12 + s12) | 0;
-        out32[i + 104] = (x13 + s13) | 0;
-        out32[i + 112] = (x14 + s14) | 0;
-        out32[i + 120] = (x15 + s15) | 0;
-      }
-      this.ctrLo = lo;
-      this.ctrHi = hi;
-      swap32IfBE(out32);
-      this.pos = 0;
-    }
-    private samplerZ(mu: number, isigma: number): number {
-      const s = Math.floor(mu);
-      const r = mu - s;
-      const dss = isigma * isigma * 0.5;
-      const ccs = isigma * this.sigMin;
-      const buf = this.buf;
-      for (;;) {
-        if (this.pos > 503) this.refill();
-        const p = this.pos;
-        this.pos = p + 9;
-        const v0 = buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16);
-        const v1 = buf[p + 3] | (buf[p + 4] << 8) | (buf[p + 5] << 16);
-        const v2 = buf[p + 6] | (buf[p + 7] << 8) | (buf[p + 8] << 16);
-        let z0 = 0;
-        for (let i = 0; i < 54; i += 3) {
-          let cc = (v0 - GAUSS0[i + 2]) >>> 31;
-          cc = (((v1 - GAUSS0[i + 1]) | 0) - cc) >>> 31;
-          cc = (((v2 - GAUSS0[i]) | 0) - cc) >>> 31;
-          z0 += cc;
-        }
-        if (this.pos >= 512) this.refill();
-        const b = buf[this.pos++] & 1;
-        const z = (((z0 << 1) + 1) & -b) - z0;
-        let x = z - r;
-        x = x * x * dss - z0 * z0 * 0.1508650488753727203494747755;
-        // Algorithm 14: BerExp(x, ccs)
-        let sh = Math.trunc(x * 1.4426950408889633870046509401);
-        const rx = x - sh * 0.69314718055994530941723212146;
-        let e = ApproxExp(rx, ccs) * 2147483648.0;
-        let z1 = e | 0;
-        let z0b = ((e - z1) * 4294967296.0) | 0;
-        z1 = (z1 << 1) | (z0b >>> 31);
-        z0b <<= 1;
-        sh = (sh | ((63 - sh) >>> 26)) & 63;
-        const sm = -(sh >>> 5) | 0;
-        z0b ^= sm & (z0b ^ z1);
-        z1 &= ~sm;
-        sh &= 31;
-        z0b = (z0b >>> sh) | ((z1 << (31 - sh)) << 1);
-        z1 >>>= sh;
-        let accepted = false;
-        for (let j = 0; j < 2; j++) {
-          let decided = false;
-          for (let bi = 24; bi >= 0; bi -= 8) {
-            if (this.pos >= 512) this.refill();
-            const w = buf[this.pos++];
-            const bz = (z1 >>> bi) & 0xff;
-            if (w !== bz) {
-              accepted = w < bz;
-              decided = true;
-              break;
-            }
-          }
-          if (decided) break;
-          z1 = z0b;
-        }
-        if (accepted) return s + z;
-      }
-    }
-    private ffsampRec(
-      z0b: Float64Array,
-      z0Off: number,
-      z1b: Float64Array,
-      z1Off: number,
-      t0b: Float64Array,
-      t0Off: number,
-      t1b: Float64Array,
-      t1Off: number,
-      tOff: number,
-      l: number,
-      sOff: number
-    ): void {
-      if (l === 0) {
-        const leaf = this.tree[tOff];
-        z0b[z0Off] = this.samplerZ(t0b[t0Off], leaf);
-        z1b[z1Off] = this.samplerZ(t1b[t1Off], leaf);
-        return;
-      }
-      const nl = 1 << l;
-      const hn = nl >> 1;
-      const sub = ffldlTreeSize(l - 1);
-      const sc = this.scratch;
-      const tree = this.tree;
-      const t1_0 = sOff;
-      const t1_1 = t1_0 + hn;
-      const z1_0 = t1_1 + hn;
-      const z1_1 = z1_0 + hn;
-      splitFFTf(sc, t1_0, sc, t1_1, t1b, t1Off, l);
-      this.ffsampRec(sc, z1_0, sc, z1_1, sc, t1_0, sc, t1_1, tOff + nl + sub, l - 1, z1_1 + hn);
-      mergeFFTf(z1b, z1Off, sc, z1_0, sc, z1_1, l);
-      // t0tmp = t0 + (t1 - z1) * l_node
-      const tmp = sOff;
-      for (let i = 0; i < hn; i++) {
-        const dRe = t1b[t1Off + i] - z1b[z1Off + i];
-        const dIm = t1b[t1Off + i + hn] - z1b[z1Off + i + hn];
-        const lRe = tree[tOff + i];
-        const lIm = tree[tOff + i + hn];
-        sc[tmp + i] = t0b[t0Off + i] + (lRe * dRe - lIm * dIm);
-        sc[tmp + i + hn] = t0b[t0Off + i + hn] + (lRe * dIm + lIm * dRe);
-      }
-      const t0_0 = tmp + nl;
-      const t0_1 = t0_0 + hn;
-      splitFFTf(sc, t0_0, sc, t0_1, sc, tmp, l);
-      this.ffsampRec(sc, tmp, sc, tmp + hn, sc, t0_0, sc, t0_1, tOff + nl, l - 1, sOff + (nl << 1));
-      mergeFFTf(z0b, z0Off, sc, tmp, sc, tmp + hn, l);
-    }
-    sampleInto(t0f: Float64Array, t1f: Float64Array, z0: Float64Array, z1: Float64Array): void {
-      this.shake.xofInto(this.shakeBuf);
-      swap32IfBE(this.seedWords);
-      this.ctrLo = this.ctrView.getUint32(0, true);
-      this.ctrHi = this.ctrView.getUint32(4, true);
-      // prng_init starts every attempt on the new stream. Refill on the first read.
-      this.pos = 512;
-      this.ffsampRec(z0, 0, z1, 0, t0f, 0, t1f, 0, 0, this.logn, 0);
-    }
-  }
-
-  // Shared signing core over a validated hash point `hm` and sampler `seed`.
-  // `accept` receives each short candidate `s2` and returns a non-null result to accept it.
-  const signPoint = <T>(
+  // Shared WASM signing core: expects hm already loaded in w.hmBuf (or passed in).
+  const signWasm = (
     sk: Uint8Array,
-    hm: IPoly,
+    hm: IPoly | null,
     seed: Uint8Array,
-    accept: (s2: Int16Array<ArrayBuffer>) => T | null
-  ): T => {
+    maxLen: number,
+    compress: boolean
+  ): Uint8Array<ArrayBuffer> | Int16Array<ArrayBuffer> => {
     const [f, g, F] = secretKeyCoder.decode(sk);
+    const w = getFalconWasm();
     try {
-      const G = completePrivate(f, g, F);
-      const hn = N >> 1;
-      const b00 = new Float64Array(N);
-      const b01 = new Float64Array(N);
-      const b10 = new Float64Array(N);
-      const b11 = new Float64Array(N);
-      const t0t = new Float64Array(N);
-      const t0f = new Float64Array(N);
-      const t1f = new Float64Array(N);
-      const z0 = new Float64Array(N);
-      const z1 = new Float64Array(N);
-      const t2 = new Float64Array(N);
-      const t3 = new Float64Array(N);
-      const s2 = new Int16Array(N);
-      let sampler: FFSampler | undefined;
-      try {
-        for (let i = 0; i < N; i++) {
-          b00[i] = g[i];
-          b01[i] = -f[i];
-          b10[i] = G[i];
-          b11[i] = -F[i];
-          t0t[i] = hm[i];
-        }
-        flatFFT(b00, logn);
-        flatFFT(b01, logn);
-        flatFFT(b10, logn);
-        flatFFT(b11, logn);
-        flatFFT(t0t, logn);
-        for (let i = 0; i < hn; i++) {
-          const aRe = t0t[i];
-          const aIm = t0t[i + hn];
-          const r11 = b11[i];
-          const i11 = b11[i + hn];
-          t0f[i] = (aRe * r11 - aIm * i11) * F_INV_Q;
-          t0f[i + hn] = (aRe * i11 + aIm * r11) * F_INV_Q;
-          const r01 = b01[i];
-          const i01 = b01[i + hn];
-          t1f[i] = (aRe * r01 - aIm * i01) * F_MINUS_INV_Q;
-          t1f[i + hn] = (aRe * i01 + aIm * r01) * F_MINUS_INV_Q;
-        }
-        t0t.fill(0);
-        sampler = new FFSampler(logn, seed, b00, b01, b10, b11);
-        for (let attempt = 0; attempt < MAX_SIGN_ATTEMPTS; attempt++) {
-          sampler.sampleInto(t0f, t1f, z0, z1);
-          // t2 = b00*z0 + b10*z1, t3 = b11*z1 + b01*z0
-          for (let i = 0; i < hn; i++) {
-            const z0r = z0[i];
-            const z0i = z0[i + hn];
-            const z1r = z1[i];
-            const z1i = z1[i + hn];
-            const r00 = b00[i];
-            const i00 = b00[i + hn];
-            const r10 = b10[i];
-            const i10 = b10[i + hn];
-            t2[i] = z0r * r00 - z0i * i00 + (z1r * r10 - z1i * i10);
-            t2[i + hn] = z0r * i00 + z0i * r00 + (z1r * i10 + z1i * r10);
-            const r01 = b01[i];
-            const i01 = b01[i + hn];
-            const r11 = b11[i];
-            const i11 = b11[i + hn];
-            t3[i] = z1r * r11 - z1i * i11 + (z0r * r01 - z0i * i01);
-            t3[i + hn] = z1r * i11 + z1i * r11 + (z0r * i01 + z0i * r01);
-          }
-          flatIFFT(t2, logn);
-          flatIFFT(t3, logn);
-          let sqn = 0;
-          for (let i = 0; i < hn; i++) {
-            sqn += (hm[i] - (Math.round(t2[i]) | 0)) ** 2;
-            sqn += (hm[hn + i] - (Math.round(t2[hn + i]) | 0)) ** 2;
-            const z = -Math.round(t3[i]);
-            sqn += z * z;
-            s2[i] = z & 0xffff;
-            const z2 = -Math.round(t3[hn + i]);
-            sqn += z2 * z2;
-            s2[i + hn] = z2 & 0xffff;
-          }
-          if (!(sqn <= L2BOUND[logn])) continue;
-          const out = accept(s2);
-          if (out !== null) return out;
-        }
-        throw new Error('Falcon signing retry limit exceeded');
-      } finally {
-        cleanBytes(s2);
-        sampler?.destroy();
-        z0.fill(0);
-        z1.fill(0);
-        t2.fill(0);
-        t3.fill(0);
-        t0t.fill(0);
-        t0f.fill(0);
-        t1f.fill(0);
-        b00.fill(0);
-        b01.fill(0);
-        b10.fill(0);
-        b11.fill(0);
-        cleanBytes(G);
-      }
+      w.sPolys.set(f, 0);
+      w.sPolys.set(g, 1024);
+      w.sPolys.set(F, 2048);
+      if (hm !== null) w.hmBuf.set(hm, 0);
+      w.shakeInit();
+      wasmAbsorbBytes(w, seed);
+      w.shakeFinalize();
+      const res = w.signPoint(logn, maxLen, compress ? 1 : 0);
+      if (res < 0) throwSignErr(res);
+      if (compress) return w.ioBuf.slice(0, res);
+      return w.s2Out.slice(0, N);
     } finally {
+      w.wipe();
       cleanBytes(f, g, F);
     }
   };
@@ -3040,9 +1877,16 @@ function genFalcon(opts: FalconOpts): Falcon {
       // The provider runs after the msg/secretKey checks above and returns the public 40-byte
       // nonce r and the sampler seed, in that order.
       const { nonce, seed } = coins(ownedSk, msg);
-      const hm = HashToPoint(nonce, msg); // 2: c ← HashToPoint(r||m, q, n)
+      const w = getFalconWasm();
       try {
-        const s2 = signPoint(ownedSk, hm, seed, (raw) => compEncode(raw, N, maxLen));
+        // Compute c <- HashToPoint(r || m, q, n) directly into w.hmBuf
+        w.nonce.set(nonce, 0);
+        w.shakeInit();
+        w.shakeAbsorbNonce();
+        wasmAbsorbBytes(w, msg);
+        w.shakeFinalize();
+        w.hashToPointFromShake(logn);
+        const s2 = signWasm(ownedSk, null, seed, maxLen, true) as Uint8Array<ArrayBuffer>;
         return { s2, nonce, msg };
       } finally {
         cleanBytes(seed);
@@ -3052,44 +1896,22 @@ function genFalcon(opts: FalconOpts): Falcon {
     }
   };
 
-  // Decodes a public key into h. Throws on a wrong tag or a non-canonical coefficient; callers
-  // decide whether to translate those failures into false or an exception.
-  const decodePublicKey = (pk: Uint8Array): Int32Array => {
-    if (pk[0] !== logn) throw wrongTag(logn, pk[0]);
-    const h = new Int32Array(N);
-    decodePK14Into(pk, 1, h);
-    return h;
-  };
-  // Algorithm 16: Verify(m, sig, pk, [β²]), after decoding and hashing. `h` is consumed.
-  // Callers must pass owned snapshots with |s2[i]| < Q and 0 <= c0[i] < Q.
-  const verifyPoint = (h: Int32Array, s2: Int16Array, c0: Int32Array | Uint16Array): boolean => {
-    nttForward(h, N);
-    const s1 = new Int32Array(N);
-    for (let i = 0; i < N; i++) s1[i] = s2[i];
-    nttForward(s1, N);
-    for (let i = 0; i < N; i++) s1[i] = mont16Q(Math.imul(s1[i], barrettQ(h[i])));
-    nttInverse(s1, N, fR2Mont, z1fR2Mont);
-    let sq = 0 >>> 0;
-    let ng = 0 >>> 0;
-    for (let i = 0; i < N; i++) {
-      // The norm needs the exactly centered residue in [-6144, 6144]. barrettQ() only returns it
-      // for |v| <= 30721; test/misc/unrolled-falcon.js proves |s1[i]| + q - 1 stays below that.
-      const z1 = barrettQ((s1[i] - c0[i]) | 0);
-      sq = (sq + (Math.imul(z1, z1) >>> 0)) >>> 0;
-      ng |= sq;
-      const z2 = s2[i];
-      sq = (sq + (Math.imul(z2, z2) >>> 0)) >>> 0;
-      ng |= sq;
-    }
-    if (ng & 0x80000000) sq = 0xffffffff;
-    return sq <= L2BOUND[logn];
-  };
-
   const verifyRaw = (pk: Uint8Array, s2: Int16Array, nonce: Uint8Array, msg: Uint8Array) => {
-    const h = decodePublicKey(pk);
-    const c0 = new Uint16Array(N);
-    hashToPointInto(nonce, msg, c0); // c0 = HashToPoint(r || m)
-    return verifyPoint(h, s2, c0);
+    const w = getFalconWasm();
+    w.s2Out.set(s2, 0);
+    w.nonce.set(nonce, 0);
+    if (pk.length + msg.length <= 4096) {
+      w.ioBuf.set(pk, 0);
+      w.ioBuf.set(msg, pk.length);
+      return w.verifyFast(logn, pk.length, msg.length) === 1;
+    }
+    w.shakeInit();
+    w.shakeAbsorbNonce();
+    wasmAbsorbBytes(w, msg);
+    w.shakeFinalize();
+    w.hashToPointFromShake(logn);
+    w.ioBuf.set(pk, 0);
+    return w.verifyPoint(logn) === 1;
   };
 
   const info = Object.freeze({ type: 'falcon' });
@@ -3209,13 +2031,15 @@ function genFalcon(opts: FalconOpts): Falcon {
   const getPublicKey = (sk: Uint8Array): Uint8Array<ArrayBuffer> => {
     abytes(sk, secretKeyCoder.bytesLen, 'secretKey');
     const [f, g, F] = secretKeyCoder.decode(sk);
+    const w = getFalconWasm();
     try {
-      const h = computePublic(f, g);
+      w.sPolys.set(f, 0);
+      w.sPolys.set(g, 1024);
+      if (w.getPublicKey(logn) !== 0) throw new RangeError('invalid secretKey: non-invertible f');
+      return w.ioBuf.slice(0, publicKeyCoder.bytesLen);
+    } finally {
+      w.wipe();
       cleanBytes(f, g, F);
-      return publicKeyCoder.encode(h);
-    } catch (e) {
-      cleanBytes(f, g, F);
-      throw e;
     }
   };
   const sign = (
@@ -3358,7 +2182,7 @@ function genFalcon(opts: FalconOpts): Falcon {
           : internalOpts.random!(48);
         try {
           abytes(seed, 48, 'seed');
-          return signPoint(ownedSk, hm, seed, (raw) => raw.slice());
+          return signWasm(ownedSk, hm, seed, 0, false) as Int16Array<ArrayBuffer>;
         } finally {
           if (ownSeed) cleanBytes(seed);
         }
@@ -3375,13 +2199,11 @@ function genFalcon(opts: FalconOpts): Falcon {
       // Public verify only gets decoded s2 (|s2[i]| <= 2047), but here the caller gives any s2.
       // A coefficient of q or more, in absolute value, is never part of a short s2.
       for (let i = 0; i < N; i++) if (ownedS2[i] >= Q || ownedS2[i] <= -Q) return false;
-      let h: Int32Array;
-      try {
-        h = decodePublicKey(ownedPk);
-      } catch {
-        return false; // wrong tag or non-canonical coefficient
-      }
-      return verifyPoint(h, ownedS2, hm);
+      const w = getFalconWasm();
+      w.ioBuf.set(ownedPk, 0);
+      w.s2Out.set(ownedS2, 0);
+      w.hmBuf.set(hm, 0);
+      return w.verifyPoint(logn) === 1;
     },
   });
   const res = {
@@ -3516,4 +2338,7 @@ export const __tests: any = /* @__PURE__ */ (() =>
     falcon512padded: (falcon512padded as any).__test,
     falcon1024: (falcon1024 as any).__test,
     falcon1024padded: (falcon1024padded as any).__test,
+    nttForward,
+    nttInverse,
+    checkNTTForward,
   }))();

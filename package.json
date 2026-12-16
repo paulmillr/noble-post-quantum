@@ -5,6 +5,7 @@
   "files": [
     "*.js",
     "*.d.ts",
+    "targets",
     "src"
   ],
   "dependencies": {
@@ -13,6 +14,7 @@
     "@noble/hashes": "2.5.0"
   },
   "devDependencies": {
+    "@awasm/compiler": "0.2.1",
     "@paulmillr/jsbt": "0.7.3",
     "bismar": "0.1.9",
     "@types/node": "26.2.0",
@@ -24,9 +26,10 @@
   "scripts": {
     "benchmark": "node benchmark/pq.ts",
     "benchmark:size": "bismar -bsm",
-    "build": "tsc",
+    "build": "npm run build:targets && tsc",
+    "build:targets": "node scripts/build-targets.ts",
     "check": "jsbt-check",
-    "build:clean": "rm *.{js,d.ts} 2> /dev/null",
+    "build:clean": "rm -rf targets *.{js,d.ts} 2> /dev/null",
     "format": "prettier --write 'src/**/*.{js,ts}' 'test/**/*.{js,ts,mjs}'",
     "test": "node test/misc/unrolled-mldsa.js --check && node test/misc/unrolled-mlkem.js --check && node test/misc/unrolled-falcon.js --check && node --no-warnings test/index.ts",
     "test:bun": "bun test/index.ts",
@@ -41,6 +44,7 @@
     "./ml-dsa.js": "./ml-dsa.js",
     "./ml-kem.js": "./ml-kem.js",
     "./slh-dsa.js": "./slh-dsa.js",
+    "./slh-dsa-threads.js": "./slh-dsa-threads.js",
     "./utils.js": "./utils.js",
     "./webcrypto.js": "./webcrypto.js"
   },

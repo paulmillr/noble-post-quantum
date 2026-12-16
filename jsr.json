@@ -9,6 +9,7 @@
     "./ml-dsa.js": "./src/ml-dsa.ts",
     "./ml-kem.js": "./src/ml-kem.ts",
     "./slh-dsa.js": "./src/slh-dsa.ts",
+    "./slh-dsa-threads.js": "./src/slh-dsa-threads.ts",
     "./utils.js": "./src/utils.ts",
     "./webcrypto.js": "./src/webcrypto.ts"
   },

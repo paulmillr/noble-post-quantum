@@ -8,17 +8,16 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
-import { shake128, shake256 } from '@awasm/noble';
+import { shake256 } from '@awasm/noble';
 import { abool } from '@noble/hashes/utils.js';
+import mlDsaWasm from './targets/wasm/ml-dsa.ts';
 import {
   abytes,
   type CHash,
   checkHash,
   checkOptKeys,
   cleanBytes,
-  copyBytes,
   type CryptoKeys,
-  equalBytes,
   getMessage,
   getMessagePrehash,
   randomBytes,
@@ -263,19 +262,6 @@ function mulNTTInto(dst: Int32Array, a: Int32Array, aOff: number, b: Int32Array)
   }
 }
 
-// Branchless centered-norm check for polynomials already centered in `(-Q/2, Q/2]`.
-// Scans all N coefficients with no early exit inside a polynomial.
-function polyChknormCentered(p: Int32Array, off: number, B: number): boolean {
-  let bad = 0;
-  for (let i = off; i < off + N; i++) {
-    const v = p[i];
-    const m = v >> 31;
-    const abs = (v ^ m) - m;
-    bad |= (B - 1 - abs) >> 31;
-  }
-  return bad !== 0;
-}
-
 // Center lazy coefficients in place: `[-Q, Q]` (NTT^-1 output) -> `[-Q/2, Q/2]`.
 // Branchless: one conditional `+Q`, then one conditional `-Q`.
 function polyCenter(p: Int32Array): void {
@@ -478,173 +464,6 @@ function unpackZ20(out: Int32Array, outOff: number, src: Uint8Array, srcOff: num
 }
 // END generated ML-DSA bit-packers
 
-const EXPAND_A_INIT_BLOCKS = 5; // 5 * 168 = 840 bytes = 280 candidates
-const EXPAND_ETA_INIT_BLOCKS = 2; // 2 * 136 = 272 bytes = 544 half-bytes
-
-// FIPS 204 Algorithm 30 (RejNTTPoly) block consumer: parses 3-byte triples from `b[bOff..bEnd)`.
-function parseRejNTT(
-  out: Int32Array,
-  outOff: number,
-  cnt: number,
-  b: Uint8Array,
-  bOff: number,
-  bEnd: number
-): number {
-  for (let p = bOff; p < bEnd && cnt < N; p += 3) {
-    const t = (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16)) & 0x7fffff;
-    if (t < Q) out[outOff + cnt++] = t;
-  }
-  return cnt;
-}
-
-// Batched FIPS 204 Algorithm 30 (ExpandA) via `shake128.parallel()`.
-function expandABatch(rho: Uint8Array, coords: readonly [number, number][], out: Int32Array): void {
-  const count = coords.length;
-  const blockLen = 168;
-  const initLen = EXPAND_A_INIT_BLOCKS * blockLen;
-  const packed = new Uint8Array(count * 34);
-  const msgs = new Array<Uint8Array>(count);
-  for (let idx = 0; idx < count; idx++) {
-    const base = idx * 34;
-    packed.set(rho, base);
-    packed[base + 32] = coords[idx][0];
-    packed[base + 33] = coords[idx][1];
-    msgs[idx] = packed.subarray(base, base + 34);
-  }
-  const xofBuf = new Uint8Array(count * initLen);
-  let extraBlk: Uint8Array | undefined;
-  try {
-    shake128.parallel(msgs, { dkLen: initLen, out: xofBuf });
-    for (let idx = 0; idx < count; idx++) {
-      const polyOff = idx * N;
-      const laneOff = idx * initLen;
-      let cnt = parseRejNTT(out, polyOff, 0, xofBuf, laneOff, laneOff + initLen);
-      if (cnt < N) {
-        if (!extraBlk) extraBlk = new Uint8Array(blockLen);
-        const h = shake128.create().update(msgs[idx]);
-        try {
-          for (let k = 0; k < EXPAND_A_INIT_BLOCKS; k++) h.xofInto(extraBlk);
-          while (cnt < N) {
-            h.xofInto(extraBlk);
-            cnt = parseRejNTT(out, polyOff, cnt, extraBlk, 0, blockLen);
-          }
-        } finally {
-          h.destroy();
-        }
-      }
-    }
-  } finally {
-    packed.fill(0);
-    xofBuf.fill(0);
-    if (extraBlk) extraBlk.fill(0);
-  }
-}
-
-// FIPS 204 Algorithm 31 (RejBoundedPoly) block consumer.
-function parseRejBounded(
-  out: Int32Array,
-  outOff: number,
-  cnt: number,
-  eta: number,
-  b: Uint8Array,
-  bOff: number,
-  bEnd: number
-): number {
-  if (eta === 2) {
-    for (let p = bOff; p < bEnd && cnt < N; p++) {
-      const byte = b[p];
-      const t0 = byte & 0x0f;
-      const t1 = byte >> 4;
-      // Branchless `t % 5` for t in 0..14 via `(205 * t) >> 10` (exact floor(t / 5)).
-      if (t0 < 15) out[outOff + cnt++] = 2 - (t0 - ((205 * t0) >> 10) * 5);
-      if (t1 < 15 && cnt < N) out[outOff + cnt++] = 2 - (t1 - ((205 * t1) >> 10) * 5);
-    }
-  } else {
-    for (let p = bOff; p < bEnd && cnt < N; p++) {
-      const byte = b[p];
-      const t0 = byte & 0x0f;
-      const t1 = byte >> 4;
-      if (t0 < 9) out[outOff + cnt++] = 4 - t0;
-      if (t1 < 9 && cnt < N) out[outOff + cnt++] = 4 - t1;
-    }
-  }
-  return cnt;
-}
-
-// Batched FIPS 204 Algorithm 31 (ExpandS) via `shake256.parallel()`.
-function expandEtaBatch(rhoPrime: Uint8Array, count: number, eta: number, out: Int32Array): void {
-  const blockLen = 136;
-  const initLen = EXPAND_ETA_INIT_BLOCKS * blockLen;
-  const packed = new Uint8Array(count * 66);
-  const msgs = new Array<Uint8Array>(count);
-  for (let idx = 0; idx < count; idx++) {
-    const base = idx * 66;
-    packed.set(rhoPrime, base);
-    packed[base + 64] = idx & 0xff;
-    packed[base + 65] = (idx >> 8) & 0xff;
-    msgs[idx] = packed.subarray(base, base + 66);
-  }
-  const xofBuf = new Uint8Array(count * initLen);
-  let extraBlk: Uint8Array | undefined;
-  try {
-    shake256.parallel(msgs, { dkLen: initLen, out: xofBuf });
-    for (let idx = 0; idx < count; idx++) {
-      const polyOff = idx * N;
-      const laneOff = idx * initLen;
-      let cnt = parseRejBounded(out, polyOff, 0, eta, xofBuf, laneOff, laneOff + initLen);
-      if (cnt < N) {
-        if (!extraBlk) extraBlk = new Uint8Array(blockLen);
-        const h = shake256.create().update(msgs[idx]);
-        try {
-          for (let k = 0; k < EXPAND_ETA_INIT_BLOCKS; k++) h.xofInto(extraBlk);
-          while (cnt < N) {
-            h.xofInto(extraBlk);
-            cnt = parseRejBounded(out, polyOff, cnt, eta, extraBlk, 0, blockLen);
-          }
-        } finally {
-          h.destroy();
-        }
-      }
-    }
-  } finally {
-    packed.fill(0);
-    xofBuf.fill(0);
-    if (extraBlk) extraBlk.fill(0);
-  }
-}
-
-// FIPS 204 Algorithm 29 (SampleInBall): polynomial in {-1, 0, 1} with Hamming weight TAU <= 60.
-function sampleInBall(seed: Uint8Array, tau: number, out: Int32Array): void {
-  out.fill(0);
-  const h = shake256.create().update(seed);
-  const st = new Uint8Array(136);
-  try {
-    h.xofInto(st);
-    let signsLo = (st[0] | (st[1] << 8) | (st[2] << 16) | (st[3] << 24)) >>> 0;
-    let signsHi = (st[4] | (st[5] << 8) | (st[6] << 16) | (st[7] << 24)) >>> 0;
-    let pos = 8;
-    const start = N - tau;
-    for (let i = start; i < N; i++) {
-      let b: number;
-      do {
-        if (pos >= 136) {
-          h.xofInto(st);
-          pos = 0;
-        }
-        b = st[pos++];
-      } while (b > i);
-      out[i] = out[b];
-      const bit = i - start < 32 ? signsLo & 1 : signsHi & 1;
-      if (i - start < 32) signsLo >>>= 1;
-      else signsHi >>>= 1;
-      out[b] = 1 - (bit << 1);
-    }
-  } finally {
-    h.destroy();
-    st.fill(0);
-  }
-}
-
 // Decompose-based rounding kernels (FIPS 204 §7.4: HighBits / LowBits / UseHint) specialized for
 // one `gamma2`. Kept outside getDilithium() so tests can sweep each kernel over the whole lazy
 // range its callers produce, not just canonical `[0, Q-1]` inputs.
@@ -836,95 +655,13 @@ function getDilithium(opts_: DilithiumOpts): DSA {
   if (![2, 4].includes(ETA)) throw new Error('Wrong ETA');
   if (![GAMMA1_17, GAMMA1_19].includes(GAMMA1)) throw new Error('Wrong GAMMA1');
   if (![GAMMA2_1, GAMMA2_2].includes(GAMMA2)) throw new Error('Wrong GAMMA2');
-  const BETA = TAU * ETA;
-  const isGamma2_2 = GAMMA2 === GAMMA2_2;
-  const INV_Q = 1 / Q;
-  const { highBitsAndPackW1, lowBitsSub, useHintAndPackW1 } = getRounding(GAMMA2);
 
   const ETA_POLY_BYTES = ETA === 2 ? 96 : 128;
   const Z_POLY_BYTES = GAMMA1 === GAMMA1_17 ? 576 : 640;
-  const W1_POLY_BYTES = isGamma2_2 ? 128 : 192;
   const PK_LEN = 32 + K * 320;
   const SK_LEN = 32 + 32 + TR_BYTES + (L + K) * ETA_POLY_BYTES + K * 416;
   const SIG_LEN = C_TILDE_BYTES + L * Z_POLY_BYTES + OMEGA + K;
-
-  const packEta = ETA === 2 ? packEta2 : packEta4;
-  const unpackEta = ETA === 2 ? unpackEta2 : unpackEta4;
-  const packZ = GAMMA1 === GAMMA1_17 ? packZ18 : packZ20;
-  const unpackZ = GAMMA1 === GAMMA1_17 ? unpackZ18 : unpackZ20;
-
-  // Fused float64 row dot product `w[wOff..wOff+255] = sum_{j=0}^{L-1} A[i][j] * z[j] mod Q`.
-  // Worst-case unreduced magnitude is `7 * Q * 9*Q = 63*Q^2 ≈ 4.42e15 < 2^53` (exact in float64),
-  // with quotient `<= 63*Q < 2^29 << 2^31`, so one reduction suffices and outputs lie in `[-Q, Q]`.
-  const matRowMul = (
-    w: Int32Array,
-    wOff: number,
-    A: Int32Array,
-    aRow: number,
-    z: Int32Array
-  ): void => {
-    const a0 = aRow;
-    const a1 = aRow + 256;
-    const a2 = aRow + 512;
-    const a3 = aRow + 768;
-    if (L === 7) {
-      const a4 = aRow + 1024;
-      const a5 = aRow + 1280;
-      const a6 = aRow + 1536;
-      for (let c = 0; c < N; c++) {
-        const sum =
-          A[a0 + c] * z[c] +
-          A[a1 + c] * z[256 + c] +
-          A[a2 + c] * z[512 + c] +
-          A[a3 + c] * z[768 + c] +
-          A[a4 + c] * z[1024 + c] +
-          A[a5 + c] * z[1280 + c] +
-          A[a6 + c] * z[1536 + c];
-        w[wOff + c] = (sum - ((sum * INV_Q) | 0) * Q) | 0;
-      }
-    } else if (L === 5) {
-      const a4 = aRow + 1024;
-      for (let c = 0; c < N; c++) {
-        const sum =
-          A[a0 + c] * z[c] +
-          A[a1 + c] * z[256 + c] +
-          A[a2 + c] * z[512 + c] +
-          A[a3 + c] * z[768 + c] +
-          A[a4 + c] * z[1024 + c];
-        w[wOff + c] = (sum - ((sum * INV_Q) | 0) * Q) | 0;
-      }
-    } else {
-      for (let c = 0; c < N; c++) {
-        const sum =
-          A[a0 + c] * z[c] +
-          A[a1 + c] * z[256 + c] +
-          A[a2 + c] * z[512 + c] +
-          A[a3 + c] * z[768 + c];
-        w[wOff + c] = (sum - ((sum * INV_Q) | 0) * Q) | 0;
-      }
-    }
-  };
-
-  const aCoords: [number, number][] = [];
-  for (let i = 0; i < K; i++) for (let j = 0; j < L; j++) aCoords.push([j, i]);
-
-  // Batched FIPS 204 Algorithm 34 (ExpandMask): squeeze L * Z_POLY_BYTES via `shake256.parallel()`.
-  const expandMaskBatch = (
-    kappa: number,
-    maskPacked: Uint8Array,
-    maskMsgs: Uint8Array[],
-    maskBuf: Uint8Array,
-    y: Int32Array
-  ): void => {
-    for (let i = 0; i < L; i++) {
-      const base = i * 66;
-      const k = kappa + i;
-      maskPacked[base + 64] = k & 0xff;
-      maskPacked[base + 65] = (k >> 8) & 0xff;
-    }
-    shake256.parallel(maskMsgs, { dkLen: Z_POLY_BYTES, out: maskBuf });
-    for (let i = 0; i < L; i++) unpackZ(y, i * N, maskBuf, i * Z_POLY_BYTES);
-  };
+  const MAX_INLINE_MSG = 4096;
 
   const signRandBytes = 32;
   // API & argument positions are exactly as in FIPS204.
@@ -938,88 +675,35 @@ function getDilithium(opts_: DilithiumOpts): DSA {
       signRand: signRandBytes,
     }),
     keygen: (seed?: Uint8Array) => {
-      // H(ξ || IntegerToBytes(k, 1) || IntegerToBytes(l, 1), 128)
-      const seedDst = new Uint8Array(32 + 2);
       const randSeed = seed === undefined;
-      if (randSeed) seed = randomBytes(32);
-      abytes(seed!, 32, 'seed');
-      seedDst.set(seed!);
-      if (randSeed) cleanBytes(seed!);
-      seedDst[32] = K;
-      seedDst[33] = L;
-
-      const seedExpanded = new Uint8Array(128);
-      const s = new Int32Array((L + K) * N);
-      const s1Hat = new Int32Array(L * N);
-      const A = new Int32Array(K * L * N);
-      const t = new Int32Array(N);
-      const t0 = new Int32Array(N);
-      const t1 = new Int32Array(N);
+      const s = randSeed ? randomBytes(32) : seed;
+      const w = mlDsaWasm();
+      const seg = w.segments;
       try {
-        shake256(seedDst, { dkLen: 128, out: seedExpanded });
-        const rho = seedExpanded.subarray(0, 32);
-        const rhoPrime = seedExpanded.subarray(32, 96);
-        const K_ = seedExpanded.subarray(96, 128);
-
-        expandEtaBatch(rhoPrime, L + K, ETA, s);
-        s1Hat.set(s.subarray(0, L * N));
-        for (let i = 0; i < L; i++) nttForward(s1Hat, i * N);
-        expandABatch(rho, aCoords, A);
-
-        const publicKey = new Uint8Array(PK_LEN);
-        publicKey.set(rho, 0);
-        const secretKey = new Uint8Array(SK_LEN);
-        secretKey.set(rho, 0);
-        secretKey.set(K_, 32);
-        let skOff = 64 + TR_BYTES;
-        for (let i = 0; i < L + K; i++, skOff += ETA_POLY_BYTES)
-          packEta(secretKey, skOff, s, i * N);
-
-        for (let i = 0, pkOff = 32; i < K; i++, pkOff += 320, skOff += 416) {
-          // t ← NTT^-1(A * NTT(s1)) + s2
-          matRowMul(t, 0, A, i * L * N, s1Hat);
-          nttInverse(t, 0);
-          power2RoundInto(t1, t0, t, s, (L + i) * N);
-          packT1(publicKey, pkOff, t1);
-          packT0(secretKey, skOff, t0);
-        }
-        // tr ← H(pk, 512) directly into secretKey[64..64+TR_BYTES)
-        shake256(publicKey, { dkLen: TR_BYTES, out: secretKey.subarray(64, 64 + TR_BYTES) });
-        return { publicKey, secretKey };
+        abytes(s, 32, 'seed');
+        seg.seed.set(s, 0);
+        w.keygen(K, L, ETA);
+        return {
+          publicKey: seg.pk.slice(0, PK_LEN),
+          secretKey: seg.sk.slice(0, SK_LEN),
+        };
       } finally {
-        cleanBytes(seedDst, seedExpanded, s, s1Hat, A, t, t0, t1);
+        w.wipe();
+        if (randSeed) cleanBytes(s);
       }
     },
     getPublicKey: (secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
       abytes(secretKey, SK_LEN, 'secretKey');
-      const rho = secretKey.subarray(0, 32);
-      const s1Hat = new Int32Array(L * N);
-      const s2 = new Int32Array(K * N);
-      const A = new Int32Array(K * L * N);
-      const tmp = new Int32Array(N);
-      const t1 = new Int32Array(N);
+      const w = mlDsaWasm();
+      const seg = w.segments;
       try {
-        let off = 64 + TR_BYTES;
-        for (let i = 0; i < L; i++, off += ETA_POLY_BYTES) {
-          unpackEta(s1Hat, i * N, secretKey, off);
-          nttForward(s1Hat, i * N);
+        seg.sk.set(secretKey);
+        if (w.getPublicKey(K, L, ETA)) {
+          throw new Error(`malformed key s1/s2 outside of ETA range [-${ETA}, ${ETA}]`);
         }
-        for (let i = 0; i < K; i++, off += ETA_POLY_BYTES) {
-          unpackEta(s2, i * N, secretKey, off);
-        }
-        expandABatch(rho, aCoords, A);
-        const publicKey = new Uint8Array(PK_LEN);
-        publicKey.set(rho, 0);
-        for (let i = 0, pkOff = 32; i < K; i++, pkOff += 320) {
-          matRowMul(tmp, 0, A, i * L * N, s1Hat);
-          nttInverse(tmp, 0);
-          // Only t1 is needed: t0 lands back in `tmp`, which is wiped below.
-          power2RoundInto(t1, tmp, tmp, s2, i * N);
-          packT1(publicKey, pkOff, t1);
-        }
-        return publicKey;
+        return seg.pk.slice(0, PK_LEN);
       } finally {
-        cleanBytes(s1Hat, s2, A, tmp, t1);
+        w.wipe();
       }
     },
     // NOTE: random is optional.
@@ -1031,11 +715,8 @@ function getDilithium(opts_: DilithiumOpts): DSA {
       opts = validateSigOpts(opts, INTERNAL_SIG_OPT_KEYS);
       opts = validateInternalOpts(opts, INTERNAL_SIG_OPT_KEYS);
       const { extraEntropy: random, externalMu = false } = opts;
-      // FIPS 204 external-mu mode expects the 64-byte message representative µ = H(tr || M).
       if (externalMu) abytes(msg, CRH_BYTES, 'mu');
       else abytes(msg, undefined, 'msg');
-      // Prepare entropy before touching decoded secrets: randomBytes() may throw, and an RNG
-      // failure must not leave expanded secret-polynomial copies behind.
       const ownRnd = random === false || random === undefined;
       const rnd =
         random === false
@@ -1043,171 +724,36 @@ function getDilithium(opts_: DilithiumOpts): DSA {
           : random === undefined
             ? randomBytes(signRandBytes)
             : (random as Uint8Array);
-      abytes(rnd, 32, 'extraEntropy');
-
-      const s1Hat = new Int32Array(L * N);
-      const s2Hat = new Int32Array(K * N);
-      const t0Hat = new Int32Array(K * N);
+      const w = mlDsaWasm();
+      const seg = w.segments;
+      let computedMu: Uint8Array | undefined;
       try {
+        abytes(rnd, 32, 'extraEntropy');
         abytes(secretKey, SK_LEN, 'secretKey');
-        let off = 64 + TR_BYTES;
-        for (let i = 0; i < L; i++, off += ETA_POLY_BYTES) {
-          unpackEta(s1Hat, i * N, secretKey, off);
-          nttForward(s1Hat, i * N);
+        seg.sk.set(secretKey);
+        seg.rnd.set(rnd);
+        let hasMu = 0;
+        let msgLen = 0;
+        if (externalMu) {
+          seg.mu.set(msg);
+          hasMu = 1;
+        } else if (msg.length <= MAX_INLINE_MSG) {
+          seg.msg.set(msg);
+          msgLen = msg.length;
+        } else {
+          const tr = secretKey.subarray(64, 64 + TR_BYTES);
+          computedMu = shake256.chunks([tr, msg], { dkLen: CRH_BYTES });
+          seg.mu.set(computedMu);
+          hasMu = 1;
         }
-        for (let i = 0; i < K; i++, off += ETA_POLY_BYTES) {
-          unpackEta(s2Hat, i * N, secretKey, off);
-          nttForward(s2Hat, i * N);
+        if (w.sign(K, L, ETA, GAMMA1, GAMMA2, TAU, OMEGA, C_TILDE_BYTES, hasMu, msgLen)) {
+          throw new Error(`malformed key s1/s2 outside of ETA range [-${ETA}, ${ETA}]`);
         }
-        for (let i = 0; i < K; i++, off += 416) {
-          unpackT0(t0Hat, i * N, secretKey, off);
-          nttForward(t0Hat, i * N);
-        }
-      } catch (error) {
-        // A malformed key must not strand entropy or partial secrets owned by the library.
-        cleanBytes(s1Hat, s2Hat, t0Hat);
-        if (ownRnd) cleanBytes(rnd);
-        throw error;
-      }
-
-      const rho = secretKey.subarray(0, 32);
-      const _K = secretKey.subarray(32, 64);
-      const tr = secretKey.subarray(64, 64 + TR_BYTES);
-
-      const A = new Int32Array(K * L * N);
-      const mu = externalMu ? msg : new Uint8Array(CRH_BYTES);
-      const rhoprime = new Uint8Array(CRH_BYTES);
-      const maskPacked = new Uint8Array(L * 66);
-      const maskMsgs = new Array<Uint8Array>(L);
-      const maskBuf = new Uint8Array(L * Z_POLY_BYTES);
-      const y = new Int32Array(L * N);
-      const zNtt = new Int32Array(L * N);
-      const w = new Int32Array(K * N);
-      const w1 = new Uint8Array(K * N);
-      const cTildeIn = new Uint8Array(CRH_BYTES + K * W1_POLY_BYTES);
-      const cTilde = new Uint8Array(C_TILDE_BYTES);
-      const cHat = new Int32Array(N);
-      const zOut = new Int32Array(L * N);
-      const tmp = new Int32Array(N);
-      const r0All = new Int32Array(K * N);
-      const hintBuf = new Uint8Array(OMEGA + K);
-
-      try {
-        // A ← ExpandA(ρ)
-        expandABatch(rho, aCoords, A);
-        // 6: µ ← H(tr || M, 512)
-        if (!externalMu) shake256.chunks([tr, msg], { dkLen: CRH_BYTES, out: mu });
-        // ρ′ ← H(K || rnd || µ, 512)
-        shake256.chunks([_K, rnd, mu], { dkLen: CRH_BYTES, out: rhoprime });
-        // Only wipe entropy we generated; caller-provided extraEntropy stays caller-owned.
-        if (ownRnd) cleanBytes(rnd);
-        cTildeIn.set(mu, 0);
-        for (let i = 0; i < L; i++) {
-          const base = i * 66;
-          maskPacked.set(rhoprime, base);
-          maskMsgs[i] = maskPacked.subarray(base, base + 66);
-        }
-
-        // Rejection sampling loop
-        main_loop: for (let kappa = 0; ;) {
-          // y ← ExpandMask(ρ′, κ)
-          expandMaskBatch(kappa, maskPacked, maskMsgs, maskBuf, y);
-          kappa += L;
-          zNtt.set(y);
-          for (let i = 0; i < L; i++) nttForward(zNtt, i * N);
-
-          // w ← NTT^-1(A ◦ NTT(y)), w1 ← HighBits(w), pack w1 into cTildeIn[64..]
-          for (let i = 0, w1PackOff = CRH_BYTES; i < K; i++, w1PackOff += W1_POLY_BYTES) {
-            const wOff = i * N;
-            matRowMul(w, wOff, A, i * L * N, zNtt);
-            nttInverse(w, wOff);
-            highBitsAndPackW1(w, wOff, w1, cTildeIn, w1PackOff);
-          }
-
-          // Commitment hash: c˜ ← H(µ || w1Encode(w1), 2λ)
-          shake256(cTildeIn, { dkLen: C_TILDE_BYTES, out: cTilde });
-          // Verifier's challenge: c ← SampleInBall(c˜); cˆ ← NTT(c)
-          sampleInBall(cTilde, TAU, cHat);
-          nttForward(cHat, 0);
-
-          // z ← y + NTT^-1(cˆ ◦ sˆ1); reject if ||z||∞ >= γ1 − β
-          for (let i = 0; i < L; i++) {
-            const zOff = i * N;
-            mulNTTInto(tmp, s1Hat, zOff, cHat);
-            nttInverse(tmp, 0);
-            polyCenter(tmp);
-            // Centered cs1 + y is strictly within (-Q/2, Q/2).
-            for (let c = 0; c < N; c++) zOut[zOff + c] = (tmp[c] + y[zOff + c]) | 0;
-            if (polyChknormCentered(zOut, zOff, GAMMA1 - BETA)) continue main_loop;
-          }
-
-          // FIPS 204 Algorithm 7 order: check all K polynomials of r0 = LowBits(w - cs2)
-          // before computing ct0 and hints, avoiding wasted work and t0 reads on r0 rejections.
-          for (let i = 0; i < K; i++) {
-            const rOff = i * N;
-            mulNTTInto(tmp, s2Hat, rOff, cHat);
-            nttInverse(tmp, 0);
-            lowBitsSub(r0All, rOff, w, tmp);
-            if (polyChknormCentered(r0All, rOff, GAMMA2 - BETA)) continue main_loop;
-          }
-
-          // Compute ct0, check ||ct0||∞ < γ2, and encode hints directly into hintBuf.
-          let cnt = 0;
-          hintBuf.fill(0);
-          for (let i = 0; i < K; i++) {
-            const hOff = i * N;
-            mulNTTInto(tmp, t0Hat, hOff, cHat);
-            nttInverse(tmp, 0);
-            polyCenter(tmp);
-            if (polyChknormCentered(tmp, 0, GAMMA2)) continue main_loop;
-            // Section 5.1 MakeHint on signed `r0 + ct0`: equivalent to
-            // `z > GAMMA2 || z < -GAMMA2 || (z === -GAMMA2 && w1 !== 0)`.
-            for (let c = 0; c < N; c++) {
-              const zSigned = (r0All[hOff + c] + tmp[c]) | 0;
-              if (
-                zSigned > GAMMA2 ||
-                zSigned < -GAMMA2 ||
-                (zSigned === -GAMMA2 && w1[hOff + c] !== 0)
-              ) {
-                if (cnt >= OMEGA) continue main_loop;
-                hintBuf[cnt++] = c;
-              }
-            }
-            hintBuf[OMEGA + i] = cnt;
-          }
-
-          // σ ← sigEncode(c˜, z mod±q, h)
-          const res = new Uint8Array(SIG_LEN);
-          res.set(cTilde, 0);
-          let sigOff = C_TILDE_BYTES;
-          for (let i = 0; i < L; i++, sigOff += Z_POLY_BYTES) packZ(res, sigOff, zOut, i * N);
-          res.set(hintBuf, sigOff);
-          return res;
-        }
+        return seg.sig.slice(0, SIG_LEN);
       } finally {
-        cleanBytes(
-          A,
-          s1Hat,
-          s2Hat,
-          t0Hat,
-          rhoprime,
-          maskPacked,
-          maskBuf,
-          y,
-          zNtt,
-          w,
-          w1,
-          cTildeIn,
-          cTilde,
-          cHat,
-          zOut,
-          tmp,
-          r0All,
-          hintBuf
-        );
+        w.wipe();
         if (ownRnd) cleanBytes(rnd);
-        // `externalMu` hands ownership of `mu` to the caller, so only wipe internally derived mu.
-        if (!externalMu) cleanBytes(mu);
+        if (computedMu !== undefined) cleanBytes(computedMu);
       }
     },
     verify: (
@@ -1218,92 +764,33 @@ function getDilithium(opts_: DilithiumOpts): DSA {
     ) => {
       opts = validateInternalOpts(opts, INTERNAL_VER_OPT_KEYS);
       const { externalMu = false } = opts;
-      // FIPS 204 external-mu mode expects the 64-byte message representative µ = H(tr || M).
       if (externalMu) abytes(msg, CRH_BYTES, 'mu');
       else abytes(msg, undefined, 'msg');
       abytes(publicKey, PK_LEN, 'publicKey');
-      // Wrong-length signatures are API misuse and throw; correctly-sized but malformed ones
-      // (e.g. a non-canonical hint encoding) are verification failures and return false below.
       abytes(sig, SIG_LEN, 'signature');
-
-      // Decode an owned snapshot, as falcon attached.open() does: c˜ is read again for the final
-      // comparison, and `sig` may be backed by SharedArrayBuffer or have subclass-overridden
-      // view methods. Every step must observe the same bytes.
-      const sigCopy = copyBytes(sig);
-      const cTilde = sigCopy.subarray(0, C_TILDE_BYTES);
-      const hintOff = C_TILDE_BYTES + L * Z_POLY_BYTES;
-
-      // Validate canonical hint encoding first (also enforces total 1s <= OMEGA).
-      let prevK = 0;
-      for (let i = 0; i < K; i++) {
-        const ki = sigCopy[hintOff + OMEGA + i];
-        if (ki < prevK || ki > OMEGA) return false;
-        for (let j = prevK + 1; j < ki; j++) {
-          if (sigCopy[hintOff + j] <= sigCopy[hintOff + j - 1]) return false;
+      const w = mlDsaWasm();
+      const seg = w.segments;
+      try {
+        seg.sig.set(sig);
+        seg.pk.set(publicKey);
+        let hasMu = 0;
+        let msgLen = 0;
+        if (externalMu) {
+          seg.mu.set(msg);
+          hasMu = 1;
+        } else if (msg.length <= MAX_INLINE_MSG) {
+          seg.msg.set(msg);
+          msgLen = msg.length;
+        } else {
+          const tr = shake256(publicKey, { dkLen: TR_BYTES });
+          const mu = shake256.chunks([tr, msg], { dkLen: CRH_BYTES });
+          seg.mu.set(mu);
+          hasMu = 1;
         }
-        prevK = ki;
+        return w.verify(K, L, ETA, GAMMA1, GAMMA2, TAU, OMEGA, C_TILDE_BYTES, hasMu, msgLen) === 1;
+      } finally {
+        w.wipe();
       }
-      for (let j = prevK; j < OMEGA; j++) if (sigCopy[hintOff + j] !== 0) return false;
-
-      // Decode z, check ||z||∞ < γ1 − β once, then NTT in place.
-      const z = new Int32Array(L * N);
-      for (let i = 0; i < L; i++) {
-        unpackZ(z, i * N, sigCopy, C_TILDE_BYTES + i * Z_POLY_BYTES);
-        if (polyChknormCentered(z, i * N, GAMMA1 - BETA)) return false;
-        nttForward(z, i * N);
-      }
-
-      const rho = publicKey.subarray(0, 32);
-      const tr = shake256(publicKey, { dkLen: TR_BYTES }); // 6: tr ← H(pk, 512)
-      const mu = externalMu ? msg : shake256.chunks([tr, msg], { dkLen: CRH_BYTES }); // 7: µ ← H(tr || M, 512)
-
-      // Compute verifier's challenge from c˜
-      const cHat = new Int32Array(N);
-      sampleInBall(cTilde, TAU, cHat);
-      nttForward(cHat, 0);
-
-      const A = new Int32Array(K * L * N);
-      expandABatch(rho, aCoords, A);
-
-      const c2In = new Uint8Array(CRH_BYTES + K * W1_POLY_BYTES);
-      c2In.set(mu, 0);
-      const acc = new Float64Array(N);
-      const wApprox = new Int32Array(N);
-      const t1Poly = new Int32Array(N);
-      const hRow = new Uint8Array(N);
-
-      for (let i = 0, hStart = 0, w1PackOff = CRH_BYTES; i < K; i++, w1PackOff += W1_POLY_BYTES) {
-        unpackT1(t1Poly, publicKey, 32 + i * 320);
-        for (let c = 0; c < N; c++) t1Poly[c] <<= D;
-        nttForward(t1Poly, 0);
-
-        // wApprox = NTT^-1(A[i] * z - c * t1[i] * 2^d)
-        acc.fill(0);
-        const aRow = i * L * N;
-        for (let j = 0; j < L; j++) {
-          const aOff = aRow + j * N;
-          const zOff = j * N;
-          for (let c = 0; c < N; c++) acc[c] += A[aOff + c] * z[zOff + c];
-        }
-        for (let c = 0; c < N; c++) {
-          const ti = t1Poly[c];
-          const ci = cHat[c];
-          const ct = (Math.imul(ti, ci) - Math.imul((ti * ci * INV_Q) | 0, Q)) | 0;
-          const sum = acc[c] - ct;
-          wApprox[c] = (sum - ((sum * INV_Q) | 0) * Q) | 0;
-        }
-        nttInverse(wApprox, 0);
-
-        const hEnd = sigCopy[hintOff + OMEGA + i];
-        for (let j = hStart; j < hEnd; j++) hRow[sigCopy[hintOff + j]] = 1;
-        useHintAndPackW1(wApprox, hRow, c2In, w1PackOff);
-        for (let j = hStart; j < hEnd; j++) hRow[sigCopy[hintOff + j]] = 0;
-        hStart = hEnd;
-      }
-
-      // c˜′ ← H(µ || w1Encode(w′1), 2λ)
-      const c2 = shake256(c2In, { dkLen: C_TILDE_BYTES });
-      return equalBytes(cTilde, c2);
     },
   });
   return Object.freeze({
@@ -1425,4 +912,16 @@ export const __tests: any = /* @__PURE__ */ (() =>
     polyCenter,
     power2RoundInto,
     getRounding,
+    packT1,
+    unpackT1,
+    packT0,
+    unpackT0,
+    packEta2,
+    unpackEta2,
+    packEta4,
+    unpackEta4,
+    packZ18,
+    unpackZ18,
+    packZ20,
+    unpackZ20,
   }))();

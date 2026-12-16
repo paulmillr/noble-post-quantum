@@ -20,7 +20,8 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
-import { sha3_256, sha3_512, shake128, shake256 } from '@awasm/noble';
+import { shake128 } from '@awasm/noble';
+import mlKemWasm from './targets/wasm/ml-kem.ts';
 import { abytes, copyBytes, equalBytes, getMask, type KEM, randomBytes } from './utils.ts';
 
 /** Key encapsulation mechanism interface */
@@ -498,23 +499,6 @@ function newSponge(): Sponge {
   return { b: new Uint8Array(168) };
 }
 
-// G(seed || k) = SHA3-512(33 bytes) -> 64 bytes.
-function hashG33(seed: Uint8Array, k: number, out: Uint8Array): void {
-  const input = new Uint8Array(33);
-  input.set(seed, 0);
-  input[32] = k;
-  try {
-    sha3_512(input, { out });
-  } finally {
-    input.fill(0);
-  }
-}
-
-// G(m || h) = SHA3-512(64 bytes) -> 64 bytes.
-function hashG64(m: Uint8Array, h: Uint8Array, out: Uint8Array): void {
-  sha3_512.chunks([m, h], { out });
-}
-
 // FIPS 203 Algorithm 7 block consumer: parses 3-byte triples from `b[bOff..bEnd)` into `out[off + j..]`.
 // Branchless rejection sampling for j < 255 avoids ~18.7% mispredicted branches per coeff.
 function parseSampleNTT(
@@ -552,8 +536,6 @@ function parseSampleNTT(
   return j;
 }
 
-const SAMPLE_NTT_INIT_BLOCKS = 3; // 3 * 168 = 504 bytes = 336 candidates (P(overflow) < 1e-5)
-
 // FIPS 203 Algorithm 7: SampleNTT(SHAKE128(rho || x || y)), rate = 168 (divisible by 3).
 function sampleNTT(
   s: Sponge,
@@ -578,53 +560,6 @@ function sampleNTT(
   } finally {
     h.destroy();
     seed.fill(0);
-  }
-}
-
-// Batched SampleNTT across all K*K matrix coordinates via `shake128.parallel()`.
-function sampleNTTBatch(
-  out: Int32Array,
-  rho: Uint8Array,
-  coords: readonly [number, number][]
-): void {
-  const count = coords.length;
-  const blockLen = 168;
-  const initLen = SAMPLE_NTT_INIT_BLOCKS * blockLen;
-  const packed = new Uint8Array(count * 34);
-  const msgs = new Array<Uint8Array>(count);
-  for (let idx = 0; idx < count; idx++) {
-    const base = idx * 34;
-    packed.set(rho, base);
-    packed[base + 32] = coords[idx][0];
-    packed[base + 33] = coords[idx][1];
-    msgs[idx] = packed.subarray(base, base + 34);
-  }
-  const xofBuf = new Uint8Array(count * initLen);
-  let extraBlk: Uint8Array | undefined;
-  try {
-    shake128.parallel(msgs, { dkLen: initLen, out: xofBuf });
-    for (let idx = 0; idx < count; idx++) {
-      const polyOff = idx * N;
-      const laneOff = idx * initLen;
-      let j = parseSampleNTT(out, polyOff, 0, xofBuf, laneOff, laneOff + initLen);
-      if (j < N) {
-        if (!extraBlk) extraBlk = new Uint8Array(blockLen);
-        const h = shake128.create().update(msgs[idx]);
-        try {
-          for (let k = 0; k < SAMPLE_NTT_INIT_BLOCKS; k++) h.xofInto(extraBlk);
-          while (j < N) {
-            h.xofInto(extraBlk);
-            j = parseSampleNTT(out, polyOff, j, extraBlk, 0, blockLen);
-          }
-        } finally {
-          h.destroy();
-        }
-      }
-    }
-  } finally {
-    packed.fill(0);
-    xofBuf.fill(0);
-    if (extraBlk) extraBlk.fill(0);
   }
 }
 
@@ -657,37 +592,6 @@ function cbd3(out: Int32Array, off: number, buf: Uint8Array): void {
     out[j + 1] = ((d >>> 6) & 7) - ((d >>> 9) & 7);
     out[j + 2] = ((d >>> 12) & 7) - ((d >>> 15) & 7);
     out[j + 3] = ((d >>> 18) & 7) - ((d >>> 21) & 7);
-  }
-}
-
-type CbdFn = (out: Int32Array, off: number, buf: Uint8Array) => void;
-
-// Batched PRF_eta(seed, startNonce..startNonce+count-1) via `shake256.parallel()` fused with CBD.
-function sampleCBDBatch(
-  out: Int32Array,
-  outOff: number,
-  seed: Uint8Array,
-  startNonce: number,
-  count: number,
-  eta: number,
-  cbd: CbdFn
-): void {
-  const dkLen = 64 * eta;
-  const packed = new Uint8Array(count * 33);
-  const msgs = new Array<Uint8Array>(count);
-  for (let i = 0; i < count; i++) {
-    const base = i * 33;
-    packed.set(seed, base);
-    packed[base + 32] = startNonce + i;
-    msgs[i] = packed.subarray(base, base + 33);
-  }
-  const prfBuf = new Uint8Array(count * dkLen);
-  try {
-    const views = shake256.parallel(msgs, { dkLen, out: prfBuf });
-    for (let i = 0; i < count; i++) cbd(out, outOff + i * N, views[i]);
-  } finally {
-    packed.fill(0);
-    prfBuf.fill(0);
   }
 }
 
@@ -750,20 +654,8 @@ export type MLKEM = KEM & { prepare: (publicKey: Uint8Array) => KEMPrepared };
  * practical here by re-encrypting and comparing ciphertexts. It copies the selected key into an
  * owned 32-byte buffer and wipes both candidates. JS/JIT provides no constant-time guarantees.
  */
-type PackFn = (out: Uint8Array, outOff: number, p: Int32Array) => void;
-type UnpackFn = (out: Int32Array, src: Uint8Array, srcOff: number) => void;
-
-type KyberCoders = {
-  cPackU: PackFn;
-  uDecompU: UnpackFn;
-  cPackV: PackFn;
-  uDecompV: UnpackFn;
-  cbd1: CbdFn;
-};
-
-function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
+function createKyber(params: KEMParam): MLKEM {
   const { K, ETA1, du, dv } = params;
-  const { cPackU, uDecompU, cPackV, uDecompV, cbd1 } = coders;
   const dkPkeLen = 384 * K;
   const pkLen = dkPkeLen + 32;
   const skLen = 2 * dkPkeLen + 96;
@@ -772,92 +664,9 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
   const ctLen = K * duBytes + dvBytes;
   const msgLen = 32;
   const seedLen = 64;
-
-  const keygenCoords: [number, number][] = [];
-  const encryptCoords: [number, number][] = [];
-  for (let i = 0; i < K; i++) {
-    for (let j = 0; j < K; j++) {
-      keygenCoords.push([j, i]);
-      encryptCoords.push([i, j]);
-    }
-  }
-
-  // Algorithm 14 (K-PKE.Encrypt) core with read-only tHat and optional cached A.
-  // Neither tHat nor A is mutated, allowing prepared keys to reuse them without copying.
-  const encryptCore = (
-    tHat: Int32Array,
-    A: Int32Array | null,
-    rho: Uint8Array | null,
-    msg: Uint8Array,
-    seed: Uint8Array
-  ): Uint8Array<ArrayBuffer> => {
-    const rAndE = new Int32Array((2 * K + 1) * N);
-    const rHatG = new Int32Array(K * 128);
-    const tmp = new Int32Array(N);
-    const polyM = new Int32Array(N);
-    const ownedA = A === null ? new Int32Array(K * K * N) : null;
-    try {
-      if (ETA1 === 2) {
-        sampleCBDBatch(rAndE, 0, seed, 0, 2 * K + 1, 2, cbd2);
-      } else {
-        sampleCBDBatch(rAndE, 0, seed, 0, K, ETA1, cbd1);
-        sampleCBDBatch(rAndE, K * N, seed, K, K + 1, 2, cbd2);
-      }
-      for (let i = 0; i < K; i++) nttForward(rAndE, i * N);
-      precomputeBaseMulG(rAndE, rHatG, K);
-      const matA = A !== null ? A : ownedA!;
-      if (ownedA !== null) sampleNTTBatch(ownedA, rho!, encryptCoords);
-      const cipherText = new Uint8Array(ctLen);
-      // u = NTT^-1(A^T ◦ rHat) + e1
-      for (let i = 0; i < K; i++) {
-        baseMulDotG(tmp, matA, i * K * N, rAndE, rHatG, K);
-        nttInverse(tmp, 0);
-        const eOff = (K + i) * N;
-        for (let m = 0; m < N; m++) tmp[m] = barrettCanon((tmp[m] + rAndE[eOff + m]) | 0);
-        cPackU(cipherText, i * duBytes, tmp);
-      }
-      // v = NTT^-1(tHat^T ◦ rHat) + e2 + Decompress_1(msg)
-      baseMulDotG(tmp, tHat, 0, rAndE, rHatG, K);
-      nttInverse(tmp, 0);
-      const e2Off = 2 * K * N;
-      unpackDecompress1(polyM, msg, 0);
-      for (let m = 0; m < N; m++) tmp[m] = barrettCanon((tmp[m] + rAndE[e2Off + m] + polyM[m]) | 0);
-      cPackV(cipherText, K * duBytes, tmp);
-      return cipherText;
-    } finally {
-      rAndE.fill(0);
-      rHatG.fill(0);
-      tmp.fill(0);
-      polyM.fill(0);
-      if (ownedA !== null) ownedA.fill(0);
-    }
-  };
-
-  // Algorithm 15 (K-PKE.Decrypt) core.
-  const decryptCore = (cipherText: Uint8Array, privateKey: Uint8Array): Uint8Array<ArrayBuffer> => {
-    const tmp = new Int32Array(N);
-    const polyU = new Int32Array(N);
-    const polyS = new Int32Array(N);
-    try {
-      for (let i = 0; i < K; i++) {
-        uDecompU(polyU, cipherText, i * duBytes);
-        nttForward(polyU, 0);
-        unpack12(polyS, 0, privateKey, i * 384);
-        baseMulAccum(tmp, polyS, 0, polyU, 0);
-      }
-      reducePolyForINTT(tmp);
-      nttInverse(tmp, 0);
-      uDecompV(polyU, cipherText, K * duBytes);
-      for (let m = 0; m < N; m++) polyU[m] = barrettCanon((polyU[m] - tmp[m]) | 0);
-      const msg = new Uint8Array(msgLen);
-      compressPack1(msg, 0, polyU);
-      return msg;
-    } finally {
-      tmp.fill(0);
-      polyU.fill(0);
-      polyS.fill(0);
-    }
-  };
+  const aBytes = K * K * 512;
+  const tHatOff = 16 * 512;
+  const tHatBytes = K * 512;
 
   const kemLengths = Object.freeze({
     secretKey: skLen,
@@ -872,56 +681,20 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
     info: Object.freeze({ type: 'ml-kem' }),
     lengths: kemLengths,
     keygen: (seed?: Uint8Array) => {
-      // A generated seed carries z (the implicit-rejection secret) and must be wiped once the
-      // secret key holds a copy, matching ml-dsa / slh-dsa / falcon keygen. A caller-supplied
-      // seed is the caller's to manage (and the immutability test requires it stay untouched).
       const ownSeed = seed === undefined;
       const s = ownSeed ? randomBytes(seedLen) : seed;
-      const seedHash = new Uint8Array(64);
-      const sAndE = new Int32Array(2 * K * N);
-      const sHatG = new Int32Array(K * 128);
-      const A = new Int32Array(K * K * N);
-      const acc = new Int32Array(N);
-      let publicKeyHash: Uint8Array | undefined;
+      const w = mlKemWasm();
+      const seg = w.segments;
       try {
         abytes(s, seedLen, 'seed');
-        // FIPS 203 Algorithm 13 appends parameter-set byte `k` before `G(d || k)`.
-        hashG33(s.subarray(0, 32), K, seedHash);
-        const rho = seedHash.subarray(0, 32);
-        const sigma = seedHash.subarray(32, 64);
-        const publicKey = new Uint8Array(pkLen);
-        const secretKey = new Uint8Array(skLen);
-        sampleCBDBatch(sAndE, 0, sigma, 0, 2 * K, ETA1, cbd1);
-        for (let i = 0; i < K; i++) {
-          const base = i * N;
-          nttForward(sAndE, base);
-          // Canonicalize sHat[i] into [0, Q - 1] for ByteEncode_12(dkPKE) and reuse as sHat.
-          for (let m = 0; m < N; m++) sAndE[base + m] = barrettCanon(sAndE[base + m]);
-          pack12(secretKey, i * 384, sAndE, base);
-        }
-        precomputeBaseMulG(sAndE, sHatG, K);
-        sampleNTTBatch(A, rho, keygenCoords);
-        for (let i = 0; i < K; i++) {
-          const eOff = (K + i) * N;
-          nttForward(sAndE, eOff);
-          baseMulDotG(acc, A, i * K * N, sAndE, sHatG, K);
-          for (let m = 0; m < N; m++) acc[m] = canonModQ((acc[m] + sAndE[eOff + m]) | 0);
-          pack12(publicKey, i * 384, acc, 0);
-        }
-        publicKey.set(rho, dkPkeLen);
-        publicKeyHash = sha3_256(publicKey);
-        // secretKey = dkPKE || ek || H(ek) || z
-        secretKey.set(publicKey, dkPkeLen);
-        secretKey.set(publicKeyHash, dkPkeLen + pkLen);
-        secretKey.set(s.subarray(32, 64), skLen - 32);
-        return { publicKey, secretKey };
+        seg.seed.set(s);
+        w.keygen(K, ETA1);
+        return {
+          publicKey: seg.pk.slice(0, pkLen),
+          secretKey: seg.sk.slice(0, skLen),
+        };
       } finally {
-        seedHash.fill(0);
-        sAndE.fill(0);
-        sHatG.fill(0);
-        A.fill(0);
-        acc.fill(0);
-        if (publicKeyHash !== undefined) publicKeyHash.fill(0);
+        w.wipe();
         if (ownSeed) s.fill(0);
       }
     },
@@ -930,84 +703,60 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
       return Uint8Array.from(secretKey.subarray(dkPkeLen, dkPkeLen + pkLen));
     },
     encapsulate: (publicKey: Uint8Array, msg?: Uint8Array) => {
-      // A generated message is the preimage of the shared secret (K = G(m || H(ek))[0:32]) and
-      // must be wiped. A caller-supplied message is the deterministic-randomness hook and the
-      // caller's to manage (the immutability test requires it stay untouched).
       const ownMsg = msg === undefined;
       const m = ownMsg ? randomBytes(msgLen) : msg;
-      const kr = new Uint8Array(64);
-      const tHat = new Int32Array(K * N);
-      let publicKeyHash: Uint8Array | undefined;
+      const w = mlKemWasm();
+      const seg = w.segments;
       try {
-        // Validate, hash and encrypt with the same public key bytes.
-        publicKey = copyBytes(abytes(publicKey, pkLen, 'publicKey'));
+        abytes(publicKey, pkLen, 'publicKey');
         abytes(m, msgLen, 'message');
-        // FIPS 203 §7.2 modulus check fused with ByteDecode_12(ek[0 : 384*k]).
-        for (let i = 0; i < K; i++) unpack12Checked(tHat, i * N, publicKey, i * 384, 'encapsulate');
-        publicKeyHash = sha3_256(publicKey);
-        hashG64(m, publicKeyHash, kr);
-        const cipherText = encryptCore(
-          tHat,
-          null,
-          publicKey.subarray(dkPkeLen),
-          m,
-          kr.subarray(32, 64)
-        );
+        seg.pk.set(publicKey);
+        seg.msg.set(m);
+        if (w.encapsulate(K, ETA1, du, dv)) {
+          throw new Error('ML-KEM.encapsulate: wrong publicKey modulus');
+        }
         return {
-          cipherText,
-          sharedSecret: copyBytes(kr.subarray(0, 32)),
+          cipherText: seg.ct.slice(0, ctLen),
+          sharedSecret: seg.ss.slice(0, 32),
         };
       } finally {
-        kr.fill(0);
-        tHat.fill(0);
-        if (publicKeyHash !== undefined) publicKeyHash.fill(0);
+        w.wipe();
         if (ownMsg) m.fill(0);
       }
     },
     decapsulate: (cipherText: Uint8Array, secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
       abytes(secretKey, skLen, 'secretKey'); // 768*k + 96
-      // Decrypt, compare and derive the implicit-rejection key from one snapshot.
-      cipherText = copyBytes(abytes(cipherText, ctLen, 'cipherText'));
-      const ek = secretKey.subarray(dkPkeLen, dkPkeLen + pkLen);
-      const storedHash = secretKey.subarray(dkPkeLen + pkLen, skLen - 32);
-      // If H(dk[384k : 768k+32]) != dk[768k+32 : 768k+64], input checking fails.
-      if (!equalBytes(sha3_256(ek), storedHash))
-        throw new Error('invalid secretKey: hash check failed');
-      const z = secretKey.subarray(skLen - 32, skLen);
-      const kr = new Uint8Array(64);
-      const tHat = new Int32Array(K * N);
-      let msg: Uint8Array | undefined;
-      let cipherText2: Uint8Array | undefined;
-      let Kbar: Uint8Array | undefined;
+      abytes(cipherText, ctLen, 'cipherText');
+      const w = mlKemWasm();
+      const seg = w.segments;
       try {
-        msg = decryptCore(cipherText, secretKey);
-        hashG64(msg, storedHash, kr);
-        for (let i = 0; i < K; i++) unpack12(tHat, i * N, ek, i * 384);
-        cipherText2 = encryptCore(tHat, null, ek.subarray(dkPkeLen), msg, kr.subarray(32, 64));
-        Kbar = shake256.chunks([z, cipherText], { dkLen: 32 });
-        return selectKey(cipherText, cipherText2, kr.subarray(0, 32), Kbar);
+        seg.ct.set(cipherText);
+        seg.sk.set(secretKey);
+        if (w.decapsulate(K, ETA1, du, dv)) {
+          throw new Error('invalid secretKey: hash check failed');
+        }
+        return seg.ss.slice(0, 32);
       } finally {
-        kr.fill(0);
-        tHat.fill(0);
-        if (msg !== undefined) msg.fill(0);
-        if (cipherText2 !== undefined) cipherText2.fill(0);
-        if (Kbar !== undefined) Kbar.fill(0);
+        w.wipe();
       }
     },
-    /**
-     * Experimental prototype: pre-expand a public key so repeated encapsulate/decapsulate
-     * against the same key skip re-validation, H(ek), t̂ decoding and the K² SampleNTT
-     * XOF expansions of Â. Only public data is cached; see {@link KEMPrepared}.
-     */
     prepare: (publicKey: Uint8Array): KEMPrepared => {
       abytes(publicKey, pkLen, 'publicKey');
       const ek = copyBytes(publicKey); // detach from the caller before caching
-      const tHat = new Int32Array(K * N);
-      for (let i = 0; i < K; i++) unpack12Checked(tHat, i * N, ek, i * 384, 'prepare');
-      const publicKeyHash = sha3_256(ek);
-      const A = new Int32Array(K * K * N);
-      const rho = ek.subarray(dkPkeLen);
-      sampleNTTBatch(A, rho, encryptCoords);
+      const w = mlKemWasm();
+      const seg = w.segments;
+      let cachedA: Uint8Array<ArrayBuffer>;
+      let cachedTHat: Uint8Array<ArrayBuffer>;
+      let publicKeyHash: Uint8Array<ArrayBuffer>;
+      try {
+        seg.pk.set(ek);
+        if (w.prepare(K)) throw new Error('ML-KEM.prepare: wrong publicKey modulus');
+        cachedA = seg.polys.slice(0, aBytes);
+        cachedTHat = seg.polys.slice(tHatOff, tHatOff + tHatBytes);
+        publicKeyHash = seg.pkHash.slice(0, 32);
+      } finally {
+        w.wipe();
+      }
       let cleaned = false;
       return Object.freeze({
         publicKey: ek,
@@ -1015,53 +764,46 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
           if (cleaned) throw new Error('ML-KEM.encapsulate: prepared key used after clean()');
           const ownMsg = msg === undefined;
           const m = ownMsg ? randomBytes(msgLen) : msg;
-          const kr = new Uint8Array(64);
           try {
             abytes(m, msgLen, 'message');
-            hashG64(m, publicKeyHash, kr);
-            const cipherText = encryptCore(tHat, A, null, m, kr.subarray(32, 64));
+            seg.polys.set(cachedA, 0);
+            seg.polys.set(cachedTHat, tHatOff);
+            seg.pkHash.set(publicKeyHash);
+            seg.msg.set(m);
+            w.encapsulatePrepared(K, ETA1, du, dv);
             return {
-              cipherText,
-              sharedSecret: copyBytes(kr.subarray(0, 32)),
+              cipherText: seg.ct.slice(0, ctLen),
+              sharedSecret: seg.ss.slice(0, 32),
             };
           } finally {
-            kr.fill(0);
+            w.wipe();
             if (ownMsg) m.fill(0);
           }
         },
         decapsulate: (cipherText: Uint8Array, secretKey: Uint8Array): Uint8Array<ArrayBuffer> => {
           if (cleaned) throw new Error('ML-KEM.decapsulate: prepared key used after clean()');
           abytes(secretKey, skLen, 'secretKey');
-          cipherText = copyBytes(abytes(cipherText, ctLen, 'cipherText'));
+          abytes(cipherText, ctLen, 'cipherText');
           const ekEmbedded = secretKey.subarray(dkPkeLen, dkPkeLen + pkLen);
           const storedHash = secretKey.subarray(dkPkeLen + pkLen, skLen - 32);
-          // Under KEMPrepared's read-only publicKey contract, bind dk to the prepared key.
-          // Together with publicKeyHash = H(ek) computed in prepare(), this is equivalent to (and
-          // stronger than) FIPS 203 §7.3's `H(dk[384k : 768k+32]) == dk[768k+32 : 768k+64]`.
           if (!equalBytes(ekEmbedded, ek) || !equalBytes(storedHash, publicKeyHash))
             throw new Error('ML-KEM.decapsulate: secretKey does not match prepared publicKey');
-          const z = secretKey.subarray(skLen - 32, skLen);
-          const kr = new Uint8Array(64);
-          let msg: Uint8Array | undefined;
-          let cipherText2: Uint8Array | undefined;
-          let Kbar: Uint8Array | undefined;
           try {
-            msg = decryptCore(cipherText, secretKey);
-            hashG64(msg, publicKeyHash, kr);
-            cipherText2 = encryptCore(tHat, A, null, msg, kr.subarray(32, 64));
-            Kbar = shake256.chunks([z, cipherText], { dkLen: 32 });
-            return selectKey(cipherText, cipherText2, kr.subarray(0, 32), Kbar);
+            seg.polys.set(cachedA, 0);
+            seg.polys.set(cachedTHat, tHatOff);
+            seg.pkHash.set(publicKeyHash);
+            seg.ct.set(cipherText);
+            seg.sk.set(secretKey);
+            w.decapsulatePrepared(K, ETA1, du, dv);
+            return seg.ss.slice(0, 32);
           } finally {
-            kr.fill(0);
-            if (msg !== undefined) msg.fill(0);
-            if (cipherText2 !== undefined) cipherText2.fill(0);
-            if (Kbar !== undefined) Kbar.fill(0);
+            w.wipe();
           }
         },
         clean: () => {
           if (!cleaned) {
-            tHat.fill(0);
-            A.fill(0);
+            cachedA.fill(0);
+            cachedTHat.fill(0);
             cleaned = true;
           }
         },
@@ -1085,38 +827,17 @@ function createKyber(params: KEMParam, coders: KyberCoders): MLKEM {
  * const publicKey2 = ml_kem512.getPublicKey(secretKey);
  * ```
  */
-export const ml_kem512: MLKEM = /* @__PURE__ */ (() =>
-  createKyber(PARAMS[512], {
-    cPackU: compressPack10,
-    uDecompU: unpackDecompress10,
-    cPackV: compressPack4,
-    uDecompV: unpackDecompress4,
-    cbd1: cbd3,
-  }))();
+export const ml_kem512: MLKEM = /* @__PURE__ */ (() => createKyber(PARAMS[512]))();
 /**
  * ML-KEM-768: Table 2 row `k=3, η1=2, η2=2, du=10, dv=4`; Table 3 sizes `1184/2400/1088/32`.
  * The ASD lifecycle note here is external policy guidance, not a FIPS 203 requirement.
  */
-export const ml_kem768: MLKEM = /* @__PURE__ */ (() =>
-  createKyber(PARAMS[768], {
-    cPackU: compressPack10,
-    uDecompU: unpackDecompress10,
-    cPackV: compressPack4,
-    uDecompV: unpackDecompress4,
-    cbd1: cbd2,
-  }))();
+export const ml_kem768: MLKEM = /* @__PURE__ */ (() => createKyber(PARAMS[768]))();
 /**
  * ML-KEM-1024: Table 2 row `k=4, η1=2, η2=2, du=11, dv=5`; Table 3 sizes `1568/3168/1568/32`.
  * The ASD lifecycle note here is external policy guidance, not a FIPS 203 requirement.
  */
-export const ml_kem1024: MLKEM = /* @__PURE__ */ (() =>
-  createKyber(PARAMS[1024], {
-    cPackU: compressPack11,
-    uDecompU: unpackDecompress11,
-    cPackV: compressPack5,
-    uDecompV: unpackDecompress5,
-    cbd1: cbd2,
-  }))();
+export const ml_kem1024: MLKEM = /* @__PURE__ */ (() => createKyber(PARAMS[1024]))();
 
 // NOTE: for tests only, don't use. This keeps the exact internal ML-KEM math surfaces available
 // without re-implementing them in separate test code.

@@ -412,6 +412,40 @@ describe('SLH-DSA', () => {
       });
     }
   });
+
+  describe('wasm_threads parity', () => {
+    it('matches single-threaded wasm across SHA2 and SHAKE variants', async () => {
+      const threads = await import('../src/slh-dsa-threads.ts');
+      const { WP } = await import('@awasm/noble/workers.js');
+      try {
+        const pairs = [
+          ['sha2_128f', slh_dsa_sha2_128f, threads.slh_dsa_sha2_128f],
+          ['sha2_192f', slh_dsa_sha2_192f, threads.slh_dsa_sha2_192f],
+          ['sha2_256f', slh_dsa_sha2_256f, threads.slh_dsa_sha2_256f],
+          ['shake_128f', slh_dsa_shake_128f, threads.slh_dsa_shake_128f],
+          ['shake_192f', slh_dsa_shake_192f, threads.slh_dsa_shake_192f],
+          ['shake_256f', slh_dsa_shake_256f, threads.slh_dsa_shake_256f],
+        ] as const;
+        for (const [name, single, mt] of pairs) {
+          const seed = randomBytes(single.lengths.seed!);
+          const ks = single.keygen(seed);
+          const km = mt.keygen(seed);
+          eql(km.publicKey, ks.publicKey, `${name} pk`);
+          eql(km.secretKey, ks.secretKey, `${name} sk`);
+          const msg = randomBytes(41);
+          const sigS = single.sign(msg, ks.secretKey, { extraEntropy: false });
+          const sigM = mt.sign(msg, km.secretKey, { extraEntropy: false });
+          eql(sigM, sigS, `${name} sig`);
+          eql(mt.verify(sigM, msg, km.publicKey), true, `${name} verify`);
+          const bad = sigM.slice();
+          bad[bad.length - 1] ^= 1;
+          eql(mt.verify(bad, msg, km.publicKey), false, `${name} damaged verify`);
+        }
+      } finally {
+        await WP.stop();
+      }
+    });
+  });
 });
 
 it.runWhen(import.meta.url);

@@ -2,7 +2,8 @@ node_modules
 *.tgz
 /*.js
 *.js.map
-*.d.ts
+/*.d.ts
 *.d.ts.map
+/targets
 /test/build
 /test/compiled
