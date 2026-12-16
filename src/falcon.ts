@@ -4,6 +4,7 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
+import { shake256 } from '@awasm/noble';
 import {
   abytes,
   bytesToHex,
@@ -14,7 +15,6 @@ import {
   type TypedArray,
   u32,
 } from '@noble/hashes/utils.js';
-import { shake256 } from '@noble/hashes/sha3.js';
 import {
   baswap64If,
   type BytesCoderLen,
@@ -2564,13 +2564,14 @@ function genFalcon(opts: FalconOpts): Falcon {
     out: Int32Array | Uint16Array
   ): void {
     const h = shake256.create().update(nonce).update(msg);
-    const block = new Uint8Array(136);
+    const blockLen = Math.ceil((2 * N + (N >>> 3)) / shake256.blockLen) * shake256.blockLen;
+    const block = new Uint8Array(blockLen);
     const kQ = 5 * Q;
     try {
       let i = 0;
       while (i < N) {
         h.xofInto(block);
-        for (let p = 0; p < 136 && i < N; p += 2) {
+        for (let p = 0; p < blockLen && i < N; p += 2) {
           const w = (block[p] << 8) | block[p + 1];
           if (w < kQ) {
             let r = w;
@@ -2583,6 +2584,7 @@ function genFalcon(opts: FalconOpts): Falcon {
       }
     } finally {
       h.destroy();
+      cleanBytes(block);
     }
   }
   function HashToPoint(nonce: Uint8Array, msg: Uint8Array): IPoly {
@@ -3157,15 +3159,13 @@ function genFalcon(opts: FalconOpts): Falcon {
         return { nonce: DET_SALT.slice(), seed };
       };
     return (sk, msg) => {
-      const h = shake256
-        .create({ dkLen: NONCELEN + 48 })
-        .update(SIGN_DERIVE_LABEL)
-        .update(Uint8Array.of(logn, opts.maxS2Len >>> 8, opts.maxS2Len & 0xff))
-        .update(sk)
-        .update(Uint8Array.of(entropy === undefined ? 0 : 1));
-      if (entropy !== undefined) h.update(entropy);
-      const stream = h.update(msg).digest();
-      h.destroy();
+      const header = Uint8Array.of(logn, opts.maxS2Len >>> 8, opts.maxS2Len & 0xff);
+      const hasEntropy = Uint8Array.of(entropy === undefined ? 0 : 1);
+      const chunks =
+        entropy !== undefined
+          ? [SIGN_DERIVE_LABEL, header, sk, hasEntropy, entropy, msg]
+          : [SIGN_DERIVE_LABEL, header, sk, hasEntropy, msg];
+      const stream = shake256.chunks(chunks, { dkLen: NONCELEN + 48 });
       const nonce = stream.slice(0, NONCELEN);
       const seed = stream.slice(NONCELEN);
       cleanBytes(stream);
@@ -3352,12 +3352,9 @@ function genFalcon(opts: FalconOpts): Falcon {
       // s2·h = s1 mod q, the relation f·h = g of the secret key.
       try {
         const seed = ownSeed
-          ? shake256
-              .create({ dkLen: 48 })
-              .update(INTERNAL_SIGN_DERIVE_LABEL)
-              .update(ownedSk)
-              .update(pkBodyCoder.encode(hm))
-              .digest()
+          ? shake256.chunks([INTERNAL_SIGN_DERIVE_LABEL, ownedSk, pkBodyCoder.encode(hm)], {
+              dkLen: 48,
+            })
           : internalOpts.random!(48);
         try {
           abytes(seed, 48, 'seed');

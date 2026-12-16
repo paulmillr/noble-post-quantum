@@ -1,4 +1,10 @@
 import {
+  sha256 as awasmSha256,
+  sha3_256 as awasmSha3_256,
+  shake128_32 as awasmShake128_32,
+  shake256 as awasmShake256,
+} from '@awasm/noble';
+import {
   keccak_512,
   sha3_224,
   sha3_256,
@@ -14,7 +20,7 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { deepStrictEqual as eql, notDeepStrictEqual, throws } from 'node:assert';
 import { runInNewContext } from 'node:vm';
 import { falcon512 } from '../src/falcon.ts';
-import { ecSigner } from '../src/hybrid.ts';
+import { ecSigner, expandSeedXof } from '../src/hybrid.ts';
 import { genCrystals, XOF128, XOF256 } from '../src/_crystals.ts';
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '../src/ml-dsa.ts';
 import { ml_kem1024, ml_kem512, ml_kem768 } from '../src/ml-kem.ts';
@@ -104,6 +110,62 @@ describe('Basic', () => {
     eql(splitCoder('x', 1, 0, 2).bytesLen, 3);
     eql(vecCoder(byte, 0).bytesLen, 0);
     eql(XOF128(new Uint8Array(32), 168).get(0, 0)().length, 168);
+  });
+  it('XOF getBatch matches scalar get including extra-block fallback', () => {
+    const seed = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+    const coords: [number, number][] = [
+      [0, 0],
+      [1, 2],
+      [3, 4],
+    ];
+    for (const mkXof of [XOF128, XOF256]) {
+      const scalar = mkXof(seed);
+      const batched = mkXof(seed);
+      const batch = batched.getBatch(coords, 1);
+      try {
+        for (let i = 0; i < coords.length; i++) {
+          const [x, y] = coords[i];
+          const readScalar = scalar.get(x, y);
+          const readBatch = batch.readers[i];
+          // Read 3 blocks per lane: block 0 comes from parallel precompute, blocks 1-2 from fallback.
+          for (let b = 0; b < 3; b++) eql(readBatch(), readScalar());
+        }
+      } finally {
+        batch.clean();
+        scalar.clean();
+        batched.clean();
+      }
+    }
+  });
+  it('accepts @awasm/noble hashes in prehash and hybrid helpers', () => {
+    const msg = Uint8Array.from([1, 2, 3]);
+    eql(getMessagePrehash(awasmSha3_256, msg), getMessagePrehash(sha3_256, msg));
+    eql(getMessagePrehash(awasmShake128_32, msg), getMessagePrehash(shake128_32, msg));
+    const dsaKeys = ml_dsa44.keygen(new Uint8Array(32));
+    const dsaPre = ml_dsa44.prehash(awasmSha256);
+    const dsaSig = dsaPre.sign(msg, dsaKeys.secretKey, { extraEntropy: false });
+    eql(dsaPre.verify(dsaSig, msg, dsaKeys.publicKey), true);
+    const slhKeys = slh_dsa_sha2_128f.keygen(new Uint8Array(48));
+    const slhPre = slh_dsa_sha2_128f.prehash(awasmSha256);
+    const slhSig = slhPre.sign(msg, slhKeys.secretKey, { extraEntropy: false });
+    eql(slhPre.verify(slhSig, msg, slhKeys.publicKey), true);
+    eql(expandSeedXof(awasmShake256)(msg, 48), expandSeedXof(shake256)(msg, 48));
+  });
+  it('SLH-DSA verify accepts unaligned byte views', () => {
+    const seed = Uint8Array.from({ length: slh_dsa_sha2_128f.lengths.seed! }, (_, i) => i);
+    const msg = Uint8Array.from([1, 2, 3]);
+    const rand = Uint8Array.from(
+      { length: slh_dsa_sha2_128f.lengths.signRand! },
+      (_, i) => 255 - i
+    );
+    const keys = slh_dsa_sha2_128f.keygen(seed);
+    const sig = slh_dsa_sha2_128f.sign(msg, keys.secretKey, { extraEntropy: rand });
+    const unaligned = (buf: Uint8Array) => {
+      const out = new Uint8Array(buf.length + 1);
+      out.set(buf, 1);
+      return out.subarray(1);
+    };
+    eql(slh_dsa_sha2_128f.verify(unaligned(sig), unaligned(msg), unaligned(keys.publicKey)), true);
   });
   it('options bags reject null and non-boolean flags', () => {
     const msg = Uint8Array.of(1, 2, 3);

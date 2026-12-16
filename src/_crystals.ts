@@ -3,8 +3,8 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
+import { type HashInstance, shake128, shake256 } from '@awasm/noble';
 import { FFTCore, reverseBits } from '@noble/curves/abstract/fft.js';
-import { shake128, shake256 } from '@noble/hashes/sha3.js';
 import { anumber, type TypedArray } from '@noble/hashes/utils.js';
 import { type BytesCoderLen, cleanBytes, type Coder, getMask } from './utils.ts';
 
@@ -29,6 +29,18 @@ export type XOF = (
    * @returns Lazy block reader for that coordinate pair.
    */
   get: (x: number, y: number) => () => Uint8Array<ArrayBuffer>; // return block aligned to blockLen and 3
+  /**
+   * Select several `(x, y)` coordinate pairs at once and precompute fixed initial blocks.
+   * Readers may still fall back to scalar squeezing if rejection sampling needs extra blocks.
+   * Call `clean()` after consuming the readers; parent XOF cleanup only handles forgotten batches.
+   * @param coords - Coordinate pairs.
+   * @param blocks - Number of initial blocks to precompute for each coordinate.
+   * @returns Lazy block readers for each coordinate pair plus batch cleanup.
+   */
+  getBatch: (
+    coords: [number, number][],
+    blocks?: number
+  ) => { readers: (() => Uint8Array<ArrayBuffer>)[]; clean: () => void };
   /** Wipe any buffered state once the reader is no longer needed. */
   clean: () => void;
 };
@@ -234,7 +246,7 @@ export const genCrystals = <T extends TypedArray>(opts: CrystalOpts<T>): Crystal
 };
 
 const createXofShake =
-  (shake: typeof shake128): XOF =>
+  (shake: HashInstance<undefined>): XOF =>
   (seed: Uint8Array, blockLen?: number) => {
     if (blockLen === undefined) blockLen = shake.blockLen;
     // A zero-length block would make the rejection samplers that read from this XOF loop forever.
@@ -252,6 +264,7 @@ const createXofShake =
     let h = shake.create({});
     let calls = 0;
     let xofs = 0;
+    const batches: (() => void)[] = [];
     return {
       stats: () => ({ calls, xofs }),
       get: (x: number, y: number) => {
@@ -264,11 +277,59 @@ const createXofShake =
         calls++;
         return () => {
           xofs++;
-          return h.xofInto(buf);
+          return h.xofInto(buf) as Uint8Array<ArrayBuffer>;
         };
+      },
+      getBatch: (coords: [number, number][], blocks = 1) => {
+        const msg = new Array<Uint8Array>(coords.length);
+        const packed = new Uint8Array(coords.length * _seed.length);
+        for (let i = 0; i < coords.length; i++) {
+          const [x, y] = coords[i];
+          const s = packed.subarray(i * _seed.length, (i + 1) * _seed.length);
+          s.set(seed);
+          s[seedLen + 0] = x;
+          s[seedLen + 1] = y;
+          msg[i] = s;
+        }
+        const out = new Uint8Array(coords.length * blocks * blockLen);
+        const pre = shake.parallel(msg, { dkLen: blocks * blockLen, out });
+        cleanBytes(packed);
+        calls += coords.length;
+        xofs += coords.length * blocks;
+        const extraStates: ReturnType<typeof shake.create>[] = [];
+        let cleaned = false;
+        const clean = () => {
+          if (cleaned) return;
+          cleaned = true;
+          for (const extra of extraStates) extra.destroy();
+          cleanBytes(out);
+          const i = batches.indexOf(clean);
+          if (i >= 0) batches.splice(i, 1);
+        };
+        batches.push(clean);
+        const readers = pre.map((laneOut, idx) => {
+          let pos = 0;
+          let extra: ReturnType<typeof shake.create> | undefined;
+          return () => {
+            if (pos < blocks)
+              return laneOut.subarray(pos++ * blockLen, pos * blockLen) as Uint8Array<ArrayBuffer>;
+            if (!extra) {
+              const [x, y] = coords[idx];
+              _seed[seedLen + 0] = x;
+              _seed[seedLen + 1] = y;
+              extra = shake.create({}).update(_seed);
+              extraStates.push(extra);
+              for (let i = 0; i < blocks; i++) extra.xofInto(buf);
+            }
+            xofs++;
+            return extra.xofInto(buf) as Uint8Array<ArrayBuffer>;
+          };
+        });
+        return { readers, clean };
       },
       clean: () => {
         h.destroy();
+        while (batches.length) batches.pop()!();
         cleanBytes(buf, _seed);
       },
     };

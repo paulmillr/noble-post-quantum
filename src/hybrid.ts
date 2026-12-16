@@ -74,6 +74,8 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
+import { type HashInstance, sha256, sha3_256, shake256 } from '@awasm/noble';
+import { expand, extract } from '@awasm/noble/hkdf.js';
 import { type EdDSA } from '@noble/curves/abstract/edwards.js';
 import { type MontgomeryECDH } from '@noble/curves/abstract/montgomery.js';
 import { type ECDSA } from '@noble/curves/abstract/weierstrass.js';
@@ -88,14 +90,12 @@ import {
   concatBytes,
   numberToBytesBE,
 } from '@noble/curves/utils.js';
-import { expand, extract } from '@noble/hashes/hkdf.js';
-import { sha256 } from '@noble/hashes/sha2.js';
-import { sha3_256, shake256 } from '@noble/hashes/sha3.js';
-import { abytes, ahash, anumber, isBytes, type CHash, type CHashXOF } from '@noble/hashes/utils.js';
+import { abytes, ahash, anumber, isBytes, type CHashXOF } from '@noble/hashes/utils.js';
 import { ml_kem1024, ml_kem768 } from './ml-kem.ts';
 import {
   aobject,
   astring,
+  type CHash,
   cleanBytes,
   copyBytes,
   randomBytes,
@@ -330,7 +330,7 @@ function splitLengths<K extends string, T extends { lengths: Partial<Record<K, n
 
 /** Seed-expansion callback used by the hybrid combiners. */
 export type ExpandSeed = (seed: Uint8Array, len: number) => Uint8Array<ArrayBuffer>;
-type XOF = CHashXOF<any, { dkLen: number }>;
+type XOF = CHashXOF<any, { dkLen: number }> | HashInstance<any>;
 
 // It is XOF for most cases, but can be more complex!
 /**
@@ -341,7 +341,7 @@ type XOF = CHashXOF<any, { dkLen: number }>;
  * @example
  * Adapt an XOF into a seed expander.
  * ```ts
- * import { shake256 } from '@noble/hashes/sha3.js';
+ * import { shake256 } from '@awasm/noble';
  * import { expandSeedXof } from '@noble/post-quantum/hybrid.js';
  * const expandSeed = expandSeedXof(shake256);
  * const seed = expandSeed(new Uint8Array([1]), 4);
@@ -351,9 +351,9 @@ export function expandSeedXof(xof: XOF): ExpandSeed {
   // Forward the caller seed directly: XOFs are expected to treat inputs as read-only, and this
   // adapter only translates the requested byte length into the hash API's `dkLen` option.
   return (seed: Uint8Array, seedLen: number): Uint8Array<ArrayBuffer> =>
-    (xof as XOF)(seed, {
+    xof(seed, {
       dkLen: anumber(seedLen, 'seedLen'),
-    });
+    }) as Uint8Array<ArrayBuffer>;
 }
 
 /** Combines public keys, ciphertexts, and shared secrets into one shared secret. */
@@ -474,7 +474,7 @@ function combineKeys(
  * @example
  * Combine multiple KEMs into one composite KEM.
  * ```ts
- * import { shake256 } from '@noble/hashes/sha3.js';
+ * import { shake256 } from '@awasm/noble';
  * import { combineKEMS, expandSeedXof } from '@noble/post-quantum/hybrid.js';
  * import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
  * const hybrid = combineKEMS(
@@ -612,7 +612,7 @@ export function combineKEMS(
  * @example
  * Combine multiple signers into one composite signer.
  * ```ts
- * import { shake256 } from '@noble/hashes/sha3.js';
+ * import { shake256 } from '@awasm/noble';
  * import { combineSigners, expandSeedXof } from '@noble/post-quantum/hybrid.js';
  * import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
  * const hybrid = combineSigners(32, expandSeedXof(shake256), ml_dsa44, ml_dsa44);
@@ -709,7 +709,7 @@ export function combineSigners(
  * Build a QSF hybrid KEM preset from a PQ KEM and an elliptic-curve KEM.
  * ```ts
  * import { p256 } from '@noble/curves/nist.js';
- * import { sha3_256, shake256 } from '@noble/hashes/sha3.js';
+ * import { sha3_256, shake256 } from '@awasm/noble';
  * import { QSF, _ecdhKem } from '@noble/post-quantum/hybrid.js';
  * import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
  * const kem = QSF('example', ml_kem768, _ecdhKem(p256, true), shake256, sha3_256);
@@ -722,16 +722,16 @@ export function QSF(label: string, pqc: KEM, curveKEM: KEM, xof: XOF, kdf: CHash
   validateKEM(curveKEM, 'curveKEM');
   if (typeof xof !== 'function' || typeof (xof as any).create !== 'function')
     throw new TypeError('"xof" expected hash function, got type=' + typeof xof);
-  ahash(xof);
+  ahash(xof as any);
   if (typeof kdf !== 'function' || typeof (kdf as any).create !== 'function')
     throw new TypeError('"kdf" expected hash function, got type=' + typeof kdf);
-  ahash(kdf);
+  ahash(kdf as any);
   return combineKEMS(
     32,
     kdf.outputLen,
     expandSeedXof(xof),
     (pk: Uint8Array[], ct: Uint8Array[], ss: Uint8Array[]) =>
-      kdf(concatBytes(ss[0], ss[1], ct[1], pk[1], asciiToBytes(label))),
+      kdf(concatBytes(ss[0], ss[1], ct[1], pk[1], asciiToBytes(label))) as Uint8Array<ArrayBuffer>,
     pqc,
     curveKEM
   );
@@ -775,8 +775,7 @@ export const QSF_ml_kem1024_p384: KEM = /* @__PURE__ */ (() =>
  * @example
  * Build the "KitchenSink" hybrid KEM combiner.
  * ```ts
- * import { sha256 } from '@noble/hashes/sha2.js';
- * import { shake256 } from '@noble/hashes/sha3.js';
+ * import { sha256, shake256 } from '@awasm/noble';
  * import { createKitchenSink, _ecdhKem } from '@noble/post-quantum/hybrid.js';
  * import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
  * import { x25519 } from '@noble/curves/ed25519.js';
@@ -796,10 +795,10 @@ export function createKitchenSink(
   validateKEM(curveKEM, 'curveKEM');
   if (typeof xof !== 'function' || typeof (xof as any).create !== 'function')
     throw new TypeError('"xof" expected hash function, got type=' + typeof xof);
-  ahash(xof);
+  ahash(xof as any);
   if (typeof hash !== 'function' || typeof (hash as any).create !== 'function')
     throw new TypeError('"hash" expected hash function, got type=' + typeof hash);
-  ahash(hash);
+  ahash(hash as any);
   return combineKEMS(
     32,
     32,
@@ -808,13 +807,13 @@ export function createKitchenSink(
       const preimage = concatBytes(ss[0], ss[1], ct[0], pk[0], ct[1], pk[1], asciiToBytes(label));
       const len = 32;
       const ikm = concatBytes(asciiToBytes('hybrid_prk'), preimage);
-      const prk = extract(hash, ikm);
+      const prk = extract(hash as HashInstance<any>, ikm);
       const info = concatBytes(
         numberToBytesBE(len, 2),
         asciiToBytes('shared_secret'),
         asciiToBytes('')
       );
-      const res = expand(hash, prk, info, len);
+      const res = expand(hash as HashInstance<any>, prk, info, len) as Uint8Array<ArrayBuffer>;
       cleanBytes(prk, info, ikm, preimage);
       return res;
     },
@@ -850,7 +849,13 @@ export const ml_kem768_x25519: KEM = /* @__PURE__ */ (() =>
     expandSeedXof(shake256),
     // Awesome label, so much escaping hell in a single line.
     (pk: Uint8Array[], ct: Uint8Array[], ss: Uint8Array[]) =>
-      sha3_256(concatBytes(ss[0], ss[1], ct[1], pk[1], asciiToBytes('\\.//^\\'))),
+      sha3_256.chunks([
+        ss[0],
+        ss[1],
+        ct[1],
+        pk[1],
+        asciiToBytes('\\.//^\\'),
+      ]) as Uint8Array<ArrayBuffer>,
     ml_kem768,
     x25519kem
   ))();
@@ -948,10 +953,10 @@ function concreteHybridKem(label: string, mlkem: KEM, curve: ECDSA, nseed: numbe
       // Returned directly: the previous concatBytes of two adjacent subarrays produced an
       // identical copy while leaving this original buffer unwiped; expandDecapsulationKey
       // wipes the returned buffer after the child seeds are copied out.
-      return shake256(seed, { dkLen: totalSeedLen });
+      return shake256(seed, { dkLen: totalSeedLen }) as Uint8Array<ArrayBuffer>;
     },
     (pk: Uint8Array[], ct: Uint8Array[], ss: Uint8Array[]) =>
-      sha3_256(concatBytes(ss[0], ss[1], ct[1], pk[1], asciiToBytes(label))),
+      sha3_256.chunks([ss[0], ss[1], ct[1], pk[1], asciiToBytes(label)]) as Uint8Array<ArrayBuffer>,
     mlkem,
     curveKem
   );

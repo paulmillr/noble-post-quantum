@@ -3,8 +3,9 @@
  * @module
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
+import type { HashInstance } from '@awasm/noble';
 import {
-  type CHash,
+  type CHash as NobleCHash,
   type TypedArray,
   abytes,
   abytes as abytes_,
@@ -16,6 +17,9 @@ import {
   isLE,
   randomBytes as randb,
 } from '@noble/hashes/utils.js';
+
+/** Hash function accepted by prehash and hybrid helpers (`@noble/hashes` or `@awasm/noble`). */
+export type CHash = NobleCHash | HashInstance<any>;
 /**
  * Bytes API type helpers. Exported for users; the library itself no longer uses them.
  *
@@ -744,7 +748,7 @@ const XOF_OID_OUTPUT_LEN: Record<string, number> = /* @__PURE__ */ (() => ({
  * @example
  * Validate that a hash exposes a NIST hash OID and enough collision resistance.
  * ```ts
- * import { sha256 } from '@noble/hashes/sha2.js';
+ * import { sha256 } from '@awasm/noble';
  * import { checkHash } from '@noble/post-quantum/utils.js';
  * checkHash(sha256, 128);
  * ```
@@ -752,7 +756,7 @@ const XOF_OID_OUTPUT_LEN: Record<string, number> = /* @__PURE__ */ (() => ({
 export function checkHash(hash: CHash, requiredStrength: number = 0): void {
   if (typeof hash !== 'function' || typeof (hash as any).create !== 'function')
     throw new TypeError('"hash" expected hash function, got type=' + typeof hash);
-  ahash_(hash);
+  ahash_(hash as NobleCHash);
   anumber(requiredStrength, 'requiredStrength');
   const oid = hash.oid as unknown as Uint8Array;
   abytes_(oid, undefined, 'hash.oid');
@@ -800,7 +804,7 @@ export function checkHash(hash: CHash, requiredStrength: number = 0): void {
  * @example
  * Build the domain-separated prehash payload for external hashing.
  * ```ts
- * import { sha256 } from '@noble/hashes/sha2.js';
+ * import { sha256 } from '@awasm/noble';
  * import { getMessagePrehash } from '@noble/post-quantum/utils.js';
  * getMessagePrehash(sha256, new Uint8Array([1, 2]));
  * ```
@@ -815,7 +819,7 @@ export function getMessagePrehash(
   abytes_(ctx, undefined, 'ctx');
   if (ctx.length > 255) throw new RangeError('context should be 255 bytes or less');
   const { outputLen, oid } = hash;
-  const hashed = abytes_(hash(msg), outputLen, 'hash(msg)');
+  const hashed = abytes_(hash(msg) as Uint8Array<ArrayBuffer>, outputLen, 'hash(msg)');
   return concatBytes(new Uint8Array([1, ctx.length]), ctx, oid!, hashed);
 }
 
