@@ -14,7 +14,15 @@ import {
   type TypedArray,
   u32,
 } from '@noble/hashes/utils.js';
-import { shake256 } from '@noble/hashes/sha3.js';
+import {
+  initLCState,
+  KECCAK_LC_MASK,
+  keccakAbsorbBI,
+  keccakP1600BI,
+  keccakSqueezeBytesBI,
+  writeBILane,
+  xorBytesBI,
+} from './_hashes.ts';
 import {
   baswap64If,
   type BytesCoderLen,
@@ -108,6 +116,98 @@ however only non-detached (sm) is included in KAT, so we implement them
 */
 
 type TypedCons<T extends TypedArray> = (n: number) => T;
+
+function squeezeRate136BI(dst: Uint8Array, s: Int32Array): void {
+  for (let lane = 0; lane < 17; lane++) {
+    const m = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+    writeBILane(dst, lane << 3, s[lane << 1] ^ m, s[(lane << 1) + 1] ^ m);
+  }
+}
+
+// Streaming SHAKE256 backed by the bit-interleaved lane-complemented Keccak-p[1600] kernel
+// in _hashes.ts. Caller owns the instance and wipes it via destroy().
+class Shake256BI {
+  private s = new Int32Array(50);
+  private t = new Int32Array(50);
+  private buf = new Uint8Array(136);
+  private pos = 0;
+  private finished = false;
+  constructor() {
+    initLCState(this.s);
+  }
+  update(src: Uint8Array): this {
+    const { s, t, buf } = this;
+    let off = 0;
+    const len = src.length;
+    if (this.pos > 0) {
+      const need = 136 - this.pos;
+      if (len < need) {
+        buf.set(src, this.pos);
+        this.pos += len;
+        return this;
+      }
+      buf.set(src.subarray(0, need), this.pos);
+      xorBytesBI(s, 0, buf, 0, 17);
+      keccakP1600BI(s, t);
+      off = need;
+      this.pos = 0;
+    }
+    while (off + 136 <= len) {
+      xorBytesBI(s, 0, src, off, 17);
+      keccakP1600BI(s, t);
+      off += 136;
+    }
+    if (off < len) {
+      buf.set(src.subarray(off), 0);
+      this.pos = len - off;
+    }
+    return this;
+  }
+  private finish(): void {
+    const { s, t, buf, pos } = this;
+    const tailLanes = (pos + 8) >>> 3;
+    buf.fill(0, pos, tailLanes << 3);
+    buf[pos] = pos === 135 ? 0x9f : 0x1f;
+    xorBytesBI(s, 0, buf, 0, tailLanes);
+    if (pos < 135) s[33] ^= 0x80000000 | 0;
+    keccakP1600BI(s, t);
+    squeezeRate136BI(buf, s);
+    this.pos = 0;
+    this.finished = true;
+  }
+  xofInto(dst: Uint8Array): Uint8Array {
+    if (!this.finished) this.finish();
+    const { s, t, buf } = this;
+    const len = dst.length;
+    if (this.pos + len <= 136) {
+      for (let i = 0, p = this.pos; i < len; i++) dst[i] = buf[p + i];
+      this.pos += len;
+      return dst;
+    }
+    let off = 0;
+    while (off < len) {
+      if (this.pos === 136) {
+        keccakP1600BI(s, t);
+        squeezeRate136BI(buf, s);
+        this.pos = 0;
+      }
+      const take = Math.min(len - off, 136 - this.pos);
+      dst.set(buf.subarray(this.pos, this.pos + take), off);
+      this.pos += take;
+      off += take;
+    }
+    return dst;
+  }
+  xof(len: number): Uint8Array<ArrayBuffer> {
+    return this.xofInto(new Uint8Array(len)) as Uint8Array<ArrayBuffer>;
+  }
+  destroy(): void {
+    this.s.fill(0);
+    this.t.fill(0);
+    this.buf.fill(0);
+    this.pos = 0;
+  }
+}
 const hexByte = (b: number | undefined): string =>
   b === undefined ? 'none' : `0x${b.toString(16).padStart(2, '0')}`;
 const wrongTag = (expected: number, got: number | undefined): Error =>
@@ -871,8 +971,13 @@ const COMPLEX_ROOTS = /** @__PURE__ */ (() => {
   // Sanity check (shake256 because used already): catch byte-level corruption, endianness/layout
   // mistakes, or accidental regeneration through engine-dependent sin/cos results.
   const rootBytes = u8f(baswap64If(Float64Array.from(roots)));
-  const hash = bytesToHex(shake256(rootBytes));
-  if (hash !== 'f45a496cf56ccc6e3e3395a20209206d81d71a7905a661447bd5bc0e24e0af1e') {
+  const s = new Int32Array(50);
+  const t = new Int32Array(50);
+  const b = new Uint8Array(136);
+  const hash = new Uint8Array(32);
+  keccakAbsorbBI(s, t, b, 136, 0x1f, rootBytes);
+  keccakSqueezeBytesBI(s, t, 17, hash);
+  if (bytesToHex(hash) !== 'f45a496cf56ccc6e3e3395a20209206d81d71a7905a661447bd5bc0e24e0af1e') {
     throw new Error('COMPLEX_ROOTS mismatch');
   }
   return roots;
@@ -1845,12 +1950,12 @@ function genFalcon(opts: FalconOpts): Falcon {
   // Kinda like FFT Sampler: single function, but a lot of private deps and internal rng stake
   class NTRU {
     private logn: number;
-    private shake: ReturnType<typeof shake256.create>;
+    private shake: Shake256BI;
     private rngBuf = new Uint8Array(256);
     private rngPos = 256;
     constructor(logn: number, seed: Uint8Array) {
       this.logn = logn;
-      this.shake = shake256.create().update(seed);
+      this.shake = new Shake256BI().update(seed);
     }
     private gaussSingle(): number {
       const g = 1 << (10 - this.logn);
@@ -2563,26 +2668,27 @@ function genFalcon(opts: FalconOpts): Falcon {
     msg: Uint8Array,
     out: Int32Array | Uint16Array
   ): void {
-    const h = shake256.create().update(nonce).update(msg);
+    const s = new Int32Array(50);
+    const t = new Int32Array(50);
     const block = new Uint8Array(136);
+    keccakAbsorbBI(s, t, block, 136, 0x1f, nonce, msg);
     const kQ = 5 * Q;
-    try {
-      let i = 0;
-      while (i < N) {
-        h.xofInto(block);
-        for (let p = 0; p < 136 && i < N; p += 2) {
-          const w = (block[p] << 8) | block[p + 1];
-          if (w < kQ) {
-            let r = w;
-            if (r >= 24578) r -= 24578;
-            if (r >= 24578) r -= 24578;
-            if (r >= Q) r -= Q;
-            out[i++] = r;
-          }
+    let i = 0;
+    let first = true;
+    while (i < N) {
+      if (!first) keccakP1600BI(s, t);
+      first = false;
+      squeezeRate136BI(block, s);
+      for (let p = 0; p < 136 && i < N; p += 2) {
+        const w = (block[p] << 8) | block[p + 1];
+        if (w < kQ) {
+          let r = w;
+          if (r >= 24578) r -= 24578;
+          if (r >= 24578) r -= 24578;
+          if (r >= Q) r -= Q;
+          out[i++] = r;
         }
       }
-    } finally {
-      h.destroy();
     }
   }
   function HashToPoint(nonce: Uint8Array, msg: Uint8Array): IPoly {
@@ -2595,7 +2701,7 @@ function genFalcon(opts: FalconOpts): Falcon {
     private logn: number;
     private sigMin: number;
     // Shake
-    private shake: ReturnType<typeof shake256.create>;
+    private shake: Shake256BI;
     private shakeBuf: Uint8Array;
     private seedWords: Uint32Array;
     private ctrView: DataView;
@@ -2621,7 +2727,7 @@ function genFalcon(opts: FalconOpts): Falcon {
       this.sigMin = SIGMA_MIN[logn];
       this.tree = buildLDLTree(logn, b00, b01, b10, b11);
       this.scratch = new Float64Array((1 << logn) * 8);
-      this.shake = shake256.create().update(seed);
+      this.shake = new Shake256BI().update(seed);
       this.shakeBuf = new Uint8Array(56);
       this.seedWords = u32(this.shakeBuf.subarray(0, 48));
       this.ctrView = createView(this.shakeBuf.subarray(48, 56));
@@ -3157,14 +3263,13 @@ function genFalcon(opts: FalconOpts): Falcon {
         return { nonce: DET_SALT.slice(), seed };
       };
     return (sk, msg) => {
-      const h = shake256
-        .create({ dkLen: NONCELEN + 48 })
+      const h = new Shake256BI()
         .update(SIGN_DERIVE_LABEL)
         .update(Uint8Array.of(logn, opts.maxS2Len >>> 8, opts.maxS2Len & 0xff))
         .update(sk)
         .update(Uint8Array.of(entropy === undefined ? 0 : 1));
       if (entropy !== undefined) h.update(entropy);
-      const stream = h.update(msg).digest();
+      const stream = h.update(msg).xof(NONCELEN + 48);
       h.destroy();
       const nonce = stream.slice(0, NONCELEN);
       const seed = stream.slice(NONCELEN);
@@ -3352,12 +3457,17 @@ function genFalcon(opts: FalconOpts): Falcon {
       // s2·h = s1 mod q, the relation f·h = g of the secret key.
       try {
         const seed = ownSeed
-          ? shake256
-              .create({ dkLen: 48 })
-              .update(INTERNAL_SIGN_DERIVE_LABEL)
-              .update(ownedSk)
-              .update(pkBodyCoder.encode(hm))
-              .digest()
+          ? (() => {
+              const h = new Shake256BI()
+                .update(INTERNAL_SIGN_DERIVE_LABEL)
+                .update(ownedSk)
+                .update(pkBodyCoder.encode(hm));
+              try {
+                return h.xof(48);
+              } finally {
+                h.destroy();
+              }
+            })()
           : internalOpts.random!(48);
         try {
           abytes(seed, 48, 'seed');

@@ -307,7 +307,7 @@ describe('ML-DSA', () => {
     });
 
     for (const { name, gamma2, bits } of GAMMAS) {
-      const { highBitsAndPackW1, lowBitsSub, useHintAndPackW1 } = getRounding(gamma2);
+      const { highBitsAndPackW1, lowBitsSubCheck, useHintAndPackW1 } = getRounding(gamma2);
       const edges = roundingEdges(gamma2);
 
       it(`highBitsAndPackW1: HighBits(w mod q), ${name}`, () => {
@@ -340,14 +340,14 @@ describe('ML-DSA', () => {
         for (const lane of LANES) sweepLazy(edges, visit, lane);
       });
 
-      it(`lowBitsSub: LowBits((w - cs2) mod q), ${name}`, () => {
+      it(`lowBitsSubCheck: LowBits((w - cs2) mod q), ${name}`, () => {
         const w = new Int32Array(2 * N);
         const cs2 = new Int32Array(N);
         const r0 = new Int32Array(2 * N);
         const check = (wVal: number, cVal: number, got: number) => {
           const want = lowBits(mod(wVal - cVal), gamma2);
           if (got !== want)
-            mismatch('lowBitsSub', { w: wVal, cs2: cVal }, { r0: got }, { r0: want });
+            mismatch('lowBitsSubCheck', { w: wVal, cs2: cVal }, { r0: got }, { r0: want });
         };
         // w as highBitsAndPackW1() leaves it ([0, Q-1], or just below zero for slack inputs),
         // against the small values c*s2 really takes, in each lazy encoding NTT^-1 may pick.
@@ -357,7 +357,7 @@ describe('ML-DSA', () => {
             cs2.fill(cVal);
             sweep(-SLACK, Q - 1, edges, (vals, n) => {
               w.set(vals, N);
-              lowBitsSub(r0, N, w, cs2);
+              eql(lowBitsSubCheck(r0, N, w, cs2, gamma2 + 1), false);
               for (let c = 0; c < n; c++) check(vals[c], cVal, r0[N + c]);
             });
           }
@@ -367,10 +367,19 @@ describe('ML-DSA', () => {
           w.fill(wVal, N);
           sweepLazy(edges, (vals, n) => {
             cs2.set(vals);
-            lowBitsSub(r0, N, w, cs2);
+            eql(lowBitsSubCheck(r0, N, w, cs2, gamma2 + 1), false);
             for (let c = 0; c < n; c++) check(wVal, vals[c], r0[N + c]);
           });
         }
+        // Norm-check rejection boundary: |r0| >= bound rejects, |r0| < bound accepts.
+        w.fill(0);
+        cs2.fill(0);
+        w[N + 17] = gamma2 - 1;
+        eql(lowBitsSubCheck(r0, N, w, cs2, gamma2), false);
+        w[N + 17] = gamma2;
+        eql(lowBitsSubCheck(r0, N, w, cs2, gamma2), true);
+        w[N + 17] = Q - gamma2;
+        eql(lowBitsSubCheck(r0, N, w, cs2, gamma2), true);
       });
 
       it(`useHintAndPackW1: UseHint(h, w mod q), ${name}`, () => {
