@@ -28,9 +28,24 @@
  */
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
 import { hmac } from '@noble/hashes/hmac.js';
-import { _SHA256, _SHA512, sha256, sha512 } from '@noble/hashes/sha2.js';
-import { keccakP, shake256 } from '@noble/hashes/sha3.js';
-import { concatBytes, swap32IfBE, type CHash } from '@noble/hashes/utils.js';
+import { _SHA512, sha256, sha512 } from '@noble/hashes/sha2.js';
+import { shake256 } from '@noble/hashes/sha3.js';
+import { concatBytes, type CHash } from '@noble/hashes/utils.js';
+import {
+  copyN,
+  copyState8,
+  initLCState,
+  keccakP1600BI,
+  packAdrs22Bytes,
+  packAdrs22Words,
+  readWordBE,
+  sha256Compress,
+  sha256Midstate,
+  writeBIState,
+  writeWordBE,
+  writeWordsBE,
+  xorBytesBI,
+} from './_hashes.ts';
 import {
   abytes,
   checkHash,
@@ -179,7 +194,13 @@ type FastContext = Context & {
     addr: ADRS
   ) => void;
   thash2Into?: (out: Uint8Array, outOff: number, inp: Uint8Array, addr: ADRS) => void;
-  forsLeafInto?: (out: Uint8Array, outOff: number, addr: ADRS) => void;
+  forsLeafInto?: (
+    out: Uint8Array,
+    outOff: number,
+    addr: ADRS,
+    prfOut?: Uint8Array | null,
+    prfOff?: number
+  ) => void;
   wotsChainGen?: (
     pkOut: Uint8Array,
     pkOff: number,
@@ -188,6 +209,7 @@ type FastContext = Context & {
     addr: ADRS,
     sigStep: number
   ) => void;
+  wotsChainSigOnly?: (sigOut: Uint8Array, sigOff: number, addr: ADRS, steps: number) => void;
   wotsChainVer?: (
     pkOut: Uint8Array,
     pkOff: number,
@@ -234,10 +256,6 @@ function bytesToBigIntBE(bytes: Uint8Array, off: number, len: number): bigint {
   let n = BigInt(0);
   for (let i = 0; i < len; i++) n = (n << _8n) | BigInt(bytes[off + i]);
   return n;
-}
-
-function copyN(dst: Uint8Array, dstOff: number, src: Uint8Array, srcOff: number, n: number): void {
-  for (let i = 0; i < n; i++) dst[dstOff + i] = src[srcOff + i];
 }
 
 /** Public SLH-DSA signer with prehash customization. */
@@ -289,12 +307,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
     let t = tree;
     for (let i = 7; i >= 0; i--, t >>= _8n) addr[OFFSET_TREE + i] = Number(t & _0xffn);
   };
-  const setIndex = (addr: ADRS, index: number): void => {
-    addr[OFFSET_TREE_INDEX] = index >>> 24;
-    addr[OFFSET_TREE_INDEX + 1] = index >>> 16;
-    addr[OFFSET_TREE_INDEX + 2] = index >>> 8;
-    addr[OFFSET_TREE_INDEX + 3] = index;
-  };
+  const setIndex = (addr: ADRS, index: number): void => writeWordBE(addr, OFFSET_TREE_INDEX, index);
   const setKeypair = (addr: ADRS, kp: number): void => {
     addr[OFFSET_KP_ADDR1] = kp;
     if (WIDE_KP) addr[OFFSET_KP_ADDR2] = kp >>> 8;
@@ -357,7 +370,9 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
     authOut: Uint8Array,
     authOff: number,
     rootOut: Uint8Array,
-    rootOff: number
+    rootOff: number,
+    prfOut: Uint8Array,
+    prfOff: number
   ): void => {
     const maxIdx = (1 << A) - 1;
     const forsLeafInto = context.forsLeafInto;
@@ -366,10 +381,11 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       const addrOffset = idx + idxOffset;
       setIndex(leafAddr, addrOffset);
       if (forsLeafInto) {
-        forsLeafInto(current, N, leafAddr);
+        forsLeafInto(current, N, leafAddr, idx === leafIdx ? prfOut : null, prfOff);
       } else {
         leafAddr[OFFSET_TYPE] = AddressType.FORSPRF;
         const prf = context.PRFaddr(leafAddr);
+        if (idx === leafIdx) copyN(prfOut, prfOff, prf, 0, N);
         leafAddr[OFFSET_TYPE] = AddressType.FORSTREE;
         copyN(current, N, context.thash1(prf, leafAddr), 0, N);
       }
@@ -408,7 +424,8 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
     authOut: Uint8Array | null,
     authOff: number,
     rootOut: Uint8Array,
-    rootOff: number
+    rootOff: number,
+    skipRoot = false
   ): void => {
     treeAddr[OFFSET_TYPE] = AddressType.HASHTREE;
     leafAddr.fill(0);
@@ -419,12 +436,20 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
 
     const maxIdx = (1 << TREE_HEIGHT) - 1;
     const wotsChainGen = context.wotsChainGen;
+    const wotsChainSigOnly = context.wotsChainSigOnly;
     const thash2Into = context.thash2Into;
     for (let idx = 0; ; idx++) {
       const isTarget = idx === leafIdx && sigWotsOut !== null && wotsSteps !== null;
       setKeypair(leafAddr, idx);
       setKeypair(pkAddr, idx);
-      if (wotsChainGen) {
+      if (isTarget && skipRoot && wotsChainSigOnly) {
+        // Top hypertree layer: PK.root is already known, so only the WOTS signature (avg 7.5 steps)
+        // is needed for the target leaf; skip the remaining chain steps and WOTS PK compression.
+        for (let i = 0; i < WOTS_LEN; i++) {
+          leafAddr[OFFSET_CHAIN_ADDR] = i;
+          wotsChainSigOnly(sigWotsOut, sigWotsOff + i * N, leafAddr, wotsSteps[i]);
+        }
+      } else if (wotsChainGen) {
         for (let i = 0; i < WOTS_LEN; i++) {
           leafAddr[OFFSET_CHAIN_ADDR] = i;
           wotsChainGen(
@@ -436,6 +461,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
             isTarget ? wotsSteps![i] : -1
           );
         }
+        copyN(current, N, context.thashN(WOTS_LEN, wotsPk, pkAddr), 0, N);
       } else {
         for (let i = 0; i < WOTS_LEN; i++) {
           const wotsK = isTarget ? wotsSteps![i] : -1;
@@ -453,16 +479,17 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
             pk.set(context.thash1(pk, leafAddr));
           }
         }
+        copyN(current, N, context.thashN(WOTS_LEN, wotsPk, pkAddr), 0, N);
       }
-      copyN(current, N, context.thashN(WOTS_LEN, wotsPk, pkAddr), 0, N);
       let h = 0;
       for (let i = idx, l = leafIdx; ; h++, i >>>= 1, l >>>= 1) {
         if (h === TREE_HEIGHT) {
-          copyN(rootOut, rootOff, current, N, N);
+          if (!skipRoot) copyN(rootOut, rootOff, current, N, N);
           return;
         }
         if (authOut !== null && (i ^ l) === 1) copyN(authOut, authOff + h * N, current, N, N);
         if ((i & 1) === 0 && idx < maxIdx) break;
+        if (skipRoot && i >> 1 === l >> 1) continue;
         treeAddr[OFFSET_CHAIN_ADDR] = h + 1;
         setIndex(treeAddr, i >> 1);
         copyN(current, 0, stack, h * N, N);
@@ -516,6 +543,127 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
     setIndex(addr, leafIdx + idxOffset);
     if (thash2Into) thash2Into(out, outOff, buffer, addr);
     else copyN(out, outOff, context.thashN(2, buffer, addr), 0, N);
+  };
+
+  const signCore = (msg: Uint8Array, sk: Uint8Array, opts: SigOpts): Uint8Array<ArrayBuffer> => {
+    opts = validateSigOpts(opts, INTERNAL_SIG_OPT_KEYS);
+    abytes(sk, SK_LEN, 'secretKey');
+    const skSeed = sk.subarray(0, N);
+    const skPRF = sk.subarray(N, 2 * N);
+    const pk = sk.subarray(2 * N, SK_LEN);
+    const pkSeed = pk.subarray(0, N);
+    const { extraEntropy } = opts;
+    const ownRand = extraEntropy === undefined;
+    const random: Uint8Array =
+      extraEntropy === false ? pkSeed : ownRand ? randomBytes(N) : abytes(extraEntropy, N);
+    const context = getContext(pkSeed, skSeed) as FastContext;
+    const wotsAddr = new Uint8Array(ADDR_BYTES);
+    const forsLeaf = new Uint8Array(ADDR_BYTES);
+    const forsTreeAddr = new Uint8Array(ADDR_BYTES);
+    const forsPkAddr = new Uint8Array(ADDR_BYTES);
+    const treeAddr = new Uint8Array(ADDR_BYTES);
+    const leafAddr = new Uint8Array(ADDR_BYTES);
+    const pkAddr = new Uint8Array(ADDR_BYTES);
+    const forsRoots = new Uint8Array(K * N);
+    const forsStack = new Uint8Array(A * N);
+    const htStack = new Uint8Array(AUTH_BYTES);
+    const current = new Uint8Array(2 * N);
+    const wotsPk = new Uint8Array(WOTS_BYTES);
+    const wotsSteps = new Uint32Array(WOTS_LEN);
+    const root = new Uint8Array(N);
+    let indices: Uint32Array | undefined;
+    let R: Uint8Array | undefined;
+    try {
+      const SIG = new Uint8Array(SIG_LEN);
+      // Generate randomizer R ← PRFmsg(SK.prf, opt_rand, M)
+      R = context.PRFmsg(skPRF, random, msg);
+      SIG.set(R, 0);
+      let { tree, leafIdx, md } = hashMessage(R, pk, msg, context);
+      wotsAddr[OFFSET_TYPE] = AddressType.WOTS;
+      setTree(wotsAddr, tree);
+      setKeypair(wotsAddr, leafIdx);
+      copyKeypairAddr(forsLeaf, wotsAddr);
+      copyKeypairAddr(forsTreeAddr, wotsAddr);
+      indices = messageToIndices(md);
+      // FORS signatures directly into SIG[N..]: capture the target leaf's FORSPRF secret value
+      // during forsTreehash instead of hashing FORSPRF twice.
+      let sigOff = N;
+      forsTreeAddr[OFFSET_TYPE] = AddressType.FORSTREE;
+      for (let i = 0; i < K; i++) {
+        const idxOffset = i << A;
+        const prfOff = sigOff;
+        sigOff += N;
+        forsTreehash(
+          context,
+          indices[i],
+          idxOffset,
+          forsTreeAddr,
+          forsLeaf,
+          forsStack,
+          current,
+          SIG,
+          sigOff,
+          forsRoots,
+          i * N,
+          SIG,
+          prfOff
+        );
+        sigOff += A * N;
+      }
+      copyKeypairAddr(forsPkAddr, wotsAddr);
+      forsPkAddr[OFFSET_TYPE] = AddressType.FORSPK;
+      root.set(context.thashN(K, forsRoots, forsPkAddr));
+      // Hypertree WOTS+ signatures directly into SIG
+      treeAddr[OFFSET_TYPE] = AddressType.HASHTREE;
+      for (let i = 0; i < D; i++, tree >>= TREE_HEIGHT_BIG) {
+        treeAddr[OFFSET_LAYER] = i;
+        setTree(treeAddr, tree);
+        copySubtree(wotsAddr, treeAddr);
+        setKeypair(wotsAddr, leafIdx);
+        chainLengthsInto(root, wotsSteps);
+        merkleSign(
+          context,
+          wotsAddr,
+          treeAddr,
+          leafIdx,
+          wotsSteps,
+          wotsPk,
+          htStack,
+          current,
+          leafAddr,
+          pkAddr,
+          SIG,
+          sigOff,
+          SIG,
+          sigOff + WOTS_BYTES,
+          root,
+          0,
+          i === D - 1
+        );
+        sigOff += HT_LAYER_BYTES;
+        leafIdx = Number(tree & BigInt(LEAF_MASK));
+      }
+      return SIG;
+    } finally {
+      context.clean();
+      if (R !== undefined) R.fill(0);
+      if (ownRand) random.fill(0);
+      if (indices !== undefined) indices.fill(0);
+      wotsAddr.fill(0);
+      forsLeaf.fill(0);
+      forsTreeAddr.fill(0);
+      forsPkAddr.fill(0);
+      treeAddr.fill(0);
+      leafAddr.fill(0);
+      pkAddr.fill(0);
+      forsRoots.fill(0);
+      forsStack.fill(0);
+      htStack.fill(0);
+      current.fill(0);
+      wotsPk.fill(0);
+      wotsSteps.fill(0);
+      root.fill(0);
+    }
   };
 
   const internal: Signer = Object.freeze({
@@ -587,127 +735,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       abytes(secretKey, SK_LEN, 'secretKey');
       return Uint8Array.from(secretKey.subarray(2 * N, SK_LEN));
     },
-    sign: (msg: Uint8Array, sk: Uint8Array, opts: SigOpts = {}) => {
-      opts = validateSigOpts(opts, INTERNAL_SIG_OPT_KEYS);
-      abytes(sk, SK_LEN, 'secretKey');
-      const skSeed = sk.subarray(0, N);
-      const skPRF = sk.subarray(N, 2 * N);
-      const pk = sk.subarray(2 * N, SK_LEN);
-      const pkSeed = pk.subarray(0, N);
-      const { extraEntropy } = opts;
-      const ownRand = extraEntropy === undefined;
-      const random: Uint8Array =
-        extraEntropy === false ? pkSeed : ownRand ? randomBytes(N) : abytes(extraEntropy, N);
-      const context = getContext(pkSeed, skSeed) as FastContext;
-      const wotsAddr = new Uint8Array(ADDR_BYTES);
-      const forsLeaf = new Uint8Array(ADDR_BYTES);
-      const forsTreeAddr = new Uint8Array(ADDR_BYTES);
-      const forsPkAddr = new Uint8Array(ADDR_BYTES);
-      const treeAddr = new Uint8Array(ADDR_BYTES);
-      const leafAddr = new Uint8Array(ADDR_BYTES);
-      const pkAddr = new Uint8Array(ADDR_BYTES);
-      const forsRoots = new Uint8Array(K * N);
-      const forsStack = new Uint8Array(A * N);
-      const htStack = new Uint8Array(AUTH_BYTES);
-      const current = new Uint8Array(2 * N);
-      const wotsPk = new Uint8Array(WOTS_BYTES);
-      const wotsSteps = new Uint32Array(WOTS_LEN);
-      const root = new Uint8Array(N);
-      let indices: Uint32Array | undefined;
-      let R: Uint8Array | undefined;
-      try {
-        const SIG = new Uint8Array(SIG_LEN);
-        // Generate randomizer R ← PRFmsg(SK.prf, opt_rand, M)
-        R = context.PRFmsg(skPRF, random, msg);
-        SIG.set(R, 0);
-        let { tree, leafIdx, md } = hashMessage(R, pk, msg, context);
-        wotsAddr[OFFSET_TYPE] = AddressType.WOTS;
-        setTree(wotsAddr, tree);
-        setKeypair(wotsAddr, leafIdx);
-        copyKeypairAddr(forsLeaf, wotsAddr);
-        copyKeypairAddr(forsTreeAddr, wotsAddr);
-        indices = messageToIndices(md);
-        // FORS signatures directly into SIG[N..]
-        let sigOff = N;
-        const prfInto = context.prfInto;
-        for (let i = 0; i < K; i++) {
-          const idxOffset = i << A;
-          forsTreeAddr[OFFSET_TYPE] = AddressType.FORSPRF;
-          forsTreeAddr[OFFSET_CHAIN_ADDR] = 0;
-          setIndex(forsTreeAddr, indices[i] + idxOffset);
-          if (prfInto) prfInto(SIG, sigOff, forsTreeAddr);
-          else copyN(SIG, sigOff, context.PRFaddr(forsTreeAddr), 0, N);
-          sigOff += N;
-          forsTreeAddr[OFFSET_TYPE] = AddressType.FORSTREE;
-          forsTreehash(
-            context,
-            indices[i],
-            idxOffset,
-            forsTreeAddr,
-            forsLeaf,
-            forsStack,
-            current,
-            SIG,
-            sigOff,
-            forsRoots,
-            i * N
-          );
-          sigOff += A * N;
-        }
-        copyKeypairAddr(forsPkAddr, wotsAddr);
-        forsPkAddr[OFFSET_TYPE] = AddressType.FORSPK;
-        root.set(context.thashN(K, forsRoots, forsPkAddr));
-        // Hypertree WOTS+ signatures directly into SIG
-        treeAddr[OFFSET_TYPE] = AddressType.HASHTREE;
-        for (let i = 0; i < D; i++, tree >>= TREE_HEIGHT_BIG) {
-          treeAddr[OFFSET_LAYER] = i;
-          setTree(treeAddr, tree);
-          copySubtree(wotsAddr, treeAddr);
-          setKeypair(wotsAddr, leafIdx);
-          chainLengthsInto(root, wotsSteps);
-          merkleSign(
-            context,
-            wotsAddr,
-            treeAddr,
-            leafIdx,
-            wotsSteps,
-            wotsPk,
-            htStack,
-            current,
-            leafAddr,
-            pkAddr,
-            SIG,
-            sigOff,
-            SIG,
-            sigOff + WOTS_BYTES,
-            root,
-            0
-          );
-          sigOff += HT_LAYER_BYTES;
-          leafIdx = Number(tree & BigInt(LEAF_MASK));
-        }
-        return SIG;
-      } finally {
-        context.clean();
-        if (R !== undefined) R.fill(0);
-        if (ownRand) random.fill(0);
-        if (indices !== undefined) indices.fill(0);
-        wotsAddr.fill(0);
-        forsLeaf.fill(0);
-        forsTreeAddr.fill(0);
-        forsPkAddr.fill(0);
-        treeAddr.fill(0);
-        leafAddr.fill(0);
-        pkAddr.fill(0);
-        forsRoots.fill(0);
-        forsStack.fill(0);
-        htStack.fill(0);
-        current.fill(0);
-        wotsPk.fill(0);
-        wotsSteps.fill(0);
-        root.fill(0);
-      }
-    },
+    sign: (msg: Uint8Array, sk: Uint8Array, opts: SigOpts = {}) => signCore(msg, sk, opts),
     verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
       // The internal verify reads no options; reject any so a stray key (e.g. a caller
       // mistaking this for the public verify and passing `context`) is reported rather than
@@ -870,59 +898,73 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
   });
 }
 
-// FIPS 205 §11.1 SHAKE instantiation: this path hashes the full uncompressed 32-byte address,
-// unlike the compressed 22-byte SHA2 path in §11.2.
-// Single-block inputs (PRFaddr, thash1, thashN(2): 64..128 bytes < 136 rate) run directly on a
-// per-context 200-byte keccakP sponge; multi-block thashN(WOTS_LEN/K) keeps shake256's absorbBlocksBI.
+// FIPS 205 §11.1 SHAKE instantiation keeping single-block states natively in BI+LC form.
+// WOTS chains and FORS leaves stay in BI form across every step: zero toBI/fromBI inside chains.
 const genShake =
   (): GetContext =>
   (opts: SphincsOpts) =>
   (pubSeed: Uint8Array, skSeed?: Uint8Array): FastContext => {
     const { N } = opts;
+    const nLanes = N >>> 3; // 2, 3, or 4
+    const nWords = N >>> 2; // 4, 6, or 8
+    const inpWord = nWords + 8; // 12, 14, or 16
     const h0 = shake256.create({}).update(pubSeed);
     const h0tmp = h0.clone();
-    const st = new Uint8Array(200);
-    const st32 = new Uint32Array(st.buffer);
+    const s = new Int32Array(50);
+    const t = new Int32Array(50);
     const thashOut = new Uint8Array(N);
     const prfOut = new Uint8Array(N);
-    const chainBuf = new Uint8Array(N);
-    const off1 = N + 32;
-    const pad1 = off1 + N; // 64 / 80 / 96 (< 136)
-    const pad2 = off1 + 2 * N; // 80 / 104 / 128 (< 136)
 
-    const permute = (): void => {
-      swap32IfBE(st32);
-      keccakP(st32);
-      swap32IfBE(st32);
-    };
+    // Precompute BI+LC sponge templates with PK.seed, domain separator 0x1f, and final 0x80 bit.
+    // All single-block inputs align on exact 8-byte lane boundaries (N in {16, 24, 32}, ADRS = 32B):
+    // - 1-block (PK.seed || ADRS || M_N): total 64 / 80 / 96 bytes -> 0x1f at lane (nLanes + 4 + nLanes)
+    // - 2-block (PK.seed || ADRS || M_2N): total 80 / 104 / 128 bytes -> 0x1f at lane (nLanes + 4 + 2*nLanes)
+    // - SHAKE256 rate = 136 bytes -> final 0x80 at byte 135 = bit 63 of lane 16 -> odd word 33 bit 31.
+    // 0x1f in lane byte 0 = bits 0..4 -> even bits {0, 2, 4} = 0x7, odd bits {1, 3} = 0x3.
+    const tpl1 = new Int32Array(50);
+    initLCState(tpl1);
+    xorBytesBI(tpl1, 0, pubSeed, 0, nLanes);
+    const pad1Word = inpWord + nWords; // 16, 20, or 24
+    tpl1[pad1Word] ^= 0x7;
+    tpl1[pad1Word + 1] ^= 0x3;
+    tpl1[33] ^= 0x80000000 | 0;
 
-    const hash1Block = (addr: ADRS, inp: Uint8Array, inpOff: number): void => {
-      st32.fill(0);
-      for (let i = 0; i < N; i++) st[i] = pubSeed[i];
-      for (let i = 0; i < 32; i++) st[N + i] = addr[i];
-      for (let i = 0; i < N; i++) st[off1 + i] = inp[inpOff + i];
-      st[pad1] = 0x1f;
-      st[135] = 0x80;
-      permute();
+    const tplPrf = tpl1.slice();
+    if (skSeed) xorBytesBI(tplPrf, inpWord, skSeed, 0, nLanes);
+
+    const tpl2 = new Int32Array(50);
+    initLCState(tpl2);
+    xorBytesBI(tpl2, 0, pubSeed, 0, nLanes);
+    const pad2Word = inpWord + (nWords << 1); // 20, 26, or 32
+    tpl2[pad2Word] ^= 0x7;
+    tpl2[pad2Word + 1] ^= 0x3;
+    tpl2[33] ^= 0x80000000 | 0;
+
+    const chainTpl = new Int32Array(50);
+
+    const run1 = (
+      tpl: Int32Array,
+      addr: ADRS,
+      inp?: Uint8Array,
+      inpOff = 0,
+      lanes = nLanes
+    ): void => {
+      s.set(tpl);
+      xorBytesBI(s, nWords, addr, 0, 4);
+      if (inp) xorBytesBI(s, inpWord, inp, inpOff, lanes);
+      keccakP1600BI(s, t);
     };
 
     const thash = (blocks: number, input: Uint8Array, addr: ADRS): Uint8Array<ArrayBuffer> => {
       const len = blocks * N;
       if (blocks === 1) {
-        hash1Block(addr, input, 0);
-        copyN(thashOut, 0, st, 0, N);
+        run1(tpl1, addr, input, 0, nLanes);
+        writeBIState(thashOut, 0, s, nLanes);
         return thashOut;
       }
       if (blocks === 2) {
-        st32.fill(0);
-        for (let i = 0; i < N; i++) st[i] = pubSeed[i];
-        for (let i = 0; i < 32; i++) st[N + i] = addr[i];
-        const n2 = N << 1;
-        for (let i = 0; i < n2; i++) st[off1 + i] = input[i];
-        st[pad2] = 0x1f;
-        st[135] = 0x80;
-        permute();
-        copyN(thashOut, 0, st, 0, N);
+        run1(tpl2, addr, input, 0, nLanes << 1);
+        writeBIState(thashOut, 0, s, nLanes);
         return thashOut;
       }
       h0._cloneInto(h0tmp)
@@ -931,17 +973,118 @@ const genShake =
         .xofInto(thashOut);
       return thashOut;
     };
+
+    const runWotsChainBI = (
+      pkOut: Uint8Array | null,
+      pkOff: number,
+      sigOut: Uint8Array | null,
+      sigOff: number,
+      addr: ADRS,
+      start: number,
+      end: number,
+      sigStep: number,
+      sigIn: Uint8Array | null,
+      sigInOff: number
+    ): void => {
+      let c0: number, c1: number, c2: number, c3: number;
+      let c4 = 0,
+        c5 = 0,
+        c6 = 0,
+        c7 = 0;
+      if (sigIn !== null) {
+        if (start >= 15) {
+          copyN(pkOut!, pkOff, sigIn, sigInOff, N);
+          return;
+        }
+        addr[31] = 0;
+        // Convert starting signature block into un-complemented BI words once.
+        s.fill(0);
+        xorBytesBI(s, 0, sigIn, sigInOff, nLanes);
+        c0 = s[0];
+        c1 = s[1];
+        c2 = s[2];
+        c3 = s[3];
+        if (nLanes >= 3) {
+          c4 = s[4];
+          c5 = s[5];
+        }
+        if (nLanes === 4) {
+          c6 = s[6];
+          c7 = s[7];
+        }
+      } else {
+        if (!skSeed) throw new Error('no sk seed');
+        addr[31] = 0;
+        addr[19] = AddressType.WOTSPRF;
+        run1(tplPrf, addr);
+        // Output lanes 0..nLanes-1 in un-complemented BI form (only lane 1 is complemented).
+        c0 = s[0];
+        c1 = s[1];
+        c2 = ~s[2];
+        c3 = ~s[3];
+        if (nLanes >= 3) {
+          c4 = s[4];
+          c5 = s[5];
+        }
+        if (nLanes === 4) {
+          c6 = s[6];
+          c7 = s[7];
+        }
+        if (sigStep === 0 && sigOut !== null) writeBIState(sigOut, sigOff, s, nLanes);
+        addr[19] = AddressType.WOTS;
+      }
+      if (start < end) {
+        chainTpl.set(tpl1);
+        xorBytesBI(chainTpl, nWords, addr, 0, 4);
+        // `addr[31]` is byte 7 (bits 56..63) of the 4th ADRS lane at word `nWords + 6`.
+        // 4-bit counter `k` (0..14) maps to BI bits: even {56, 58} -> bits {28, 29}, odd {57, 59} -> bits {28, 29}.
+        const kWord = nWords + 6;
+        for (let k = start; k < end; k++) {
+          s.set(chainTpl);
+          s[kWord] ^= ((k & 1) << 28) | ((k & 4) << 27);
+          s[kWord + 1] ^= ((k & 2) << 27) | ((k & 8) << 26);
+          s[inpWord] ^= c0;
+          s[inpWord + 1] ^= c1;
+          s[inpWord + 2] ^= c2;
+          s[inpWord + 3] ^= c3;
+          if (nLanes >= 3) {
+            s[inpWord + 4] ^= c4;
+            s[inpWord + 5] ^= c5;
+          }
+          if (nLanes === 4) {
+            s[inpWord + 6] ^= c6;
+            s[inpWord + 7] ^= c7;
+          }
+          keccakP1600BI(s, t);
+          c0 = s[0];
+          c1 = s[1];
+          c2 = ~s[2];
+          c3 = ~s[3];
+          if (nLanes >= 3) {
+            c4 = s[4];
+            c5 = s[5];
+          }
+          if (nLanes === 4) {
+            c6 = s[6];
+            c7 = s[7];
+          }
+          if (k + 1 === sigStep && sigOut !== null) writeBIState(sigOut, sigOff, s, nLanes);
+        }
+      }
+      if (pkOut !== null) writeBIState(pkOut, pkOff, s, nLanes);
+    };
+
     return {
       PRFaddr: (addr: ADRS): Uint8Array<ArrayBuffer> => {
         if (!skSeed) throw new Error('no sk seed');
-        hash1Block(addr, skSeed, 0);
-        copyN(prfOut, 0, st, 0, N);
+        run1(tplPrf, addr);
+        writeBIState(prfOut, 0, s, nLanes);
         return prfOut;
       },
       prfInto: (out: Uint8Array, outOff: number, addr: ADRS): void => {
         if (!skSeed) throw new Error('no sk seed');
-        hash1Block(addr, skSeed, 0);
-        copyN(out, outOff, st, 0, N);
+        run1(tplPrf, addr);
+        writeBIState(out, outOff, s, nLanes);
       },
       PRFmsg: (skPRF: Uint8Array, random: Uint8Array, msg: Uint8Array): Uint8Array<ArrayBuffer> => {
         return shake256
@@ -964,28 +1107,49 @@ const genShake =
         inpOff: number,
         addr: ADRS
       ): void => {
-        hash1Block(addr, inp, inpOff);
-        copyN(out, outOff, st, 0, N);
+        run1(tpl1, addr, inp, inpOff, nLanes);
+        writeBIState(out, outOff, s, nLanes);
       },
       thash2Into: (out: Uint8Array, outOff: number, inp: Uint8Array, addr: ADRS): void => {
-        st32.fill(0);
-        for (let i = 0; i < N; i++) st[i] = pubSeed[i];
-        for (let i = 0; i < 32; i++) st[N + i] = addr[i];
-        const n2 = N << 1;
-        for (let i = 0; i < n2; i++) st[off1 + i] = inp[i];
-        st[pad2] = 0x1f;
-        st[135] = 0x80;
-        permute();
-        copyN(out, outOff, st, 0, N);
+        run1(tpl2, addr, inp, 0, nLanes << 1);
+        writeBIState(out, outOff, s, nLanes);
       },
-      forsLeafInto: (out: Uint8Array, outOff: number, addr: ADRS): void => {
+      forsLeafInto: (
+        out: Uint8Array,
+        outOff: number,
+        addr: ADRS,
+        prfOutTarget: Uint8Array | null = null,
+        prfOff = 0
+      ): void => {
         if (!skSeed) throw new Error('no sk seed');
         addr[19] = AddressType.FORSPRF;
-        hash1Block(addr, skSeed, 0);
-        copyN(chainBuf, 0, st, 0, N);
+        run1(tplPrf, addr);
+        const c0 = s[0];
+        const c1 = s[1];
+        const c2 = ~s[2];
+        const c3 = ~s[3];
+        const c4 = nLanes >= 3 ? s[4] : 0;
+        const c5 = nLanes >= 3 ? s[5] : 0;
+        const c6 = nLanes === 4 ? s[6] : 0;
+        const c7 = nLanes === 4 ? s[7] : 0;
+        if (prfOutTarget !== null) writeBIState(prfOutTarget, prfOff, s, nLanes);
         addr[19] = AddressType.FORSTREE;
-        hash1Block(addr, chainBuf, 0);
-        copyN(out, outOff, st, 0, N);
+        s.set(tpl1);
+        xorBytesBI(s, nWords, addr, 0, 4);
+        s[inpWord] ^= c0;
+        s[inpWord + 1] ^= c1;
+        s[inpWord + 2] ^= c2;
+        s[inpWord + 3] ^= c3;
+        if (nLanes >= 3) {
+          s[inpWord + 4] ^= c4;
+          s[inpWord + 5] ^= c5;
+        }
+        if (nLanes === 4) {
+          s[inpWord + 6] ^= c6;
+          s[inpWord + 7] ^= c7;
+        }
+        keccakP1600BI(s, t);
+        writeBIState(out, outOff, s, nLanes);
       },
       wotsChainGen: (
         pkOut: Uint8Array,
@@ -994,22 +1158,9 @@ const genShake =
         sigOff: number,
         addr: ADRS,
         sigStep: number
-      ): void => {
-        if (!skSeed) throw new Error('no sk seed');
-        addr[31] = 0;
-        addr[19] = AddressType.WOTSPRF;
-        hash1Block(addr, skSeed, 0);
-        copyN(chainBuf, 0, st, 0, N);
-        addr[19] = AddressType.WOTS;
-        if (sigStep === 0) copyN(sigOut!, sigOff, chainBuf, 0, N);
-        for (let k = 0; k < 15; k++) {
-          addr[31] = k;
-          hash1Block(addr, chainBuf, 0);
-          copyN(chainBuf, 0, st, 0, N);
-          if (k + 1 === sigStep) copyN(sigOut!, sigOff, chainBuf, 0, N);
-        }
-        copyN(pkOut, pkOff, chainBuf, 0, N);
-      },
+      ): void => runWotsChainBI(pkOut, pkOff, sigOut, sigOff, addr, 0, 15, sigStep, null, 0),
+      wotsChainSigOnly: (sigOut: Uint8Array, sigOff: number, addr: ADRS, steps: number): void =>
+        runWotsChainBI(sigOut, sigOff, null, 0, addr, 0, steps, -1, null, 0),
       wotsChainVer: (
         pkOut: Uint8Array,
         pkOff: number,
@@ -1017,22 +1168,18 @@ const genShake =
         sigOff: number,
         addr: ADRS,
         start: number
-      ): void => {
-        copyN(chainBuf, 0, sigIn, sigOff, N);
-        for (let k = start; k < 15; k++) {
-          addr[31] = k;
-          hash1Block(addr, chainBuf, 0);
-          copyN(chainBuf, 0, st, 0, N);
-        }
-        copyN(pkOut, pkOff, chainBuf, 0, N);
-      },
+      ): void => runWotsChainBI(pkOut, pkOff, null, 0, addr, start, 15, -1, sigIn, sigOff),
       clean: () => {
         h0.destroy();
         h0tmp.destroy();
-        st.fill(0);
+        s.fill(0);
+        t.fill(0);
+        tpl1.fill(0);
+        tplPrf.fill(0);
+        tpl2.fill(0);
+        chainTpl.fill(0);
         thashOut.fill(0);
         prfOut.fill(0);
-        chainBuf.fill(0);
       },
     };
   };
@@ -1083,80 +1230,52 @@ export const slh_dsa_shake_256f: SphincsSigner = /* @__PURE__ */ (() =>
 export const slh_dsa_shake_256s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['256s'], SHAKE_SIMPLE))();
 
-// Write first `words` big-endian int32 words from `S` into `dst[dstOff..]`.
-function writeWordsBE(dst: Uint8Array, dstOff: number, S: Int32Array, words: number): void {
-  for (let i = 0, p = dstOff; i < words; i++, p += 4) {
-    const w = S[i];
-    dst[p] = w >>> 24;
-    dst[p + 1] = w >>> 16;
-    dst[p + 2] = w >>> 8;
-    dst[p + 3] = w;
-  }
-}
-
-// Reuses `@noble/hashes`'s `_SHA256` compression engine directly on fixed 1-block SLH-DSA inputs
-// (`PK.seed || 0^(64-N)` pre-hashed once, then 22-byte ADRS_c || N-byte input <= 54 bytes),
-// bypassing per-call `HashMD` `_cloneInto` / `update` / `digestInto` overhead.
-class FastSHA256 extends _SHA256 {
+// Self-contained 1-block SHA-256 engine using `sha256Compress` directly over Int32Array(16).
+// Zero DataView, zero byte unpack/repack between WOTS chain steps, zero module-global secret state.
+class FastSHA256 {
+  private S: Int32Array;
   private initS: Int32Array;
-  private blk: Uint8Array;
-  private blkView: DataView;
-  private prfBlk: Uint8Array;
-  private prfView: DataView;
-  private N: number;
+  private W: Int32Array;
+  private prfW: Int32Array;
+  private sk5Lo: number;
   private words: number;
-  private bits1Hi: number;
-  private bits1Lo: number;
+  private bits1: number;
   private hasSk: boolean;
 
   constructor(pubSeed: Uint8Array, N: number, skSeed?: Uint8Array) {
-    super();
-    this.N = N;
-    this.words = N >>> 2;
-    this.initS = new Int32Array(8);
-    this.blk = new Uint8Array(64);
-    this.blkView = new DataView(this.blk.buffer);
-    this.blk.set(pubSeed, 0);
-    this.process(this.blkView, 0);
-    this.initS.set(this.S);
-    this.roundClean();
-    this.blk.fill(0);
+    this.words = N >>> 2; // 4, 6, or 8
+    this.bits1 = (86 + N) * 8; // (64 + 22 + N) * 8
+    this.initS = sha256Midstate(pubSeed, this.words);
+    this.S = new Int32Array(8);
+    this.W = new Int32Array(16);
 
-    const bits1 = (86 + N) * 8; // (64 + 22 + N) * 8
-    this.bits1Hi = bits1 >>> 8;
-    this.bits1Lo = bits1 & 0xff;
-    this.prfBlk = new Uint8Array(64);
-    this.prfView = new DataView(this.prfBlk.buffer);
+    this.prfW = new Int32Array(16);
+    this.sk5Lo = 0;
     this.hasSk = skSeed !== undefined;
     if (skSeed !== undefined) {
-      this.prfBlk.set(skSeed, 22);
-      this.prfBlk[22 + N] = 0x80;
-      this.prfBlk[62] = this.bits1Hi;
-      this.prfBlk[63] = this.bits1Lo;
+      // Pre-pack skSeed into prfW[5..13] with 0x80 terminator and bit length; sha256Compress
+      // never mutates prfW, so only prfW[0..4] and the high 16 bits of prfW[5] change per call.
+      packAdrs22Bytes(this.prfW, null, skSeed, 0, this.words, this.bits1);
+      this.sk5Lo = this.prfW[5] & 0xffff;
     }
   }
 
   private loadInit(): Int32Array {
-    const { S, initS } = this;
-    S[0] = initS[0];
-    S[1] = initS[1];
-    S[2] = initS[2];
-    S[3] = initS[3];
-    S[4] = initS[4];
-    S[5] = initS[5];
-    S[6] = initS[6];
-    S[7] = initS[7];
-    return S;
+    copyState8(this.S, this.initS);
+    return this.S;
   }
 
   private compressPrf(addr: ADRS): Int32Array {
     if (!this.hasSk) throw new Error('No sk seed');
-    const { prfBlk, prfView } = this;
-    for (let i = 0; i < 22; i++) prfBlk[i] = addr[i];
+    const { prfW } = this;
+    prfW[0] = readWordBE(addr, 0);
+    prfW[1] = readWordBE(addr, 4);
+    prfW[2] = readWordBE(addr, 8);
+    prfW[3] = readWordBE(addr, 12);
+    prfW[4] = readWordBE(addr, 16);
+    prfW[5] = (addr[20] << 24) | (addr[21] << 16) | this.sk5Lo;
     const S = this.loadInit();
-    this.process(prfView, 0);
-    // Immediately wipe shared SHA256_W schedule after hashing sk_seed.
-    this.roundClean();
+    sha256Compress(S, prfW);
     return S;
   }
 
@@ -1165,52 +1284,65 @@ class FastSHA256 extends _SHA256 {
   }
 
   thash1Into(out: Uint8Array, outOff: number, inp: Uint8Array, inpOff: number, addr: ADRS): void {
-    const { blk, blkView, N } = this;
-    for (let i = 0; i < 22; i++) blk[i] = addr[i];
-    for (let i = 0; i < N; i++) blk[22 + i] = inp[inpOff + i];
-    blk[22 + N] = 0x80;
-    for (let i = 23 + N; i < 62; i++) blk[i] = 0;
-    blk[62] = this.bits1Hi;
-    blk[63] = this.bits1Lo;
+    packAdrs22Bytes(this.W, addr, inp, inpOff, this.words, this.bits1);
     const S = this.loadInit();
-    this.process(blkView, 0);
+    sha256Compress(S, this.W);
     writeWordsBE(out, outOff, S, this.words);
   }
 
   // Only used for N = 16 (`sha2_128f/s`), where 22 + 32 = 54 <= 55 fits in 1 SHA-256 block.
   thash2Into16(out: Uint8Array, outOff: number, inp: Uint8Array, addr: ADRS): void {
-    const { blk, blkView } = this;
-    for (let i = 0; i < 22; i++) blk[i] = addr[i];
-    for (let i = 0; i < 32; i++) blk[22 + i] = inp[i];
-    blk[54] = 0x80;
-    blk[55] = 0;
-    blk[56] = 0;
-    blk[57] = 0;
-    blk[58] = 0;
-    blk[59] = 0;
-    blk[60] = 0;
-    blk[61] = 0;
-    blk[62] = 3; // (64 + 54) * 8 = 944 = (3 << 8) | 176
-    blk[63] = 176;
+    packAdrs22Bytes(this.W, addr, inp, 0, 8, 944); // (64 + 54) * 8
     const S = this.loadInit();
-    this.process(blkView, 0);
+    sha256Compress(S, this.W);
     writeWordsBE(out, outOff, S, 4);
   }
 
-  forsLeafInto(out: Uint8Array, outOff: number, addr: ADRS): void {
-    const { blk, blkView, N, words } = this;
+  forsLeafInto(
+    out: Uint8Array,
+    outOff: number,
+    addr: ADRS,
+    prfOut: Uint8Array | null = null,
+    prfOff = 0
+  ): void {
     addr[9] = AddressType.FORSPRF;
     const S0 = this.compressPrf(addr);
-    for (let i = 0; i < 22; i++) blk[i] = addr[i];
-    blk[9] = AddressType.FORSTREE;
-    writeWordsBE(blk, 22, S0, words);
-    blk[22 + N] = 0x80;
-    for (let i = 23 + N; i < 62; i++) blk[i] = 0;
-    blk[62] = this.bits1Hi;
-    blk[63] = this.bits1Lo;
+    if (prfOut !== null) writeWordsBE(prfOut, prfOff, S0, this.words);
+    addr[9] = AddressType.FORSTREE;
+    packAdrs22Words(this.W, addr, S0, this.words, this.bits1);
     const S = this.loadInit();
-    this.process(blkView, 0);
-    writeWordsBE(out, outOff, S, words);
+    sha256Compress(S, this.W);
+    writeWordsBE(out, outOff, S, this.words);
+  }
+
+  private runWotsLoop(
+    pkOut: Uint8Array | null,
+    pkOff: number,
+    sigOut: Uint8Array | null,
+    sigOff: number,
+    addr: ADRS,
+    start: number,
+    end: number,
+    sigStep: number,
+    S: Int32Array
+  ): void {
+    const { W, words } = this;
+    packAdrs22Words(W, addr, S, words, this.bits1);
+    const a5Base = addr[20] << 24;
+    if (sigStep === 0 && sigOut !== null) writeWordsBE(sigOut, sigOff, S, words);
+    for (let k = start; k < end; k++) {
+      let prev = a5Base | (k << 16);
+      for (let i = 0; i < words; i++) {
+        const w = S[i];
+        W[5 + i] = prev | (w >>> 16);
+        prev = w << 16;
+      }
+      W[5 + words] = prev | 0x8000;
+      this.loadInit();
+      sha256Compress(S, W);
+      if (k + 1 === sigStep && sigOut !== null) writeWordsBE(sigOut, sigOff, S, words);
+    }
+    if (pkOut !== null) writeWordsBE(pkOut, pkOff, S, words);
   }
 
   wotsChainGen(
@@ -1221,26 +1353,23 @@ class FastSHA256 extends _SHA256 {
     addr: ADRS,
     sigStep: number
   ): void {
-    const { blk, blkView, N, words } = this;
     addr[21] = 0;
     addr[9] = AddressType.WOTSPRF;
-    const S0 = this.compressPrf(addr);
-    for (let i = 0; i < 22; i++) blk[i] = addr[i];
-    blk[9] = AddressType.WOTS;
-    writeWordsBE(blk, 22, S0, words);
-    blk[22 + N] = 0x80;
-    for (let i = 23 + N; i < 62; i++) blk[i] = 0;
-    blk[62] = this.bits1Hi;
-    blk[63] = this.bits1Lo;
-    if (sigStep === 0) copyN(sigOut!, sigOff, blk, 22, N);
-    for (let k = 0; k < 15; k++) {
-      blk[21] = k;
-      const S = this.loadInit();
-      this.process(blkView, 0);
-      writeWordsBE(blk, 22, S, words);
-      if (k + 1 === sigStep) copyN(sigOut!, sigOff, blk, 22, N);
+    const S = this.compressPrf(addr);
+    addr[9] = AddressType.WOTS;
+    this.runWotsLoop(pkOut, pkOff, sigOut, sigOff, addr, 0, 15, sigStep, S);
+  }
+
+  wotsChainSigOnly(sigOut: Uint8Array, sigOff: number, addr: ADRS, steps: number): void {
+    addr[21] = 0;
+    addr[9] = AddressType.WOTSPRF;
+    const S = this.compressPrf(addr);
+    if (steps === 0) {
+      writeWordsBE(sigOut, sigOff, S, this.words);
+      return;
     }
-    copyN(pkOut, pkOff, blk, 22, N);
+    addr[9] = AddressType.WOTS;
+    this.runWotsLoop(sigOut, sigOff, null, 0, addr, 0, steps, -1, S);
   }
 
   wotsChainVer(
@@ -1251,28 +1380,21 @@ class FastSHA256 extends _SHA256 {
     addr: ADRS,
     start: number
   ): void {
-    const { blk, blkView, N, words } = this;
-    for (let i = 0; i < 22; i++) blk[i] = addr[i];
-    for (let i = 0; i < N; i++) blk[22 + i] = sigIn[sigOff + i];
-    blk[22 + N] = 0x80;
-    for (let i = 23 + N; i < 62; i++) blk[i] = 0;
-    blk[62] = this.bits1Hi;
-    blk[63] = this.bits1Lo;
-    for (let k = start; k < 15; k++) {
-      blk[21] = k;
-      const S = this.loadInit();
-      this.process(blkView, 0);
-      writeWordsBE(blk, 22, S, words);
+    const { S, words } = this;
+    if (start >= 15) {
+      copyN(pkOut, pkOff, sigIn, sigOff, words << 2);
+      return;
     }
-    copyN(pkOut, pkOff, blk, 22, N);
+    for (let i = 0; i < words; i++) S[i] = readWordBE(sigIn, sigOff + (i << 2));
+    this.runWotsLoop(pkOut, pkOff, null, 0, addr, start, 15, -1, S);
   }
 
   clean(): void {
+    this.S.fill(0);
     this.initS.fill(0);
-    this.blk.fill(0);
-    this.prfBlk.fill(0);
-    this.roundClean();
-    this.destroy();
+    this.W.fill(0);
+    this.prfW.fill(0);
+    this.sk5Lo = 0;
   }
 }
 
@@ -1360,10 +1482,7 @@ const genSha =
       // NOT 2^32-1
       if (length > 2 ** 32) throw new Error('mask too long');
       for (let counter = 0, o = out; o.length; counter++) {
-        counterB[0] = counter >>> 24;
-        counterB[1] = counter >>> 16;
-        counterB[2] = counter >>> 8;
-        counterB[3] = counter;
+        writeWordBE(counterB, 0, counter);
         hash.create().update(seed).update(counterB).digestInto(o);
         o = o.subarray(hash.outputLen);
       }
@@ -1376,9 +1495,7 @@ const genSha =
         fast256.prfInto(prfOut, 0, addr);
         return prfOut;
       },
-      prfInto: (out: Uint8Array, outOff: number, addr: ADRS): void => {
-        fast256.prfInto(out, outOff, addr);
-      },
+      prfInto: fast256.prfInto.bind(fast256),
       PRFmsg: (skPRF: Uint8Array, random: Uint8Array, msg: Uint8Array): Uint8Array<ArrayBuffer> => {
         return hmac
           .create(h1, skPRF)
@@ -1399,44 +1516,13 @@ const genSha =
         fast256.thash1Into(h0out, 0, input, 0, addr);
         return h0out;
       },
-      thash1Into: (
-        out: Uint8Array,
-        outOff: number,
-        inp: Uint8Array,
-        inpOff: number,
-        addr: ADRS
-      ): void => {
-        fast256.thash1Into(out, outOff, inp, inpOff, addr);
-      },
+      thash1Into: fast256.thash1Into.bind(fast256),
       thash2Into:
-        fast512 === null
-          ? (out: Uint8Array, outOff: number, inp: Uint8Array, addr: ADRS) =>
-              fast256.thash2Into16(out, outOff, inp, addr)
-          : (out: Uint8Array, outOff: number, inp: Uint8Array, addr: ADRS) =>
-              fast512.thash2Into(out, outOff, inp, addr),
-      forsLeafInto: (out: Uint8Array, outOff: number, addr: ADRS): void => {
-        fast256.forsLeafInto(out, outOff, addr);
-      },
-      wotsChainGen: (
-        pkOut: Uint8Array,
-        pkOff: number,
-        sigOut: Uint8Array | null,
-        sigOff: number,
-        addr: ADRS,
-        sigStep: number
-      ): void => {
-        fast256.wotsChainGen(pkOut, pkOff, sigOut, sigOff, addr, sigStep);
-      },
-      wotsChainVer: (
-        pkOut: Uint8Array,
-        pkOff: number,
-        sigIn: Uint8Array,
-        sigOff: number,
-        addr: ADRS,
-        start: number
-      ): void => {
-        fast256.wotsChainVer(pkOut, pkOff, sigIn, sigOff, addr, start);
-      },
+        fast512 === null ? fast256.thash2Into16.bind(fast256) : fast512.thash2Into.bind(fast512),
+      forsLeafInto: fast256.forsLeafInto.bind(fast256),
+      wotsChainGen: fast256.wotsChainGen.bind(fast256),
+      wotsChainSigOnly: fast256.wotsChainSigOnly.bind(fast256),
+      wotsChainVer: fast256.wotsChainVer.bind(fast256),
       thashN: (blocks: number, input: Uint8Array, addr: ADRS): Uint8Array<ArrayBuffer> => {
         const len = blocks * N;
         h1ps
