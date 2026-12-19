@@ -51,6 +51,22 @@ async function withSubtle<T>(subtle: any, run: () => Promise<T>): Promise<T> {
   }
 }
 
+async function withPoison<T>(key: PropertyKey, value: unknown, run: () => Promise<T>): Promise<T> {
+  const previous = Object.getOwnPropertyDescriptor(Object.prototype, key);
+  Object.defineProperty(Object.prototype, key, {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value,
+  });
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete (Object.prototype as any)[key];
+    else Object.defineProperty(Object.prototype, key, previous);
+  }
+}
+
 // TypeScript preserves dynamic import paths verbatim, so select the source or compiled extension
 // from the current test module before adding a cache-busting query.
 function importFreshWebCrypto(cacheKey: string) {
@@ -535,6 +551,149 @@ describe('WebCrypto', () => {
       if (exportedSeed === undefined) throw new Error('expected exported seed');
       eql(exportedSeed, new Uint8Array(webDsa44.lengths.secretKey));
     });
+  });
+
+  it('ignores Object.prototype pollution in algorithm, JWK, and provider outputs', async () => {
+    const seenAlgs: any[] = [];
+    const seenContexts: (Uint8Array | undefined)[] = [];
+    const seenJwks: any[] = [];
+    let keyPairResult: unknown = { privateKey: {}, publicKey: {} };
+    let exportCalls = 0;
+    let jwkExport: unknown = {};
+    let encapResult: unknown = {};
+    const subtle = {
+      generateKey: async (alg: any) => {
+        seenAlgs.push(alg);
+        return keyPairResult;
+      },
+      importKey: async (format: string, keyData: any, alg: any) => {
+        seenAlgs.push(alg);
+        if (format === 'jwk') seenJwks.push(keyData);
+        return {};
+      },
+      getPublicKey: async () => ({}),
+      exportKey: async () => {
+        exportCalls++;
+        return jwkExport;
+      },
+      sign: async (alg: any) => {
+        seenAlgs.push(alg);
+        seenContexts.push(alg.context ? alg.context.slice() : undefined);
+        return new ArrayBuffer(webDsa44.lengths.signature);
+      },
+      verify: async (alg: any) => {
+        seenAlgs.push(alg);
+        seenContexts.push(alg.context ? alg.context.slice() : undefined);
+        return true;
+      },
+      encapsulateBits: async (alg: any) => {
+        seenAlgs.push(alg);
+        return encapResult;
+      },
+    };
+    const msg = Uint8Array.of(1, 2, 3);
+    const dsaSk = new Uint8Array(webDsa44.lengths.secretKey);
+    const dsaPk = new Uint8Array(webDsa44.lengths.publicKey);
+    const dsaSig = new Uint8Array(webDsa44.lengths.signature);
+    const xPk = new Uint8Array(webX25519.lengths.publicKey);
+    const xSk = new Uint8Array(webX25519.lengths.secretKey);
+    const kemPk = new Uint8Array(web512.lengths.publicKey);
+
+    await withSubtle(subtle, async () => {
+      await withPoison('context', Uint8Array.of(9), async () => {
+        await webDsa44.sign(msg, dsaSk);
+        await webDsa44.verify(dsaSig, msg, dsaPk);
+        eql(seenAlgs.length, 4);
+        for (const alg of seenAlgs) {
+          eql(Object.getPrototypeOf(alg), null);
+          eql('context' in alg, false);
+        }
+        eql(seenContexts, [undefined, undefined]);
+        seenAlgs.length = 0;
+        seenContexts.length = 0;
+        await webDsa44.sign(msg, dsaSk, { context: Uint8Array.of(1, 2) });
+        const signAlg = seenAlgs[seenAlgs.length - 1];
+        eql(Object.getPrototypeOf(signAlg), null);
+        eql(seenContexts, [Uint8Array.of(1, 2)]);
+        eql(signAlg.context, new Uint8Array(2));
+      });
+
+      await withPoison('privateKey', {}, async () => {
+        await withPoison('publicKey', {}, async () => {
+          const exportsBefore = exportCalls;
+          for (const malformed of [null, {}, { privateKey: {} }, { publicKey: {} }]) {
+            keyPairResult = malformed;
+            await rejects(webDsa44.keygen(), /generateKey.*key pair/);
+          }
+          eql(exportCalls, exportsBefore);
+          keyPairResult = { privateKey: {}, publicKey: {} };
+        });
+      });
+
+      await withPoison('use', 'sig', async () => {
+        await withPoison('priv', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', async () => {
+          encapResult = {
+            ciphertext: new ArrayBuffer(webX25519.lengths.cipherText),
+            sharedKey: new ArrayBuffer(32),
+          };
+          await webX25519.encapsulate(xPk);
+          eql(seenJwks.length, 1);
+          eql(Object.getPrototypeOf(seenJwks[0]), null);
+          eql('use' in seenJwks[0], false);
+          eql('priv' in seenJwks[0], false);
+
+          // Missing own `priv`/`pub` on exported JWK must not fall back to Object.prototype.
+          for (const malformed of [null, {}]) {
+            jwkExport = malformed;
+            await rejects(webX25519.keygen(), /missing priv/);
+          }
+        });
+      });
+
+      await withPoison('pub', 'AAAA', async () => {
+        for (const malformed of [null, {}]) {
+          jwkExport = malformed;
+          await rejects(webX25519.getPublicKey(xSk), /missing pub/);
+        }
+      });
+
+      await withPoison('sharedKey', new ArrayBuffer(32), async () => {
+        await withPoison('ciphertext', new ArrayBuffer(web512.lengths.cipherText), async () => {
+          for (const malformed of [null, {}]) {
+            encapResult = malformed;
+            await rejects(web512.encapsulate(kemPk), /sharedKey.*ArrayBuffer/);
+          }
+
+          const leakedSecret = new Uint8Array(32).fill(0xa5);
+          encapResult = { sharedKey: leakedSecret.buffer };
+          await rejects(web512.encapsulate(kemPk), /ciphertext.*ArrayBuffer/);
+          eql(leakedSecret, new Uint8Array(32));
+        });
+      });
+    });
+
+    // Live runtime check: Object.prototype pollution must not alter ML-DSA context or X-Wing JWK.
+    if (supportedSigners[0]) {
+      const seed = new Uint8Array(webDsa44.lengths.seed).fill(7);
+      const { secretKey, publicKey } = await webDsa44.keygen(seed);
+      const cleanSig = await webDsa44.sign(msg, secretKey);
+      const poisonCtx = Uint8Array.of(9, 9, 9);
+      await withPoison('context', poisonCtx, async () => {
+        const sig = await webDsa44.sign(msg, secretKey);
+        eql(nobleDsa44.verify(sig, msg, publicKey), true);
+        eql(nobleDsa44.verify(sig, msg, publicKey, { context: poisonCtx }), false);
+        eql(await webDsa44.verify(cleanSig, msg, publicKey), true);
+      });
+    }
+    if (supported[3]) {
+      const { secretKey, publicKey } = await webX25519.keygen();
+      await withPoison('use', 'sig', async () => {
+        await withPoison('priv', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', async () => {
+          const { cipherText, sharedSecret } = await webX25519.encapsulate(publicKey);
+          eql(await webX25519.decapsulate(cipherText, secretKey), sharedSecret);
+        });
+      });
+    }
   });
 
   SIGNERS.forEach(({ name, noble, web }, i) => {

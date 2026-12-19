@@ -39,6 +39,15 @@ const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
   'byteLength'
 )?.get;
 
+const ownProp = (obj: unknown, key: string): unknown =>
+  obj !== null && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key)
+    ? (obj as Record<string, unknown>)[key]
+    : undefined;
+// Build WebCrypto algorithm and JWK dictionaries with a null prototype so Object.prototype
+// pollution (e.g. `context`, `use`, `priv`) cannot leak into WebIDL dictionary reads.
+const dict = <T extends Record<string, unknown>>(props: T): Readonly<T> =>
+  Object.freeze(Object.assign(Object.create(null), props));
+
 // Typed-array constructors also accept numbers and array-like objects, which would turn malformed
 // provider results into newly allocated all-zero buffers. Use the intrinsic getter as a cross-realm
 // ArrayBuffer brand check before constructing a view.
@@ -243,7 +252,7 @@ const rawCodec: KeyCodec = {
 function jwkCodec(webCryptoName: string): KeyCodec {
   const exportMember = async (subtle: any, key: any, member: 'priv' | 'pub', length: number) => {
     const jwk = await subtle.exportKey('jwk', key);
-    const bytes = debase64url(jwk?.[member], member);
+    const bytes = debase64url(ownProp(jwk, member), member);
     try {
       return abytes(bytes, length, member) as Uint8Array<ArrayBuffer>;
     } catch (error) {
@@ -255,13 +264,13 @@ function jwkCodec(webCryptoName: string): KeyCodec {
     importPublic: (subtle, algorithm, publicKey, usages) =>
       subtle.importKey(
         'jwk',
-        {
+        dict({
           kty: 'AKP',
           alg: webCryptoName,
           key_ops: usages,
           ext: true,
           pub: base64url(publicKey),
-        },
+        }),
         algorithm,
         true,
         usages
@@ -278,7 +287,7 @@ function createKeyOps<L extends KeyLengths>(
   codec: KeyCodec,
   usages: KeyUsages
 ) {
-  const algorithm = Object.freeze({ name: webCryptoName });
+  const algorithm = dict({ name: webCryptoName });
   const frozen = Object.freeze(lengths);
 
   // Imports a raw seed, wiping the detached copy as soon as WebCrypto has consumed it.
@@ -311,9 +320,13 @@ function createKeyOps<L extends KeyLengths>(
     }
     const subtle = _subtle();
     const keys = await subtle.generateKey(algorithm, true, usages.secret.concat(usages.public));
+    const privateKey = ownProp(keys, 'privateKey');
+    const publicKey = ownProp(keys, 'publicKey');
+    if (privateKey === undefined || publicKey === undefined)
+      throw new TypeError('WebCrypto "generateKey" expected key pair');
     const [privRes, pubRes] = await Promise.allSettled([
-      codec.exportPrivate(subtle, keys.privateKey, frozen.secretKey),
-      codec.exportPublic(subtle, keys.publicKey, frozen.publicKey),
+      codec.exportPrivate(subtle, privateKey, frozen.secretKey),
+      codec.exportPublic(subtle, publicKey, frozen.publicKey),
     ]);
     if (privRes.status === 'fulfilled' && pubRes.status === 'fulfilled')
       return { secretKey: privRes.value, publicKey: pubRes.value };
@@ -348,14 +361,14 @@ function createWebCryptoKEM(
       copyBytes(publicKey),
       KEM_USAGES.public
     );
-    const { ciphertext, sharedKey } = await subtle.encapsulateBits(algorithm, key);
+    const encapsulated = await subtle.encapsulateBits(algorithm, key);
     // Provider outputs cross a trust boundary: some runtimes expose experimental methods with
     // incomplete implementations. Materialize the secret first so every later rejection can wipe
     // it, including a malformed ciphertext result.
-    const sharedSecret = providerBytes(sharedKey, 'sharedKey');
+    const sharedSecret = providerBytes(ownProp(encapsulated, 'sharedKey'), 'sharedKey');
     try {
       const cipherText = abytes(
-        providerBytes(ciphertext, 'ciphertext'),
+        providerBytes(ownProp(encapsulated, 'ciphertext'), 'ciphertext'),
         frozen.cipherText,
         'cipherText'
       ) as Uint8Array<ArrayBuffer>;
@@ -465,7 +478,7 @@ function createWebCryptoSigner(
         ctx = copyBytes(context);
         if (ctx.length > 255) throw new RangeError('context should be 255 bytes or less');
       }
-      const params = ctx ? Object.freeze({ name: webCryptoName, context: ctx }) : algorithm;
+      const params = ctx ? dict({ name: webCryptoName, context: ctx }) : algorithm;
       return await use(message, params);
     } finally {
       cleanBytes(message);
