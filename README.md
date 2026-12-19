@@ -4,11 +4,11 @@ Auditable & minimal JS implementation of post-quantum public-key cryptography.
 
 - 🔒 Auditable
 - 🪶 Minimal: 7KB (gzipped) ML-KEM, unused code is excluded from your builds
-- 🏎 Fast: ML-KEM at 20000 encaps/sec, ML-DSA at 4500 sig/sec
-- 🔍 Reliable: ACVP and wycheproof tests ensure correctness
+- 🏎 Fast: ML-KEM at 24000 encaps/sec, ML-DSA at 5700 sig/sec
+- 🔍 Reliable: acvp, cross-lib, differential tests & fuzzing ensure correctness
 - 🦾 Includes ML-KEM, ML-DSA, SLH-DSA, Falcon & hybrid algorithms
 
-> [!IMPORTANT]
+> [!NOTE]
 > NIST published final [IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf) in Oct 2026:
 > classical public-key cryptography (RSA, DSA, ECDSA, EdDSA, ECDH) is deprecated after 2030 and disallowed after 2035.
 > Australia's ASD does the same [after 2030](https://www.cyber.gov.au/resources-business-and-government/essential-cyber-security/ism/cyber-security-guidelines/guidelines-cryptography).
@@ -341,26 +341,26 @@ Benchmarks on Apple M5 **(operations/sec, higher is better)**:
 
 | Primitive         | Keygen | Sign / Encaps | Verification | Pubkey size | Sig / CT size |
 | ----------------- | ------ | ------- | ------------ | -------- | ------------- |
-| ML-KEM-768        | 21471  | 20017   |              | 1184B    | 1088B         |
-| ML-KEM-1024       | 13787  | 13307   |              | 1568B    | 1568B         |
-| ML-DSA-65         | 5611   | 4618    | 6358         | 1952B    | 3309B         |
-| ML-DSA-87         | 3500   | 1511    | 3651         | 2592B    | 4627B         |
-| SLH-DSA-SHA2-192f | 885    | 30      | 531          | 48B      | 35664B        |
-| SLH-DSA-SHA2-256f | 333    | 14      | 475          | 64B      | 49856B        |
-| Falcon1024        | 55     | 1730    | 26329        | 1793B    | 1280B         |
+| ML-KEM-768        | 26465  | 24527   |              | 1184B    | 1088B         |
+| ML-KEM-1024       | 17056  | 15665   |              | 1568B    | 1568B         |
+| ML-DSA-65         | 6864   | 5703    | 7985         | 1952B    | 3309B         |
+| ML-DSA-87         | 4419   | 1754    | 4695         | 2592B    | 4627B         |
+| SLH-DSA-SHA2-192f | 1246   | 40      | 714          | 48B      | 35664B        |
+| SLH-DSA-SHA2-256f | 463    | 19      | 688          | 64B      | 49856B        |
+| Falcon1024        | 73     | 1752    | 28755        | 1793B    | 1280B         |
 
 SLH-DSA, **operations/sec**:
 
 |            | keygen | sign | verify |
 | ---------- | ------ | ---- | ------ |
-| sha2_192f  | 885    | 30   | 531    |
-| shake_192f | 203    | 8    | 143    |
-| sha2_192s  | 14     | 1    | 1405   |
-| shake_192s | 3.1    | 0.34 | 412    |
-| sha2_256f  | 333    | 14   | 475    |
-| shake_256f | 75     | 3.73 | 139    |
-| sha2_256s  | 20     | 1.25 | 930    |
-| shake_256s | 4.6    | 0.38 | 279    |
+| sha2_192f  | 1246   | 40   | 714    |
+| shake_192f | 300    | 11   | 211    |
+| sha2_192s  | 19     | 1.61 | 1792   |
+| shake_192s | 4.67   | 0.5  | 632    |
+| sha2_256f  | 463    | 19   | 688    |
+| shake_256f | 109    | 5.55 | 208    |
+| sha2_256s  | 29     | 1.65 | 1197   |
+| shake_256s | 7.06   | 0.57 | 401    |
 
 ## License
 

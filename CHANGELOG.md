@@ -1,5 +1,14 @@
 # Changelog for noble-post-quantum
 
+## 0.8.1 (unreleased)
+
+Faster Keccak and SHA-256 kernels (new `_hashes.ts`), used by ML-KEM, ML-DSA, SLH-DSA and Falcon:
+
+- slh-dsa: 13-40% faster across all variants, e.g. sha2-192f sign +18% (29 → 25 ms), shake-192f sign +31% (119 → 91 ms)
+- ml-dsa65: keygen +13% (164 → 146 µs), sign +16% (204 → 175 µs), verify +14% (143 → 125 µs)
+- ml-kem768: keygen +16% (44 → 38 µs), encapsulate +8% (44 → 41 µs)
+- Upgraded noble dependencies to 2.5.1
+
 ## 0.8.0 (2026-12-08)
 
 1. Massive speed-up of ML-KEM, ML-DSA and SLH-DSA: up to 15x!
