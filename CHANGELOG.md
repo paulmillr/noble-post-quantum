@@ -2,19 +2,13 @@
 
 ## 0.8.1 (unreleased)
 
-Faster Keccak and SHA-256 kernels (new `_hashes.ts`), used by ML-KEM, ML-DSA, SLH-DSA and Falcon:
-
-- slh-dsa: 13-40% faster across all variants, e.g. sha2-192f sign +18% (29 → 25 ms), shake-192f sign +31% (119 → 91 ms)
-- ml-dsa65: keygen +13% (164 → 146 µs), sign +16% (204 → 175 µs), verify +14% (143 → 125 µs)
-- ml-kem768: keygen +16% (44 → 38 µs), encapsulate +8% (44 → 41 µs)
-
-Smaller individual and combined bundles (-15% min / -12% gzip overall):
-
-- falcon: -40% min (82.3 → 49.1 KB), -31% gzip (27.6 → 19.0 KB) by deriving `COMPLEX_ROOTS` via 128-bit BigInt recurrence instead of a 32 KB hex table, deduplicating SHAKE, and scoping per-variant tables
-- ml-dsa: -8-10% min, -5-8% gzip per variant via per-variant tree-shaking (`ml_dsa65`: 29.5 → 26.5 KB min, 10.6 → 9.8 KB gzip)
-- ml-kem, slh-dsa: -2.4-2.7% smaller bundles by deduplicating cleanup and removing unreachable fallbacks
-- Lazy initialization of Falcon's `COMPLEX_ROOTS` and `NTRU_NTT` tables for faster module import
-- Hardening: branchless per-polynomial norm checks in ML-DSA signing, `try/finally` sponge cleanup in Falcon, and WOTS address/sponge cleanup edge-case fixes
+- Speed-up algorithms:
+    - falcon: 17x keygen, 4.4x sign, 14x verify (1024-bit figures)
+    - slh-dsa: +13-40%
+    - ml-dsa: +15%
+    - ml-kem: +16% keygen, +8% encapsulate
+- Reduce bundle size (gzip): -31% falcon, -8% ml-dsa, -2.5% ml-kem and slh-dsa
+- Hardening
 - Upgraded noble dependencies to 2.5.1
 
 ## 0.8.0 (2026-12-08)
