@@ -101,6 +101,14 @@ export function writeBIState(dst: Uint8Array, dstOff: number, s: Int32Array, nLa
   if (nLanes === 4) writeBILane(dst, dstOff + 24, s[6], s[7]);
 }
 
+/** Write the first `lanes` lanes of a BI+LC Keccak state `s` to `dst[dstOff..]` in LE byte order. */
+export function unpackBILanes(dst: Uint8Array, dstOff: number, s: Int32Array, lanes: number): void {
+  for (let lane = 0; lane < lanes; lane++) {
+    const m = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
+    writeBILane(dst, dstOff + (lane << 3), s[lane << 1] ^ m, s[(lane << 1) + 1] ^ m);
+  }
+}
+
 /**
  * Absorb 1..3 byte slices into a fresh BI+LC Keccak sponge, apply domain separator `ds` and final
  * pad bit `0x80` at byte `rate - 1`, and permute once. Caller owns and wipes `s`, `t`, and `buf`.

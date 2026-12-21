@@ -28,7 +28,7 @@ import * as reference from './misc/reference-mldsa.ts';
 
 const SLOW = ['1', 'true'].includes(process.env.SLOW_TESTS);
 
-const { nttForward, nttInverse, mulNTTInto, polyCenter, power2RoundInto, getRounding } = __tests;
+const { nttForward, nttInverse, mulNTTInto, centerQ, power2RoundInto, getRounding } = __tests;
 
 const N = 256;
 const Q = 8380417;
@@ -262,14 +262,12 @@ type DSAName = keyof typeof DSAS;
 
 describe('ML-DSA', () => {
   describe('lazy-arithmetic seams', () => {
-    it('polyCenter: mod± q over the lazy range', () => {
-      const p = new Int32Array(N);
+    it('centerQ: mod± q over the lazy range', () => {
       sweepLazy([-Q, -Q_HALF, 0, Q_HALF, Q], (vals, n) => {
-        p.set(vals);
-        polyCenter(p);
         for (let c = 0; c < n; c++) {
+          const got = centerQ(vals[c]);
           const want = centered(mod(vals[c]));
-          if (p[c] !== want) mismatch('polyCenter', { t: vals[c] }, { out: p[c] }, { out: want });
+          if (got !== want) mismatch('centerQ', { t: vals[c] }, { out: got }, { out: want });
         }
       });
     });

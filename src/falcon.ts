@@ -14,15 +14,7 @@ import {
   type TypedArray,
   u32,
 } from '@noble/hashes/utils.js';
-import {
-  initLCState,
-  KECCAK_LC_MASK,
-  keccakAbsorbBI,
-  keccakP1600BI,
-  keccakSqueezeBytesBI,
-  writeBILane,
-  xorBytesBI,
-} from './_hashes.ts';
+import { keccakAbsorbBI, keccakP1600BI, keccakSqueezeBytesBI, unpackBILanes } from './_hashes.ts';
 import {
   baswap64If,
   type BytesCoderLen,
@@ -117,66 +109,37 @@ however only non-detached (sm) is included in KAT, so we implement them
 
 type TypedCons<T extends TypedArray> = (n: number) => T;
 
-function squeezeRate136BI(dst: Uint8Array, s: Int32Array): void {
-  for (let lane = 0; lane < 17; lane++) {
-    const m = (KECCAK_LC_MASK >>> lane) & 1 ? -1 : 0;
-    writeBILane(dst, lane << 3, s[lane << 1] ^ m, s[(lane << 1) + 1] ^ m);
+function shake256OneShot(
+  outLen: number,
+  in1: Uint8Array,
+  in2: Uint8Array | null = null,
+  in3: Uint8Array | null = null
+): Uint8Array<ArrayBuffer> {
+  const s = new Int32Array(50);
+  const t = new Int32Array(50);
+  const buf = new Uint8Array(136);
+  const out = new Uint8Array(outLen);
+  try {
+    keccakAbsorbBI(s, t, buf, 136, 0x1f, in1, in2, in3);
+    keccakSqueezeBytesBI(s, t, 17, out);
+    return out;
+  } finally {
+    cleanBytes(s, t, buf);
   }
 }
 
-// Streaming SHAKE256 backed by the bit-interleaved lane-complemented Keccak-p[1600] kernel
-// in _hashes.ts. Caller owns the instance and wipes it via destroy().
+// Single-seed streaming SHAKE256 backed by the bit-interleaved lane-complemented Keccak-p[1600]
+// kernel in _hashes.ts. Caller owns the instance and wipes it via destroy().
 class Shake256BI {
   private s = new Int32Array(50);
   private t = new Int32Array(50);
   private buf = new Uint8Array(136);
   private pos = 0;
-  private finished = false;
-  constructor() {
-    initLCState(this.s);
-  }
-  update(src: Uint8Array): this {
-    const { s, t, buf } = this;
-    let off = 0;
-    const len = src.length;
-    if (this.pos > 0) {
-      const need = 136 - this.pos;
-      if (len < need) {
-        buf.set(src, this.pos);
-        this.pos += len;
-        return this;
-      }
-      buf.set(src.subarray(0, need), this.pos);
-      xorBytesBI(s, 0, buf, 0, 17);
-      keccakP1600BI(s, t);
-      off = need;
-      this.pos = 0;
-    }
-    while (off + 136 <= len) {
-      xorBytesBI(s, 0, src, off, 17);
-      keccakP1600BI(s, t);
-      off += 136;
-    }
-    if (off < len) {
-      buf.set(src.subarray(off), 0);
-      this.pos = len - off;
-    }
-    return this;
-  }
-  private finish(): void {
-    const { s, t, buf, pos } = this;
-    const tailLanes = (pos + 8) >>> 3;
-    buf.fill(0, pos, tailLanes << 3);
-    buf[pos] = pos === 135 ? 0x9f : 0x1f;
-    xorBytesBI(s, 0, buf, 0, tailLanes);
-    if (pos < 135) s[33] ^= 0x80000000 | 0;
-    keccakP1600BI(s, t);
-    squeezeRate136BI(buf, s);
-    this.pos = 0;
-    this.finished = true;
+  constructor(seed: Uint8Array) {
+    keccakAbsorbBI(this.s, this.t, this.buf, 136, 0x1f, seed);
+    unpackBILanes(this.buf, 0, this.s, 17);
   }
   xofInto(dst: Uint8Array): Uint8Array {
-    if (!this.finished) this.finish();
     const { s, t, buf } = this;
     const len = dst.length;
     if (this.pos + len <= 136) {
@@ -188,7 +151,7 @@ class Shake256BI {
     while (off < len) {
       if (this.pos === 136) {
         keccakP1600BI(s, t);
-        squeezeRate136BI(buf, s);
+        unpackBILanes(buf, 0, s, 17);
         this.pos = 0;
       }
       const take = Math.min(len - off, 136 - this.pos);
@@ -198,13 +161,8 @@ class Shake256BI {
     }
     return dst;
   }
-  xof(len: number): Uint8Array<ArrayBuffer> {
-    return this.xofInto(new Uint8Array(len)) as Uint8Array<ArrayBuffer>;
-  }
   destroy(): void {
-    this.s.fill(0);
-    this.t.fill(0);
-    this.buf.fill(0);
+    cleanBytes(this.s, this.t, this.buf);
     this.pos = 0;
   }
 }
@@ -378,16 +336,6 @@ function compDecode(data: Uint8Array, n: number, padded: boolean): Int16Array<Ar
 // Alias a Float64Array as bytes for the root-table hash pin; not a portable serialization.
 const u8f = (arr: Float64Array): Uint8Array<ArrayBuffer> =>
   new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength) as Uint8Array<ArrayBuffer>;
-
-// Alias bytes as Float64Array lanes. Falcon's exact binary64 tables are stored as little-endian
-// payload bytes, so BE runtimes must decode lane-by-lane instead of aliasing host-endian floats.
-// Copy/truncate to whole 8-byte lanes first
-// so BE byte swaps cannot mutate caller-owned bytes
-// or read a partial float.
-const f64a = (arr: Uint8Array): Float64Array<ArrayBuffer> =>
-  new Float64Array(
-    baswap64If(Uint8Array.from(arr.subarray(0, Math.floor(arr.byteLength / 8) * 8))).buffer
-  );
 
 // Exact big-endian binary64 hex helper for constants. Only decode() is currently used; malformed
 // inputs fail through lower-level hex / DataView checks instead of an explicit wrapper guard.
@@ -566,422 +514,87 @@ const GAUSS0 = new Uint32Array([
   38047, 9111839, 0, 870, 6138264, 0, 14, 12545723, 0, 0, 3104126, 0, 0, 28824, 0, 0, 198, 0, 0, 1,
 ]);
 
-// Inclusive floor(beta^2) signature-acceptance bounds indexed by logn; the Falcon PDF publishes
-// only Falcon-512 and Falcon-1024 directly, while the smaller rows are mirrored from the round-3
-// NIST submission package.
-const L2BOUND = [
-  0, // unused
-  101498,
-  208714,
-  428865,
-  892039,
-  1852696,
-  3842630,
-  7959734,
-  16468416,
-  34034726,
-  70265242,
-];
-
-// 32kb in hex.
-// Could be 4x smaller by using 2 bytes per root. However, that would mean using sin/cos.
-// Different JS engines give different sin / cos result, which means the result would be unreliable.
-// See "COMPLEX ROOT GENERATION FOR FALCON" in tests.
-// Those exact roots are taken from the round-3 Falcon submission, preserving its original
-// bit-reversed order here and remapping it only later for FFTCore.
-const COMPLEX_ROOTS = /** @__PURE__ */ (() => {
-  const roots = f64a(
-    hexToBytes(
-      '000000000000000000000000000000000000000000000080000000000000f03fcd3b7f669ea0e63fcd3b7f66' +
-        '9ea0e63fcd3b7f669ea0e6bfcd3b7f669ea0e63f468d32cf6b90ed3f63a9aea6e27dd83f63a9aea6e27dd8bf' +
-        '468d32cf6b90ed3f63a9aea6e27dd83f468d32cf6b90ed3f468d32cf6b90edbf63a9aea6e27dd83fb05cf7cf' +
-        '9762ef3f0ba6693cb8f8c83f0ba6693cb8f8c8bfb05cf7cf9762ef3fc868ae393bc7e13fa3a10e29669bea3f' +
-        'a3a10e29669beabfc868ae393bc7e13fa3a10e29669bea3fc868ae393bc7e13fc868ae393bc7e1bfa3a10e29' +
-        '669bea3f0ba6693cb8f8c83fb05cf7cf9762ef3fb05cf7cf9762efbf0ba6693cb8f8c83f2625d1a38dd8ef3f' +
-        '2cb429bca617b93f2cb429bca617b9bf2625d1a38dd8ef3fd61d0925f34ce43f4117156b80bce83f4117156b' +
-        '80bce8bfd61d0925f34ce43fb1bd80f1b238ec3f3bf606385d2bde3f3bf606385d2bdebfb1bd80f1b238ec3f' +
-        '069fd52e0694d23fda2dc656419fee3fda2dc656419feebf069fd52e0694d23fda2dc656419fee3f069fd52e' +
-        '0694d23f069fd52e0694d2bfda2dc656419fee3f3bf606385d2bde3fb1bd80f1b238ec3fb1bd80f1b238ecbf' +
-        '3bf606385d2bde3f4117156b80bce83fd61d0925f34ce43fd61d0925f34ce4bf4117156b80bce83f2cb429bc' +
-        'a617b93f2625d1a38dd8ef3f2625d1a38dd8efbf2cb429bca617b93f7e6d79e321f6ef3f14d80df1651fa93f' +
-        '14d80df1651fa9bf7e6d79e321f6ef3fa0ec8c34697de53fafaf6a22dfb5e73fafaf6a22dfb5e7bfa0ec8c34' +
-        '697de53f73c73cf47aedec3fc05ce109105ddb3fc05ce109105ddbbf73c73cf47aedec3fdd1fab759a8fd53f' +
-        'e586f6042121ee3fe586f6042121eebfdd1fab759a8fd53fd73092fb7e0aef3f1b5f217bf919cf3f1b5f217b' +
-        'f919cfbfd73092fb7e0aef3feeff22998773e03f3e6e19458372eb3f3e6e19458372ebbfeeff22998773e03f' +
-        '4187f347e0b3e93f3570e1fcf70fe33f3570e1fcf70fe3bf4187f347e0b3e93f3a618e6e10c8c23f17a5087f' +
-        '55a7ef3f17a5087f55a7efbf3a618e6e10c8c23f17a5087f55a7ef3f3a618e6e10c8c23f3a618e6e10c8c2bf' +
-        '17a5087f55a7ef3f3570e1fcf70fe33f4187f347e0b3e93f4187f347e0b3e9bf3570e1fcf70fe33f3e6e1945' +
-        '8372eb3feeff22998773e03feeff22998773e0bf3e6e19458372eb3f1b5f217bf919cf3fd73092fb7e0aef3f' +
-        'd73092fb7e0aefbf1b5f217bf919cf3fe586f6042121ee3fdd1fab759a8fd53fdd1fab759a8fd5bfe586f604' +
-        '2121ee3fc05ce109105ddb3f73c73cf47aedec3f73c73cf47aedecbfc05ce109105ddb3fafaf6a22dfb5e73f' +
-        'a0ec8c34697de53fa0ec8c34697de5bfafaf6a22dfb5e73f14d80df1651fa93f7e6d79e321f6ef3f7e6d79e3' +
-        '21f6efbf14d80df1651fa93f0dcd846088fdef3f7e66a3f75521993f7e66a3f7552199bf0dcd846088fdef3f' +
-        'df2c1d55b710e63f96ffef37082de73f96ffef37082de7bfdf2c1d55b710e63f3ac94dd13441ed3f8aeda843' +
-        '79efd93f8aeda84379efd9bf3ac94dd13441ed3f9f45fa308508d73f3cc2ccb613dbed3f3cc2ccb613dbedbf' +
-        '9f45fa308508d73f89e564acf338ef3f634f7e6a820bcc3f634f7e6a820bccbf89e564acf338ef3f234b1b54' +
-        'b31ee13f000215580a09eb3f000215580a09ebbf234b1b54b31ee13f822746a0a729ea3fdf12dd4c056de23f' +
-        'df12dd4c056de2bf822746a0a729ea3fc63f8b4414e2c53fa94b71fa6487ef3fa94b71fa6487efbfc63f8b44' +
-        '14e2c53fd39fe17064c2ef3f0e73a9564e56bf3f0e73a9564e56bfbfd39fe17064c2ef3fb9502029faafe33f' +
-        'fb639249223ae93ffb639249223ae9bfb9502029faafe33f2a956facc0d7eb3fba9af8dba48bdf3fba9af8db' +
-        'a48bdfbf2a956facc0d7eb3f77f6b162d211d13f634968e740d7ee3f634968e740d7eebf77f6b162d211d13f' +
-        '12e148ec8862ee3f016617945c13d43f016617945c13d4bf12e148ec8862ee3f5ec431996ec6dc3ff5113421' +
-        '4b95ec3ff51134214b95ecbf5ec431996ec6dc3f6e97ff0b0e3be83fe9e5e3bbcae6e43fe9e5e3bbcae6e4bf' +
-        '6e97ff0b0e3be83ff619ce9220d5b23f3a8801adcde9ef3f3a8801adcde9efbff619ce9220d5b23f3a8801ad' +
-        'cde9ef3ff619ce9220d5b23ff619ce9220d5b2bf3a8801adcde9ef3fe9e5e3bbcae6e43f6e97ff0b0e3be83f' +
-        '6e97ff0b0e3be8bfe9e5e3bbcae6e43ff51134214b95ec3f5ec431996ec6dc3f5ec431996ec6dcbff5113421' +
-        '4b95ec3f016617945c13d43f12e148ec8862ee3f12e148ec8862eebf016617945c13d43f634968e740d7ee3f' +
-        '77f6b162d211d13f77f6b162d211d1bf634968e740d7ee3fba9af8dba48bdf3f2a956facc0d7eb3f2a956fac' +
-        'c0d7ebbfba9af8dba48bdf3ffb639249223ae93fb9502029faafe33fb9502029faafe3bffb639249223ae93f' +
-        '0e73a9564e56bf3fd39fe17064c2ef3fd39fe17064c2efbf0e73a9564e56bf3fa94b71fa6487ef3fc63f8b44' +
-        '14e2c53fc63f8b4414e2c5bfa94b71fa6487ef3fdf12dd4c056de23f822746a0a729ea3f822746a0a729eabf' +
-        'df12dd4c056de23f000215580a09eb3f234b1b54b31ee13f234b1b54b31ee1bf000215580a09eb3f634f7e6a' +
-        '820bcc3f89e564acf338ef3f89e564acf338efbf634f7e6a820bcc3f3cc2ccb613dbed3f9f45fa308508d73f' +
-        '9f45fa308508d7bf3cc2ccb613dbed3f8aeda84379efd93f3ac94dd13441ed3f3ac94dd13441edbf8aeda843' +
-        '79efd93f96ffef37082de73fdf2c1d55b710e63fdf2c1d55b710e6bf96ffef37082de73f7e66a3f75521993f' +
-        '0dcd846088fdef3f0dcd846088fdefbf7e66a3f75521993fdb929b1662ffef3f84c7defcd121893f84c7defc' +
-        'd12189bfdb929b1662ffef3f3d78f0251959e63fafa8ea5444e7e63fafa8ea5444e7e6bf3d78f0251959e63f' +
-        '8be6c9736169ed3fd793bc632a37d93fd793bc632a37d9bf8be6c9736169ed3fe7cc1d31a9c3d73f9ba03862' +
-        '52b6ed3f9ba0386252b6edbfe7cc1d31a9c3d73f2d2f0b3b604eef3f5104b025a082ca3f5104b025a082cabf' +
-        '2d2f0b3b604eef3f49dbde634d73e13f11d5219ebcd2ea3f11d5219ebcd2eabf49dbde634d73e13fe2fa021b' +
-        '0963ea3f59eb3399791ae23f59eb3399791ae2bfe2fa021b0963ea3f31bf50ded96dc73f7720a1a39975ef3f' +
-        '7720a1a39975efbf31bf50ded96dc73f7ba66dfd15ceef3fd5c29ec78537bc3fd5c29ec78537bcbf7ba66dfd' +
-        '15ceef3fd4564553d9fee33f0d94efa3ccfbe83f0d94efa3ccfbe8bfd4564553d9fee33f49557226c408ec3f' +
-        'd678ef5219dcde3fd678ef5219dcdebf49557226c408ec3f3edb4c3f44d3d13f740bdfc8d8bbee3f740bdfc8' +
-        'd8bbeebf3edb4c3f44d3d13f0dd14cab7b81ee3f5281e1c21054d33f5281e1c21054d3bf0dd14cab7b81ee3f' +
-        '89e3865b7779dd3f9b7388348b67ec3f9b7388348b67ecbf89e3865b7779dd3fbf2eba0f407ce83f39099b9b' +
-        '449ae43f39099b9b449ae4bfbf2eba0f407ce83f19a49a0ad0f6b53f095bbdfccae1ef3f095bbdfccae1efbf' +
-        '19a49a0ad0f6b53fad718e6595f0ef3fe020f8796e65af3fe020f8796e65afbfad718e6595f0ef3f9655a392' +
-        '8232e53f711757e3ecf8e73f711757e3ecf8e7bf9655a3928232e53f5cfcfcf3f0c1ec3fe71e01d84912dc3f' +
-        'e71e01d84912dcbf5cfcfcf3f0c1ec3f6ae77842e2d1d43f7ec12b4b6a42ee3f7ec12b4b6a42eebf6ae77842' +
-        'e2d1d43fc273e4a378f1ee3faefd370eb84fd03faefd370eb84fd0bfc273e4a378f1ee3fb73e4c87fc1ce03f' +
-        'd2903567aaa5eb3fd2903567aaa5ebbfb73e4c87fc1ce03f42d7c7f47e77e93ff35906b15860e33ff35906b1' +
-        '5860e3bf42d7c7f47e77e93f77f5dacef039c13f41d7957179b5ef3f41d7957179b5efbf77f5dacef039c13f' +
-        '9b09c924f997ef3f5a3e29b17655c43f5a3e29b17655c4bf9b09c924f997ef3feaf3fa25dbbee23f94af29ef' +
-        '43efe93f94af29ef43efe9bfeaf3fa25dbbee23f1257f53e4d3eeb3f8f895d4d70c9e03f8f895d4d70c9e0bf' +
-        '1257f53e4d3eeb3f114345e54f93cd3fda3a76f75222ef3fda3a76f75222efbf114345e54f93cd3f2bbe2d62' +
-        'aefeed3fc6273fdd7d4cd63fc6273fdd7d4cd6bf2bbe2d62aefeed3fca3f6d2bc8a6da3fdc353e74e717ed3f' +
-        'dc353e74e717edbfca3f6d2bc8a6da3f6172035fe771e73f8c0165be7bc7e53f8c0165be7bc7e5bf6172035f' +
-        'e771e73fcd55947565d8a23f5df7feef72faef3f5df7feef72faefbfcd55947565d8a23f5df7feef72faef3f' +
-        'cd55947565d8a23fcd55947565d8a2bf5df7feef72faef3f8c0165be7bc7e53f6172035fe771e73f6172035f' +
-        'e771e7bf8c0165be7bc7e53fdc353e74e717ed3fca3f6d2bc8a6da3fca3f6d2bc8a6dabfdc353e74e717ed3f' +
-        'c6273fdd7d4cd63f2bbe2d62aefeed3f2bbe2d62aefeedbfc6273fdd7d4cd63fda3a76f75222ef3f114345e5' +
-        '4f93cd3f114345e54f93cdbfda3a76f75222ef3f8f895d4d70c9e03f1257f53e4d3eeb3f1257f53e4d3eebbf' +
-        '8f895d4d70c9e03f94af29ef43efe93feaf3fa25dbbee23feaf3fa25dbbee2bf94af29ef43efe93f5a3e29b1' +
-        '7655c43f9b09c924f997ef3f9b09c924f997efbf5a3e29b17655c43f41d7957179b5ef3f77f5dacef039c13f' +
-        '77f5dacef039c1bf41d7957179b5ef3ff35906b15860e33f42d7c7f47e77e93f42d7c7f47e77e9bff35906b1' +
-        '5860e33fd2903567aaa5eb3fb73e4c87fc1ce03fb73e4c87fc1ce0bfd2903567aaa5eb3faefd370eb84fd03f' +
-        'c273e4a378f1ee3fc273e4a378f1eebfaefd370eb84fd03f7ec12b4b6a42ee3f6ae77842e2d1d43f6ae77842' +
-        'e2d1d4bf7ec12b4b6a42ee3fe71e01d84912dc3f5cfcfcf3f0c1ec3f5cfcfcf3f0c1ecbfe71e01d84912dc3f' +
-        '711757e3ecf8e73f9655a3928232e53f9655a3928232e5bf711757e3ecf8e73fe020f8796e65af3fad718e65' +
-        '95f0ef3fad718e6595f0efbfe020f8796e65af3f095bbdfccae1ef3f19a49a0ad0f6b53f19a49a0ad0f6b5bf' +
-        '095bbdfccae1ef3f39099b9b449ae43fbf2eba0f407ce83fbf2eba0f407ce8bf39099b9b449ae43f9b738834' +
-        '8b67ec3f89e3865b7779dd3f89e3865b7779ddbf9b7388348b67ec3f5281e1c21054d33f0dd14cab7b81ee3f' +
-        '0dd14cab7b81eebf5281e1c21054d33f740bdfc8d8bbee3f3edb4c3f44d3d13f3edb4c3f44d3d1bf740bdfc8' +
-        'd8bbee3fd678ef5219dcde3f49557226c408ec3f49557226c408ecbfd678ef5219dcde3f0d94efa3ccfbe83f' +
-        'd4564553d9fee33fd4564553d9fee3bf0d94efa3ccfbe83fd5c29ec78537bc3f7ba66dfd15ceef3f7ba66dfd' +
-        '15ceefbfd5c29ec78537bc3f7720a1a39975ef3f31bf50ded96dc73f31bf50ded96dc7bf7720a1a39975ef3f' +
-        '59eb3399791ae23fe2fa021b0963ea3fe2fa021b0963eabf59eb3399791ae23f11d5219ebcd2ea3f49dbde63' +
-        '4d73e13f49dbde634d73e1bf11d5219ebcd2ea3f5104b025a082ca3f2d2f0b3b604eef3f2d2f0b3b604eefbf' +
-        '5104b025a082ca3f9ba0386252b6ed3fe7cc1d31a9c3d73fe7cc1d31a9c3d7bf9ba0386252b6ed3fd793bc63' +
-        '2a37d93f8be6c9736169ed3f8be6c9736169edbfd793bc632a37d93fafa8ea5444e7e63f3d78f0251959e63f' +
-        '3d78f0251959e6bfafa8ea5444e7e63f84c7defcd121893fdb929b1662ffef3fdb929b1662ffefbf84c7defc' +
-        'd121893f928a8e85d8ffef3f710067fef021793f710067fef02179bf928a8e85d8ffef3f10af9184f77ce63f' +
-        '7582c1730dc4e63f7582c1730dc4e6bf10af9184f77ce63ff9ecb8020b7ded3fb0a4c82ea5dad83fb0a4c82e' +
-        'a5dad8bff9ecb8020b7ded3fc4aa4eb0e320d83f888966a983a3ed3f888966a983a3edbfc4aa4eb0e320d83f' +
-        '849e78b1a258ef3f6643dcf2cbbdc93f6643dcf2cbbdc9bf849e78b1a258ef3fb8b9f2095a9de13fd4c01659' +
-        '32b7ea3fd4c0165932b7eabfb8b9f2095a9de13f9de69f52587fea3f1b86bc8bf0f0e13f1b86bc8bf0f0e1bf' +
-        '9de69f52587fea3fc6649ce86633c83fb7bbf57d3f6cef3fb7bbf57d3f6cefbfc6649ce86633c83f840b2214' +
-        '79d3ef3f035c4924b7a7ba3f035c4924b7a7babf840b221479d3ef3fb16b8e17ff25e43fcc98163345dce83f' +
-        'cc98163345dce8bfb16b8e17ff25e43fb071a93fde20ec3f1451f8eae083de3f1451f8eae083debfb071a93f' +
-        'de20ec3f71bbc3abbb33d23f8ea8e7e8b2adee3f8ea8e7e8b2adeebf71bbc3abbb33d23ff2f71d368490ee3f' +
-        '8703ecda22f4d23f8703ecda22f4d2bff2f71d368490ee3f58cc81148fd2dd3f07692b014250ec3f07692b01' +
-        '4250ecbf58cc81148fd2dd3faad44d9a7e9ce83f4773981bb573e43f4773981bb573e4bfaad44d9a7e9ce83f' +
-        '215b5d6a5887b73f56f4f19f53ddef3f56f4f19f53ddefbf215b5d6a5887b73f5c578d0f83f3ef3fe3d7c012' +
-        '8d42ac3fe3d7c0128d42acbf5c578d0f83f3ef3f375197381058e53fb23dc36c83d7e73fb23dc36c83d7e7bf' +
-        '375197381058e53ff6328b89d9d7ec3f01bd0423cfb7db3f01bd0423cfb7dbbff6328b89d9d7ec3f243caf80' +
-        'd830d53f25ce70e8ea31ee3f25ce70e8ea31eebf243caf80d830d53fec950b0c22feee3ff9eddf1adcdccf3f' +
-        'f9eddf1adcdccfbfec950b0c22feee3f1a22ae265648e03fe90475d2388ceb3fe90475d2388cebbf1a22ae26' +
-        '5648e03f220dd82ecf95e93f578e0c0d4038e33f578e0c0d4038e3bf220dd82ecf95e93fcf7becd41601c23f' +
-        'bbcf468e8eaeef3fbbcf468e8eaeefbfcf7becd41601c23fc8b2ad55ce9fef3f148dcdb0db8ec33f148dcdb0' +
-        'db8ec3bfc8b2ad55ce9fef3f17eae8e380e7e23fd580eaf5b1d1e93fd580eaf5b1d1e9bf17eae8e380e7e23f' +
-        '051492fe8958eb3fe1c51774909ee03fe1c51774909ee0bf051492fe8958eb3f1b1a101eca56ce3f5d20f753' +
-        '8f16ef3f5d20f7538f16efbf1b1a101eca56ce3fac8029ca0c10ee3f93a69e3727eed53f93a69e3727eed5bf' +
-        'ac8029ca0c10ee3f09407f6c0d02db3f92bdb2fed402ed3f92bdb2fed402edbf09407f6c0d02db3fe5554f57' +
-        '0094e73f50725d2a8da2e53f50725d2a8da2e5bfe5554f570094e73f43cd90d200fca53fdf81dbda71f8ef3f' +
-        'df81dbda71f8efbf43cd90d200fca53ff8d3f11d25fcef3f01cfd13137699f3f01cfd13137699fbff8d3f11d' +
-        '25fcef3f7470839534ece53f8dd2a88d944fe73f8dd2a88d944fe7bf7470839534ece53f9fefe020b22ced3f' +
-        'e5a1de27414bda3fe5a1de27414bdabf9fefe020b22ced3f177ec77d9daad63fda47def705eded3fda47def7' +
-        '05ededbf177ec77d9daad63f9d9a08c9c92def3f86b212b38ccfcc3f86b212b38ccfccbf9d9a08c9c92def3f' +
-        '7e8e2abb26f4e03fb4130047cd23eb3fb4130047cd23ebbf7e8e2abb26f4e03f37f9baea950cea3fa89c6227' +
-        '0796e23fa89c62270796e2bf37f9baea950cea3ff2c59785df1bc53fdb41aeffd58fef3fdb41aeffd58fefbf' +
-        'f2c59785df1bc53f8641e41716bcef3f1d83ba47a072c03f1d83ba47a072c0bf8641e41716bcef3f22ebdf85' +
-        '4188e33fd76d8ee4ef58e93fd76d8ee4ef58e9bf22ebdf854188e33fea8093c4d7beeb3f1012e74bf6e2df3f' +
-        '1012e74bf6e2dfbfea8093c4d7beeb3f90dbdbcfd9b0d03fbc9d5ae282e4ee3fbc9d5ae282e4eebf90dbdbcf' +
-        'd9b0d03ffc9f72049f52ee3f541057a5b872d43f541057a5b872d4bffc9f72049f52ee3f0b0097497f6cdc3f' +
-        '00b9a069c1abec3f00b9a069c1abecbf0b0097497f6cdc3fcc7ab5331b1ae83f9ba0599fc00ce53f9ba0599f' +
-        'c00ce5bfcc7ab5331b1ae83fb309d7340144b13fc473b6ec58edef3fc473b6ec58edefbfb309d7340144b13f' +
-        '40392eaff3e5ef3f962027791166b43f962027791166b4bf40392eaff3e5ef3f0400ec45a1c0e43fcc58e91a' +
-        'c55be83fcc58e91ac55be8bf0400ec45a1c0e43ff33c23528e7eec3f5bdbe9e81620dd3f5bdbe9e81620ddbf' +
-        'f33c23528e7eec3fb71404faceb3d33f44976adb2772ee3f44976adb2772eebfb71404faceb3d33f84bfc3d3' +
-        'b2c9ee3f775176d7a072d13f775176d7a072d1bf84bfc3d3b2c9ee3f67d03f960534df3fdd7753e164f0eb3f' +
-        'dd7753e164f0ebbf67d03f960534df3fa29dd46f161be93f4483c53882d7e33f4483c53882d7e3bfa29dd46f' +
-        '161be93fc99faecb0ec7bd3f21b7fe6c64c8ef3f21b7fe6c64c8efbfc99faecb0ec7bd3f6e3de629a67eef3f' +
-        'b24af60413a8c63fb24af60413a8c6bf6e3de629a67eef3f1fac98fbd543e23fc89a11c87846ea3fc89a11c8' +
-        '7846eabf1fac98fbd543e23f74143cb404eeea3feb6c33af1549e13feb6c33af1549e1bf74143cb404eeea3f' +
-        '22673def3247cb3fdd92ff85d043ef3fdd92ff85d043efbf22673def3247cb3f600241cbd7c8ed3ff618240f' +
-        '3466d73ff618240f3466d7bf600241cbd7c8ed3fffbd41617193d93fb13ee9526f55ed3fb13ee9526f55edbf' +
-        'ffbd41617193d93f7a6d17b3420ae73fe91b1ca30335e63fe91b1ca30335e6bf7a6d17b3420ae73ffd0ee3bb' +
-        '36d9923fa1514bb49cfeef3fa1514bb49cfeefbffd0ee3bb36d9923fa1514bb49cfeef3ffd0ee3bb36d9923f' +
-        'fd0ee3bb36d992bfa1514bb49cfeef3fe91b1ca30335e63f7a6d17b3420ae73f7a6d17b3420ae7bfe91b1ca3' +
-        '0335e63fb13ee9526f55ed3fffbd41617193d93fffbd41617193d9bfb13ee9526f55ed3ff618240f3466d73f' +
-        '600241cbd7c8ed3f600241cbd7c8edbff618240f3466d73fdd92ff85d043ef3f22673def3247cb3f22673def' +
-        '3247cbbfdd92ff85d043ef3feb6c33af1549e13f74143cb404eeea3f74143cb404eeeabfeb6c33af1549e13f' +
-        'c89a11c87846ea3f1fac98fbd543e23f1fac98fbd543e2bfc89a11c87846ea3fb24af60413a8c63f6e3de629' +
-        'a67eef3f6e3de629a67eefbfb24af60413a8c63f21b7fe6c64c8ef3fc99faecb0ec7bd3fc99faecb0ec7bdbf' +
-        '21b7fe6c64c8ef3f4483c53882d7e33fa29dd46f161be93fa29dd46f161be9bf4483c53882d7e33fdd7753e1' +
-        '64f0eb3f67d03f960534df3f67d03f960534dfbfdd7753e164f0eb3f775176d7a072d13f84bfc3d3b2c9ee3f' +
-        '84bfc3d3b2c9eebf775176d7a072d13f44976adb2772ee3fb71404faceb3d33fb71404faceb3d3bf44976adb' +
-        '2772ee3f5bdbe9e81620dd3ff33c23528e7eec3ff33c23528e7eecbf5bdbe9e81620dd3fcc58e91ac55be83f' +
-        '0400ec45a1c0e43f0400ec45a1c0e4bfcc58e91ac55be83f962027791166b43f40392eaff3e5ef3f40392eaf' +
-        'f3e5efbf962027791166b43fc473b6ec58edef3fb309d7340144b13fb309d7340144b1bfc473b6ec58edef3f' +
-        '9ba0599fc00ce53fcc7ab5331b1ae83fcc7ab5331b1ae8bf9ba0599fc00ce53f00b9a069c1abec3f0b009749' +
-        '7f6cdc3f0b0097497f6cdcbf00b9a069c1abec3f541057a5b872d43ffc9f72049f52ee3ffc9f72049f52eebf' +
-        '541057a5b872d43fbc9d5ae282e4ee3f90dbdbcfd9b0d03f90dbdbcfd9b0d0bfbc9d5ae282e4ee3f1012e74b' +
-        'f6e2df3fea8093c4d7beeb3fea8093c4d7beebbf1012e74bf6e2df3fd76d8ee4ef58e93f22ebdf854188e33f' +
-        '22ebdf854188e3bfd76d8ee4ef58e93f1d83ba47a072c03f8641e41716bcef3f8641e41716bcefbf1d83ba47' +
-        'a072c03fdb41aeffd58fef3ff2c59785df1bc53ff2c59785df1bc5bfdb41aeffd58fef3fa89c62270796e23f' +
-        '37f9baea950cea3f37f9baea950ceabfa89c62270796e23fb4130047cd23eb3f7e8e2abb26f4e03f7e8e2abb' +
-        '26f4e0bfb4130047cd23eb3f86b212b38ccfcc3f9d9a08c9c92def3f9d9a08c9c92defbf86b212b38ccfcc3f' +
-        'da47def705eded3f177ec77d9daad63f177ec77d9daad6bfda47def705eded3fe5a1de27414bda3f9fefe020' +
-        'b22ced3f9fefe020b22cedbfe5a1de27414bda3f8dd2a88d944fe73f7470839534ece53f7470839534ece5bf' +
-        '8dd2a88d944fe73f01cfd13137699f3ff8d3f11d25fcef3ff8d3f11d25fcefbf01cfd13137699f3fdf81dbda' +
-        '71f8ef3f43cd90d200fca53f43cd90d200fca5bfdf81dbda71f8ef3f50725d2a8da2e53fe5554f570094e73f' +
-        'e5554f570094e7bf50725d2a8da2e53f92bdb2fed402ed3f09407f6c0d02db3f09407f6c0d02dbbf92bdb2fe' +
-        'd402ed3f93a69e3727eed53fac8029ca0c10ee3fac8029ca0c10eebf93a69e3727eed53f5d20f7538f16ef3f' +
-        '1b1a101eca56ce3f1b1a101eca56cebf5d20f7538f16ef3fe1c51774909ee03f051492fe8958eb3f051492fe' +
-        '8958ebbfe1c51774909ee03fd580eaf5b1d1e93f17eae8e380e7e23f17eae8e380e7e2bfd580eaf5b1d1e93f' +
-        '148dcdb0db8ec33fc8b2ad55ce9fef3fc8b2ad55ce9fefbf148dcdb0db8ec33fbbcf468e8eaeef3fcf7becd4' +
-        '1601c23fcf7becd41601c2bfbbcf468e8eaeef3f578e0c0d4038e33f220dd82ecf95e93f220dd82ecf95e9bf' +
-        '578e0c0d4038e33fe90475d2388ceb3f1a22ae265648e03f1a22ae265648e0bfe90475d2388ceb3ff9eddf1a' +
-        'dcdccf3fec950b0c22feee3fec950b0c22feeebff9eddf1adcdccf3f25ce70e8ea31ee3f243caf80d830d53f' +
-        '243caf80d830d5bf25ce70e8ea31ee3f01bd0423cfb7db3ff6328b89d9d7ec3ff6328b89d9d7ecbf01bd0423' +
-        'cfb7db3fb23dc36c83d7e73f375197381058e53f375197381058e5bfb23dc36c83d7e73fe3d7c0128d42ac3f' +
-        '5c578d0f83f3ef3f5c578d0f83f3efbfe3d7c0128d42ac3f56f4f19f53ddef3f215b5d6a5887b73f215b5d6a' +
-        '5887b7bf56f4f19f53ddef3f4773981bb573e43faad44d9a7e9ce83faad44d9a7e9ce8bf4773981bb573e43f' +
-        '07692b014250ec3f58cc81148fd2dd3f58cc81148fd2ddbf07692b014250ec3f8703ecda22f4d23ff2f71d36' +
-        '8490ee3ff2f71d368490eebf8703ecda22f4d23f8ea8e7e8b2adee3f71bbc3abbb33d23f71bbc3abbb33d2bf' +
-        '8ea8e7e8b2adee3f1451f8eae083de3fb071a93fde20ec3fb071a93fde20ecbf1451f8eae083de3fcc981633' +
-        '45dce83fb16b8e17ff25e43fb16b8e17ff25e4bfcc98163345dce83f035c4924b7a7ba3f840b221479d3ef3f' +
-        '840b221479d3efbf035c4924b7a7ba3fb7bbf57d3f6cef3fc6649ce86633c83fc6649ce86633c8bfb7bbf57d' +
-        '3f6cef3f1b86bc8bf0f0e13f9de69f52587fea3f9de69f52587feabf1b86bc8bf0f0e13fd4c0165932b7ea3f' +
-        'b8b9f2095a9de13fb8b9f2095a9de1bfd4c0165932b7ea3f6643dcf2cbbdc93f849e78b1a258ef3f849e78b1' +
-        'a258efbf6643dcf2cbbdc93f888966a983a3ed3fc4aa4eb0e320d83fc4aa4eb0e320d8bf888966a983a3ed3f' +
-        'b0a4c82ea5dad83ff9ecb8020b7ded3ff9ecb8020b7dedbfb0a4c82ea5dad83f7582c1730dc4e63f10af9184' +
-        'f77ce63f10af9184f77ce6bf7582c1730dc4e63f710067fef021793f928a8e85d8ffef3f928a8e85d8ffefbf' +
-        '710067fef021793f021d6221f6ffef3fbaa4ccbef821693fbaa4ccbef82169bf021d6221f6ffef3f719ca1ea' +
-        'd18ee63f9ce22fed5cb2e63f9ce22fed5cb2e6bf719ca1ead18ee63f4fa44584c486ed3f44edd5864bacd83f' +
-        '44edd5864bacd8bf4fa44584c486ed3f3f90f3aa6a4fd83f463d8bdd009aed3f463d8bdd009aedbf3f90f3aa' +
-        '6a4fd83f5d6843eda65def3ffa2ab6e9495bc93ffa2ab6e9495bc9bf5d6843eda65def3fbf73131750b2e13f' +
-        '8eb92c7a54a9ea3f8eb92c7a54a9eabfbf73131750b2e13fd25a546e678dea3f7248dc641bdce13f7248dc64' +
-        '1bdce1bfd25a546e678dea3f0418c4271796c83fee3c88567567ef3fee3c88567567efbf0418c4271796c83f' +
-        '9e5ca72d0dd6ef3f5ca824ebb6dfb93f5ca824ebb6dfb9bf9e5ca72d0dd6ef3f80432a5b7f39e43f55461875' +
-        '6acce83f554618756acce8bf80432a5b7f39e43ff1e33149d12cec3f25d83c6da857de3f25d83c6da857debf' +
-        'f1e33149d12cec3fba545599e663d23f0058e69383a6ee3f0058e69383a6eebfba545599e663d23f306b0136' +
-        'ec97ee3f2045954e1ac4d23f2045954e1ac4d2bf306b0136ec97ee3fde41a966fffedd3f04c041318344ec3f' +
-        '04c041318344ecbfde41a966fffedd3f881dde1e87ace83fa2322b695a60e43fa2322b695a60e4bf881dde1e' +
-        '87ace83fa130c112874fb83f8c531475fadaef3f8c531475fadaefbfa130c112874fb83fd3beb154dcf4ef3f' +
-        '17835fbd01b1aa3f17835fbd01b1aabfd3beb154dcf4ef3f9f649751c36ae53f33d3e29cb8c6e73f33d3e29c' +
-        'b8c6e7bf9f649751c36ae53f60a09927b3e2ec3f9356fd14788adb3f9356fd14788adbbf60a09927b3e2ec3f' +
-        'b467f4124060d53f7a1939448f29ee3f7a1939448f29eebfb467f4124060d53f8c73cf145a04ef3f0238bd80' +
-        '747bcf3f0238bd80747bcfbf8c73cf145a04ef3fb7b831ecf35de03fe992e786667feb3fe992e786667febbf' +
-        'b7b831ecf35de03fb2062ba4dfa4e93f1fa649ec2124e33f1fa649ec2124e3bfb2062ba4dfa4e93f0934fd4d' +
-        '9964c23fdcfd0ccbfbaaef3fdcfd0ccbfbaaefbf0934fd4d9964c23f91177aac9ba3ef3fa71645f97b2bc33f' +
-        'a71645f97b2bc3bf91177aac9ba3ef3f1510444bc2fbe23fc275f010d1c2e93fc275f010d1c2e9bf1510444b' +
-        'c2fbe23f47bcfd148f65eb3f8cb032201189e03f8cb032201189e0bf47bcfd148f65eb3f48e32d466bb8ce3f' +
-        '5f8f89bc9010ef3f5f8f89bc9010efbf48e32d466bb8ce3fd966dc2fa018ee3fb6b39d8be7bed53fb6b39d8b' +
-        'e7bed5bfd966dc2fa018ee3f7219b31d972fdb3f7b46cee830f8ec3f7b46cee830f8ecbf7219b31d972fdb3f' +
-        'd297bf07f7a4e73fdf23f7d50190e53fdf23f7d50190e5bfd297bf07f7a4e73f864687a5ba8da73f64911bbb' +
-        '53f7ef3f64911bbb53f7efbf864687a5ba8da73f79a6e29ce0fcef3f1d3be54c4f459c3f1d3be54c4f459cbf' +
-        '79a6e29ce0fcef3f106ae5bd7cfee53f4299078e553ee73f4299078e553ee7bf106ae5bd7cfee53fdcfbcb7b' +
-        'fc36ed3fc00ab543651dda3fc00ab543651ddabfdcfbcb7bfc36ed3fb60c8a6398d9d63f818d6d0f16e4ed3f' +
-        '818d6d0f16e4edbfb60c8a6398d9d63ff0ae3a5a6833ef3fdd745d53906dcc3fdd745d53906dccbff0ae3a5a' +
-        '6833ef3f57a9d0487209e13ff5a24c2a7416eb3ff5a24c2a7416ebbf57a9d0487209e13f5ea7c0d2261bea3f' +
-        'ba3c4def8b81e23fba3c4def8b81e2bf5ea7c0d2261bea3fdecb5486007fc53f784bcb37a78bef3f784bcb37' +
-        'a78befbfdecb5486007fc53f888d0a0f47bfef3f5bb86fade80ec03f5bb86fade80ec0bf888d0a0f47bfef3f' +
-        '2930d6e3239ce33f6c4aace39049e93f6c4aace39049e9bf2930d6e3239ce33f27230dcb54cbeb3fded2245c' +
-        '57b7df3fded2245c57b7dfbf27230dcb54cbeb3fce49174e5be1d03f5186076aebddee3f5186076aebddeebf' +
-        'ce49174e5be1d03fd36704559d5aee3ff03689dc1043d43ff03689dc1043d4bfd36704559d5aee3f895386c3' +
-        '7f99dc3f49c4b9198fa0ec3f49c4b9198fa0ecbf895386c37f99dc3fff45f5139c2ae83f86a4cc25ccf9e43f' +
-        '86a4cc25ccf9e4bfff45f5139c2ae83f4d44ed74960cb23f0f4130259debef3f0f4130259debefbf4d44ed74' +
-        '960cb23f602d4885eae7ef3f99a2c5129f9db33f99a2c5129f9db3bf602d4885eae7ef3f7f9f586dbcd3e43f' +
-        'fa83af11714be83ffa83af11714be8bf7f9f586dbcd3e43f139c0287f589ec3f21cde1ae4bf3dc3f21cde1ae' +
-        '4bf3dcbf139c0287f589ec3f71c26ee99be3d33fa7535dc5616aee3fa7535dc5616aeebf71c26ee99be3d33f' +
-        '0990995e83d0ee3f7893c6ef3e42d13f7893c6ef3e42d1bf0990995e83d0ee3fa3cd56e6de5fdf3fc1541161' +
-        '1be4eb3fc15411611be4ebbfa3cd56e6de5fdf3f15a8c51fa42ae93f18c58149c4c3e33f18c58149c4c3e3bf' +
-        '15a8c51fa42ae93f3faae4fdb78ebe3ff69a7d3b6ec5ef3ff69a7d3b6ec5efbf3faae4fdb78ebe3f0cc6404a' +
-        '0f83ef3f0d831d831a45c63f0d831d831a45c6bf0cc6404a0f83ef3f1071bb4c7358e23fc63b594a1838ea3f' +
-        'c63b594a1838eabf1071bb4c7358e23fb6579fd88ffbea3f4f25eecfe933e13f4f25eecfe933e1bfb6579fd8' +
-        '8ffbea3fad5df13463a9cb3f65bc1bbc6b3eef3f65bc1bbc6b3eefbfad5df13463a9cb3f5a918af3fed1ed3f' +
-        '921026c96337d73f921026c96337d7bf5a918af3fed1ed3ff2f90d447dc1d93f2475181b5b4bed3f2475181b' +
-        '5b4bedbff2f90d447dc1d93fbf410e96ac1be73fff22ec4fe422e63fff22ec4fe422e6bfbf410e96ac1be73f' +
-        '26b2fa214dfd953f77cb70681cfeef3f77cb70681cfeefbf26b2fa214dfd953fd13bc54309ffef3fcb97b96a' +
-        '296a8f3fcb97b96a296a8fbfd13bc54309ffef3f5b537f431547e63f755bc999caf8e63f755bc999caf8e6bf' +
-        '5b537f431547e63f7f8a8872715fed3f8f94abb75565d93f8f94abb75565d9bf7f8a8872715fed3faedf13e6' +
-        'f594d73f9a7595439ebfed3f9a7595439ebfedbfaedf13e6f594d73fb4abbc062249ef3fabb9f3d5f1e4ca3f' +
-        'abb9f3d5f1e4cabfb4abbc062249ef3fbce2dbe4365ee13fefec45f368e0ea3fefec45f368e0eabfbce2dbe4' +
-        '365ee13f23f59010c954ea3fe2132c662d2fe23fe2132c662d2fe2bf23f59010c954ea3fffc4088dfd0ac73f' +
-        '2a321a9c297aef3f2a321a9c297aefbfffc4088dfd0ac73f5443910347cbef3fc17d303b53ffbc3fc17d303b' +
-        '53ffbcbf5443910347cbef3f8006beea33ebe33ffe5e5743790be93ffe5e5743790be9bf8006beea33ebe33f' +
-        '47b1a1259dfceb3ffef7bf061908df3ffef7bf061908dfbf47b1a1259dfceb3f43f2e8fbf7a2d13fb2f61a4b' +
-        'cfc2ee3fb2f61a4bcfc2eebf43f2e8fbf7a2d13f5a16a529db79ee3fabb653e3f583d33fabb653e3f583d3bf' +
-        '5a16a529db79ee3f9d60a82bd04cdd3fd7aa9e891573ec3fd7aa9e891573ecbf9d60a82bd04cdd3f95a19a1d' +
-        '0a6ce83ff122675179ade43ff122675179ade4bf95a19a1d0a6ce83f0a4d4d4a772eb53f86d8e92be9e3ef3f' +
-        '86d8e92be9e3efbf0a4d4d4a772eb53f9161820201efef3f6430464e617bb03f6430464e617bb0bf91618202' +
-        '01efef3fa69ad91ca81fe53ffa526e758b09e83ffa526e758b09e8bfa69ad91ca81fe53f99da000ae2b6ec3f' +
-        '293126476d3fdc3f293126476d3fdcbf99da000ae2b6ec3ff3821bd153a2d43f5ece81ff8d4aee3f5ece81ff' +
-        '8d4aeebff3821bd153a2d43f44a5504c07ebee3f1e66eb054e80d03f1e66eb054e80d0bf44a5504c07ebee3f' +
-        'e1822bc84007e03f0dc4b6a049b2eb3f0dc4b6a049b2ebbfe1822bc84007e03fe17fbd423f68e93f8d7f811b' +
-        '5374e33f8d7f811b5374e3bfe17fbd423f68e93f8667b2bc4dd6c03fb7ad668dd1b8ef3fb7ad668dd1b8efbf' +
-        '8667b2bc4dd6c03f08ac854ff193ef3f88fa797fb1b8c43f88fa797fb1b8c4bf08ac854ff193ef3f58eb7ae8' +
-        '76aae23fde4931f1f4fde93fde4931f1f4fde9bf58eb7ae876aae23ff37bf3a51531eb3fb6c44bb8d0dee03f' +
-        'b6c44bb8d0dee0bff37bf3a51531eb3feebd2c4d7731cd3fce0946fc1728ef3fce0946fc1728efbfeebd2c4d' +
-        '7731cd3f9ca59b6ae3f5ed3fcb63ad9c947bd63fcb63ad9c947bd6bf9ca59b6ae3f5ed3f1bf3dbd30c79da3f' +
-        'e1a4e5c65522ed3fe1a4e5c65522edbf1bf3dbd30c79da3f6447302cc560e73f5c343ee7ded9e53f5c343ee7' +
-        'ded9e5bf6447302cc560e73f7fc142db8546a13faefd25e455fbef3faefd25e455fbefbf7fc142db8546a13f' +
-        '14c008427cf9ef3f7961f86f396aa43f7961f86f396aa4bf14c008427cf9ef3f48744f260bb5e53f5bb3901b' +
-        'fb82e73f5bb3901bfb82e7bf48744f260bb5e53fb9d2592f670ded3f09dc5c1273d4da3f09dc5c1273d4dabf' +
-        'b9d2592f670ded3f02c2885c591dd63f540f28d96607ee3f540f28d96607eebf02c2885c591dd63f084728be' +
-        '7a1cef3f9a09013f16f5cd3f9a09013f16f5cdbf084728be7a1cef3fec858f8705b4e03f2579de09744beb3f' +
-        '2579de09744bebbfec858f8705b4e03f7224b4ed82e0e93fb89b4ed333d3e23fb89b4ed333d3e2bf7224b4ed' +
-        '82e0e93f9348db572ff2c33f29defb7ced9bef3f29defb7ced9befbf9348db572ff2c33f4dd581c60db2ef3f' +
-        'e724be40899dc13fe724be40899dc1bf4dd581c60db2ef3fe14dc152524ce33f947545f1ae86e93f947545f1' +
-        'ae86e9bfe14dc152524ce33f5e15d91ffa98eb3f96bded55ae32e03f96bded55ae32e0bf5e15d91ffa98eb3f' +
-        'd2fdb906181fd03fc0a31ce5d6f7ee3fc0a31ce5d6f7eebfd2fdb906181fd03f85ce75ec333aee3f487019dc' +
-        '6301d53f487019dc6301d5bf85ce75ec333aee3fd9c0ff1715e5db3fa0dec220eeccec3fa0dec220eeccecbf' +
-        'd9c0ff1715e5db3f8636b0873fe8e73ffc9d15f54f45e53ffc9d15f54f45e5bf8636b0873fe8e73fc98e80f9' +
-        '06d4ad3fed31e11416f2ef3fed31e11416f2efbfc98e80f906d4ad3f0733f72299dfef3f29b1793e1bbfb63f' +
-        '29b1793e1bbfb6bf0733f72299dfef3fff9160300387e43fa11b48e7668ce83fa11b48e7668ce8bfff916030' +
-        '0387e43f5af8fe59ef5bec3fd910fa5c0ca6dd3fd910fa5c0ca6ddbf5af8fe59ef5bec3fafba38b61f24d33f' +
-        '2560ad5b0989ee3f2560ad5b0989eebfafba38b61f24d33f11885b51cfb4ee3fbe27d7838503d23fbe27d783' +
-        '8503d2bf11885b51cfb4ee3f2056f29506b0de3f575e46dcd914ec3f575e46dcd914ecbf2056f29506b0de3f' +
-        '496c489b10ece83f8c103d667212e43f8c103d667212e4bf496c489b10ece83f4cf638eca66fbb3f8760d858' +
-        'd1d0ef3f8760d858d1d0efbf4cf638eca66fbb3fb77e4b43f670ef3f1ccbd2bba7d0c73f1ccbd2bba7d0c7bf' +
-        'b77e4b43f670ef3fd66075a1ba05e23ff5609dde3871ea3ff5609dde3871eabfd66075a1ba05e23fc8fa3ebd' +
-        'ffc4ea3fe5463a1f5988e13fe5463a1f5988e1bfc8fa3ebdffc4ea3fda31181b3e20ca3f072daf1f8b53ef3f' +
-        '072daf1f8b53efbfda31181b3e20ca3fb98ae62cf4aced3fe44173d34df2d73fe44173d34df2d7bfb98ae62c' +
-        'f4aced3fd17bef81ef08d93fff0d8c503f73ed3fff0d8c503f73edbfd17bef81ef08d93fcdaf4aefafd5e63f' +
-        '86b3523f0f6be63f86b3523f0f6be6bfcdaf4aefafd5e63f0397500e6bd9823f4f8c972ca7ffef3f4f8c972c' +
-        'a7ffefbf0397500e6bd9823f4f8c972ca7ffef3f0397500e6bd9823f0397500e6bd982bf4f8c972ca7ffef3f' +
-        '86b3523f0f6be63fcdaf4aefafd5e63fcdaf4aefafd5e6bf86b3523f0f6be63fff0d8c503f73ed3fd17bef81' +
-        'ef08d93fd17bef81ef08d9bfff0d8c503f73ed3fe44173d34df2d73fb98ae62cf4aced3fb98ae62cf4acedbf' +
-        'e44173d34df2d73f072daf1f8b53ef3fda31181b3e20ca3fda31181b3e20cabf072daf1f8b53ef3fe5463a1f' +
-        '5988e13fc8fa3ebdffc4ea3fc8fa3ebdffc4eabfe5463a1f5988e13ff5609dde3871ea3fd66075a1ba05e23f' +
-        'd66075a1ba05e2bff5609dde3871ea3f1ccbd2bba7d0c73fb77e4b43f670ef3fb77e4b43f670efbf1ccbd2bb' +
-        'a7d0c73f8760d858d1d0ef3f4cf638eca66fbb3f4cf638eca66fbbbf8760d858d1d0ef3f8c103d667212e43f' +
-        '496c489b10ece83f496c489b10ece8bf8c103d667212e43f575e46dcd914ec3f2056f29506b0de3f2056f295' +
-        '06b0debf575e46dcd914ec3fbe27d7838503d23f11885b51cfb4ee3f11885b51cfb4eebfbe27d7838503d23f' +
-        '2560ad5b0989ee3fafba38b61f24d33fafba38b61f24d3bf2560ad5b0989ee3fd910fa5c0ca6dd3f5af8fe59' +
-        'ef5bec3f5af8fe59ef5becbfd910fa5c0ca6dd3fa11b48e7668ce83fff9160300387e43fff9160300387e4bf' +
-        'a11b48e7668ce83f29b1793e1bbfb63f0733f72299dfef3f0733f72299dfefbf29b1793e1bbfb63fed31e114' +
-        '16f2ef3fc98e80f906d4ad3fc98e80f906d4adbfed31e11416f2ef3ffc9d15f54f45e53f8636b0873fe8e73f' +
-        '8636b0873fe8e7bffc9d15f54f45e53fa0dec220eeccec3fd9c0ff1715e5db3fd9c0ff1715e5dbbfa0dec220' +
-        'eeccec3f487019dc6301d53f85ce75ec333aee3f85ce75ec333aeebf487019dc6301d53fc0a31ce5d6f7ee3f' +
-        'd2fdb906181fd03fd2fdb906181fd0bfc0a31ce5d6f7ee3f96bded55ae32e03f5e15d91ffa98eb3f5e15d91f' +
-        'fa98ebbf96bded55ae32e03f947545f1ae86e93fe14dc152524ce33fe14dc152524ce3bf947545f1ae86e93f' +
-        'e724be40899dc13f4dd581c60db2ef3f4dd581c60db2efbfe724be40899dc13f29defb7ced9bef3f9348db57' +
-        '2ff2c33f9348db572ff2c3bf29defb7ced9bef3fb89b4ed333d3e23f7224b4ed82e0e93f7224b4ed82e0e9bf' +
-        'b89b4ed333d3e23f2579de09744beb3fec858f8705b4e03fec858f8705b4e0bf2579de09744beb3f9a09013f' +
-        '16f5cd3f084728be7a1cef3f084728be7a1cefbf9a09013f16f5cd3f540f28d96607ee3f02c2885c591dd63f' +
-        '02c2885c591dd6bf540f28d96607ee3f09dc5c1273d4da3fb9d2592f670ded3fb9d2592f670dedbf09dc5c12' +
-        '73d4da3f5bb3901bfb82e73f48744f260bb5e53f48744f260bb5e5bf5bb3901bfb82e73f7961f86f396aa43f' +
-        '14c008427cf9ef3f14c008427cf9efbf7961f86f396aa43faefd25e455fbef3f7fc142db8546a13f7fc142db' +
-        '8546a1bfaefd25e455fbef3f5c343ee7ded9e53f6447302cc560e73f6447302cc560e7bf5c343ee7ded9e53f' +
-        'e1a4e5c65522ed3f1bf3dbd30c79da3f1bf3dbd30c79dabfe1a4e5c65522ed3fcb63ad9c947bd63f9ca59b6a' +
-        'e3f5ed3f9ca59b6ae3f5edbfcb63ad9c947bd63fce0946fc1728ef3feebd2c4d7731cd3feebd2c4d7731cdbf' +
-        'ce0946fc1728ef3fb6c44bb8d0dee03ff37bf3a51531eb3ff37bf3a51531ebbfb6c44bb8d0dee03fde4931f1' +
-        'f4fde93f58eb7ae876aae23f58eb7ae876aae2bfde4931f1f4fde93f88fa797fb1b8c43f08ac854ff193ef3f' +
-        '08ac854ff193efbf88fa797fb1b8c43fb7ad668dd1b8ef3f8667b2bc4dd6c03f8667b2bc4dd6c0bfb7ad668d' +
-        'd1b8ef3f8d7f811b5374e33fe17fbd423f68e93fe17fbd423f68e9bf8d7f811b5374e33f0dc4b6a049b2eb3f' +
-        'e1822bc84007e03fe1822bc84007e0bf0dc4b6a049b2eb3f1e66eb054e80d03f44a5504c07ebee3f44a5504c' +
-        '07ebeebf1e66eb054e80d03f5ece81ff8d4aee3ff3821bd153a2d43ff3821bd153a2d4bf5ece81ff8d4aee3f' +
-        '293126476d3fdc3f99da000ae2b6ec3f99da000ae2b6ecbf293126476d3fdc3ffa526e758b09e83fa69ad91c' +
-        'a81fe53fa69ad91ca81fe5bffa526e758b09e83f6430464e617bb03f9161820201efef3f9161820201efefbf' +
-        '6430464e617bb03f86d8e92be9e3ef3f0a4d4d4a772eb53f0a4d4d4a772eb5bf86d8e92be9e3ef3ff1226751' +
-        '79ade43f95a19a1d0a6ce83f95a19a1d0a6ce8bff122675179ade43fd7aa9e891573ec3f9d60a82bd04cdd3f' +
-        '9d60a82bd04cddbfd7aa9e891573ec3fabb653e3f583d33f5a16a529db79ee3f5a16a529db79eebfabb653e3' +
-        'f583d33fb2f61a4bcfc2ee3f43f2e8fbf7a2d13f43f2e8fbf7a2d1bfb2f61a4bcfc2ee3ffef7bf061908df3f' +
-        '47b1a1259dfceb3f47b1a1259dfcebbffef7bf061908df3ffe5e5743790be93f8006beea33ebe33f8006beea' +
-        '33ebe3bffe5e5743790be93fc17d303b53ffbc3f5443910347cbef3f5443910347cbefbfc17d303b53ffbc3f' +
-        '2a321a9c297aef3fffc4088dfd0ac73fffc4088dfd0ac7bf2a321a9c297aef3fe2132c662d2fe23f23f59010' +
-        'c954ea3f23f59010c954eabfe2132c662d2fe23fefec45f368e0ea3fbce2dbe4365ee13fbce2dbe4365ee1bf' +
-        'efec45f368e0ea3fabb9f3d5f1e4ca3fb4abbc062249ef3fb4abbc062249efbfabb9f3d5f1e4ca3f9a759543' +
-        '9ebfed3faedf13e6f594d73faedf13e6f594d7bf9a7595439ebfed3f8f94abb75565d93f7f8a8872715fed3f' +
-        '7f8a8872715fedbf8f94abb75565d93f755bc999caf8e63f5b537f431547e63f5b537f431547e6bf755bc999' +
-        'caf8e63fcb97b96a296a8f3fd13bc54309ffef3fd13bc54309ffefbfcb97b96a296a8f3f77cb70681cfeef3f' +
-        '26b2fa214dfd953f26b2fa214dfd95bf77cb70681cfeef3fff22ec4fe422e63fbf410e96ac1be73fbf410e96' +
-        'ac1be7bfff22ec4fe422e63f2475181b5b4bed3ff2f90d447dc1d93ff2f90d447dc1d9bf2475181b5b4bed3f' +
-        '921026c96337d73f5a918af3fed1ed3f5a918af3fed1edbf921026c96337d73f65bc1bbc6b3eef3fad5df134' +
-        '63a9cb3fad5df13463a9cbbf65bc1bbc6b3eef3f4f25eecfe933e13fb6579fd88ffbea3fb6579fd88ffbeabf' +
-        '4f25eecfe933e13fc63b594a1838ea3f1071bb4c7358e23f1071bb4c7358e2bfc63b594a1838ea3f0d831d83' +
-        '1a45c63f0cc6404a0f83ef3f0cc6404a0f83efbf0d831d831a45c63ff69a7d3b6ec5ef3f3faae4fdb78ebe3f' +
-        '3faae4fdb78ebebff69a7d3b6ec5ef3f18c58149c4c3e33f15a8c51fa42ae93f15a8c51fa42ae9bf18c58149' +
-        'c4c3e33fc15411611be4eb3fa3cd56e6de5fdf3fa3cd56e6de5fdfbfc15411611be4eb3f7893c6ef3e42d13f' +
-        '0990995e83d0ee3f0990995e83d0eebf7893c6ef3e42d13fa7535dc5616aee3f71c26ee99be3d33f71c26ee9' +
-        '9be3d3bfa7535dc5616aee3f21cde1ae4bf3dc3f139c0287f589ec3f139c0287f589ecbf21cde1ae4bf3dc3f' +
-        'fa83af11714be83f7f9f586dbcd3e43f7f9f586dbcd3e4bffa83af11714be83f99a2c5129f9db33f602d4885' +
-        'eae7ef3f602d4885eae7efbf99a2c5129f9db33f0f4130259debef3f4d44ed74960cb23f4d44ed74960cb2bf' +
-        '0f4130259debef3f86a4cc25ccf9e43fff45f5139c2ae83fff45f5139c2ae8bf86a4cc25ccf9e43f49c4b919' +
-        '8fa0ec3f895386c37f99dc3f895386c37f99dcbf49c4b9198fa0ec3ff03689dc1043d43fd36704559d5aee3f' +
-        'd36704559d5aeebff03689dc1043d43f5186076aebddee3fce49174e5be1d03fce49174e5be1d0bf5186076a' +
-        'ebddee3fded2245c57b7df3f27230dcb54cbeb3f27230dcb54cbebbfded2245c57b7df3f6c4aace39049e93f' +
-        '2930d6e3239ce33f2930d6e3239ce3bf6c4aace39049e93f5bb86fade80ec03f888d0a0f47bfef3f888d0a0f' +
-        '47bfefbf5bb86fade80ec03f784bcb37a78bef3fdecb5486007fc53fdecb5486007fc5bf784bcb37a78bef3f' +
-        'ba3c4def8b81e23f5ea7c0d2261bea3f5ea7c0d2261beabfba3c4def8b81e23ff5a24c2a7416eb3f57a9d048' +
-        '7209e13f57a9d0487209e1bff5a24c2a7416eb3fdd745d53906dcc3ff0ae3a5a6833ef3ff0ae3a5a6833efbf' +
-        'dd745d53906dcc3f818d6d0f16e4ed3fb60c8a6398d9d63fb60c8a6398d9d6bf818d6d0f16e4ed3fc00ab543' +
-        '651dda3fdcfbcb7bfc36ed3fdcfbcb7bfc36edbfc00ab543651dda3f4299078e553ee73f106ae5bd7cfee53f' +
-        '106ae5bd7cfee5bf4299078e553ee73f1d3be54c4f459c3f79a6e29ce0fcef3f79a6e29ce0fcefbf1d3be54c' +
-        '4f459c3f64911bbb53f7ef3f864687a5ba8da73f864687a5ba8da7bf64911bbb53f7ef3fdf23f7d50190e53f' +
-        'd297bf07f7a4e73fd297bf07f7a4e7bfdf23f7d50190e53f7b46cee830f8ec3f7219b31d972fdb3f7219b31d' +
-        '972fdbbf7b46cee830f8ec3fb6b39d8be7bed53fd966dc2fa018ee3fd966dc2fa018eebfb6b39d8be7bed53f' +
-        '5f8f89bc9010ef3f48e32d466bb8ce3f48e32d466bb8cebf5f8f89bc9010ef3f8cb032201189e03f47bcfd14' +
-        '8f65eb3f47bcfd148f65ebbf8cb032201189e03fc275f010d1c2e93f1510444bc2fbe23f1510444bc2fbe2bf' +
-        'c275f010d1c2e93fa71645f97b2bc33f91177aac9ba3ef3f91177aac9ba3efbfa71645f97b2bc33fdcfd0ccb' +
-        'fbaaef3f0934fd4d9964c23f0934fd4d9964c2bfdcfd0ccbfbaaef3f1fa649ec2124e33fb2062ba4dfa4e93f' +
-        'b2062ba4dfa4e9bf1fa649ec2124e33fe992e786667feb3fb7b831ecf35de03fb7b831ecf35de0bfe992e786' +
-        '667feb3f0238bd80747bcf3f8c73cf145a04ef3f8c73cf145a04efbf0238bd80747bcf3f7a1939448f29ee3f' +
-        'b467f4124060d53fb467f4124060d5bf7a1939448f29ee3f9356fd14788adb3f60a09927b3e2ec3f60a09927' +
-        'b3e2ecbf9356fd14788adb3f33d3e29cb8c6e73f9f649751c36ae53f9f649751c36ae5bf33d3e29cb8c6e73f' +
-        '17835fbd01b1aa3fd3beb154dcf4ef3fd3beb154dcf4efbf17835fbd01b1aa3f8c531475fadaef3fa130c112' +
-        '874fb83fa130c112874fb8bf8c531475fadaef3fa2322b695a60e43f881dde1e87ace83f881dde1e87ace8bf' +
-        'a2322b695a60e43f04c041318344ec3fde41a966fffedd3fde41a966fffeddbf04c041318344ec3f2045954e' +
-        '1ac4d23f306b0136ec97ee3f306b0136ec97eebf2045954e1ac4d23f0058e69383a6ee3fba545599e663d23f' +
-        'ba545599e663d2bf0058e69383a6ee3f25d83c6da857de3ff1e33149d12cec3ff1e33149d12cecbf25d83c6d' +
-        'a857de3f554618756acce83f80432a5b7f39e43f80432a5b7f39e4bf554618756acce83f5ca824ebb6dfb93f' +
-        '9e5ca72d0dd6ef3f9e5ca72d0dd6efbf5ca824ebb6dfb93fee3c88567567ef3f0418c4271796c83f0418c427' +
-        '1796c8bfee3c88567567ef3f7248dc641bdce13fd25a546e678dea3fd25a546e678deabf7248dc641bdce13f' +
-        '8eb92c7a54a9ea3fbf73131750b2e13fbf73131750b2e1bf8eb92c7a54a9ea3ffa2ab6e9495bc93f5d6843ed' +
-        'a65def3f5d6843eda65defbffa2ab6e9495bc93f463d8bdd009aed3f3f90f3aa6a4fd83f3f90f3aa6a4fd8bf' +
-        '463d8bdd009aed3f44edd5864bacd83f4fa44584c486ed3f4fa44584c486edbf44edd5864bacd83f9ce22fed' +
-        '5cb2e63f719ca1ead18ee63f719ca1ead18ee6bf9ce22fed5cb2e63fbaa4ccbef821693f021d6221f6ffef3f' +
-        '021d6221f6ffefbfbaa4ccbef821693f'
-    )
-  );
-
-  // Sanity check (shake256 because used already): catch byte-level corruption, endianness/layout
-  // mistakes, or accidental regeneration through engine-dependent sin/cos results.
+// Exact round-3 Falcon complex roots of unity in bit-reversed order (2048 binary64 values).
+// Derived lazily and deterministically via 128-bit BigInt fixed-point angle-addition recurrence on
+// the first octant (m = 1..256) with IEEE-754 round-to-nearest-even and octant symmetry, avoiding
+// both engine-dependent Math.sin/Math.cos and a 32 KB hex table. Pinned by SHAKE256 below.
+let _complexRoots: Float64Array<ArrayBuffer> | undefined;
+function getComplexRoots(): Float64Array<ArrayBuffer> {
+  if (_complexRoots) return _complexRoots;
+  const _0 = BigInt(0);
+  const _1 = BigInt(1);
+  const _52 = BigInt(52);
+  const _53 = BigInt(53);
+  const _128 = BigInt(128);
+  const ONE = _1 << _128;
+  const MASK52 = (_1 << _52) - _1;
+  // theta = pi / 1024 in Q128: floor(pi * 2^128) >> 10.
+  const TH = BigInt('0x3243f6a8885a308d313198a2e03707344') >> BigInt(10);
+  const TH2 = (TH * TH) >> _128;
+  // 6 Taylor terms suffice for theta ~ 0.003 (theta^12 / 12! < 2^-130).
+  let c1 = ONE;
+  let s1 = TH;
+  let tc = ONE;
+  let ts = TH;
+  for (let k = 1; k <= 6; k++) {
+    tc = ((tc * TH2) >> _128) / BigInt((2 * k - 1) * (2 * k));
+    ts = ((ts * TH2) >> _128) / BigInt(2 * k * (2 * k + 1));
+    c1 += k & 1 ? -tc : tc;
+    s1 += k & 1 ? -ts : ts;
+  }
+  const toF64 = (x: bigint): number => {
+    const b = x.toString(2).length - 1;
+    const sh = BigInt(b - 52);
+    let mant = x >> sh;
+    const half = _1 << (sh - _1);
+    const rem = x & ((_1 << sh) - _1);
+    if (rem > half || (rem === half && (mant & _1) !== _0)) mant += _1;
+    let exp = b + 895; // b - 128 + 1023
+    if (mant === _1 << _53) {
+      mant >>= _1;
+      exp++;
+    }
+    return f64b((BigInt(exp) << _52) | (mant & MASK52));
+  };
+  const cosOct = new Float64Array(257);
+  const sinOct = new Float64Array(257);
+  for (let m = 1, c = c1, s = s1; m <= 256; m++) {
+    cosOct[m] = toF64(c);
+    sinOct[m] = toF64(s);
+    const nc = (c * c1 - s * s1) >> _128;
+    const ns = (s * c1 + c * s1) >> _128;
+    c = nc;
+    s = ns;
+  }
+  const roots = new Float64Array(2048);
+  roots[2] = -0;
+  roots[3] = 1;
+  for (let k = 2; k < 1024; k++) {
+    let m = 0;
+    for (let i = 0, x = k; i < 10; i++, x >>= 1) m = (m << 1) | (x & 1);
+    if (m <= 256) {
+      roots[2 * k] = cosOct[m];
+      roots[2 * k + 1] = sinOct[m];
+    } else if (m <= 512) {
+      roots[2 * k] = sinOct[512 - m];
+      roots[2 * k + 1] = cosOct[512 - m];
+    } else if (m <= 768) {
+      roots[2 * k] = -sinOct[m - 512];
+      roots[2 * k + 1] = cosOct[m - 512];
+    } else {
+      roots[2 * k] = -cosOct[1024 - m];
+      roots[2 * k + 1] = sinOct[1024 - m];
+    }
+  }
+  // Sanity check: catch any precision, endianness, or layout drift against the round-3 table.
   const rootBytes = u8f(baswap64If(Float64Array.from(roots)));
-  const s = new Int32Array(50);
-  const t = new Int32Array(50);
-  const b = new Uint8Array(136);
-  const hash = new Uint8Array(32);
-  keccakAbsorbBI(s, t, b, 136, 0x1f, rootBytes);
-  keccakSqueezeBytesBI(s, t, 17, hash);
-  if (bytesToHex(hash) !== 'f45a496cf56ccc6e3e3395a20209206d81d71a7905a661447bd5bc0e24e0af1e') {
+  const hash = bytesToHex(shake256OneShot(32, rootBytes));
+  if (hash !== 'f45a496cf56ccc6e3e3395a20209206d81d71a7905a661447bd5bc0e24e0af1e') {
     throw new Error('COMPLEX_ROOTS mismatch');
   }
+  _complexRoots = roots;
   return roots;
-})();
+}
 
 // Signed 16-bit Montgomery & Barrett constants for Falcon's two NTT moduli:
 // q = 12289 (public/verify) and q_chk = 18433 (exact NTRU basis check).
@@ -1010,26 +623,10 @@ const NTT_TABLES = /* @__PURE__ */ (() => {
   };
   const main = buildZetas(Q, 7);
   const chk = buildZetas(CHECK_Q, 19);
-  const cmodQ = (x: number) => {
-    const r = ((x % Q) + Q) % Q;
-    return r > Qhalf ? r - Q : r;
-  };
-  const R = 65536 % Q;
-  const f512 = 12265; // 512^-1 mod 12289
-  const f1024 = 12277; // 1024^-1 mod 12289
-  const z1f512 = (main.z1 * f512) % Q;
-  const z1f1024 = (main.z1 * f1024) % Q;
   return {
     zetasMont: main.out,
     checkZetasMont: chk.out,
-    f512Mont: cmodQ(f512 * R),
-    z1f512Mont: cmodQ(z1f512 * R),
-    f512R2Mont: cmodQ(f512 * R2),
-    z1f512R2Mont: cmodQ(z1f512 * R2),
-    f1024Mont: cmodQ(f1024 * R),
-    z1f1024Mont: cmodQ(z1f1024 * R),
-    f1024R2Mont: cmodQ(f1024 * R2),
-    z1f1024R2Mont: cmodQ(z1f1024 * R2),
+    z1: main.z1,
   };
 })();
 
@@ -1269,6 +866,7 @@ function smallSqnorm(f: SPoly, n: number): number {
 // Bit-exact flat Float64Array FFT / iFFT / split / merge / LDL* tree kernels.
 // Layout matches round-3 Falcon: f[0..hn-1] = real parts, f[hn..n-1] = imaginary parts.
 function flatFFT(f: Float64Array, logn: number): void {
+  const roots = getComplexRoots();
   const n = 1 << logn;
   const hn = n >> 1;
   let t = hn;
@@ -1276,8 +874,8 @@ function flatFFT(f: Float64Array, logn: number): void {
     const ht = t >> 1;
     const hm = m >> 1;
     for (let i1 = 0, j1 = 0; i1 < hm; i1++, j1 += t) {
-      const s = COMPLEX_ROOTS[(m + i1) << 1];
-      const si = COMPLEX_ROOTS[((m + i1) << 1) + 1];
+      const s = roots[(m + i1) << 1];
+      const si = roots[((m + i1) << 1) + 1];
       for (let j = j1, j2 = j1 + ht; j < j2; j++) {
         const xRe = f[j];
         const xIm = f[j + hn];
@@ -1296,6 +894,7 @@ function flatFFT(f: Float64Array, logn: number): void {
 }
 
 function flatIFFT(f: Float64Array, logn: number): void {
+  const roots = getComplexRoots();
   const n = 1 << logn;
   const hn = n >> 1;
   let t = 1;
@@ -1304,8 +903,8 @@ function flatIFFT(f: Float64Array, logn: number): void {
     const hm = m >> 1;
     const dt = t << 1;
     for (let i1 = 0, j1 = 0; j1 < hn; i1++, j1 += dt) {
-      const s = COMPLEX_ROOTS[(hm + i1) << 1];
-      const si = -COMPLEX_ROOTS[((hm + i1) << 1) + 1];
+      const s = roots[(hm + i1) << 1];
+      const si = -roots[((hm + i1) << 1) + 1];
       for (let j = j1, j2 = j1 + t; j < j2; j++) {
         const xRe = f[j];
         const xIm = f[j + hn];
@@ -1343,6 +942,7 @@ function splitFFTf(
     f1[f1Off] = f[fOff + 1];
     return;
   }
+  const roots = getComplexRoots();
   for (let i = 0; i < qn; i++) {
     const idx = fOff + (i << 1);
     const aRe = f[idx];
@@ -1354,8 +954,8 @@ function splitFFTf(
     const dRe = aRe - bRe;
     const dIm = aIm - bIm;
     const rIdx = (i + hn) << 1;
-    const wRe = COMPLEX_ROOTS[rIdx];
-    const wIm = -COMPLEX_ROOTS[rIdx + 1];
+    const wRe = roots[rIdx];
+    const wIm = -roots[rIdx + 1];
     f1[f1Off + i] = (dRe * wRe - dIm * wIm) * 0.5;
     f1[f1Off + i + qn] = (dRe * wIm + dIm * wRe) * 0.5;
   }
@@ -1378,6 +978,7 @@ function splitSelfAdjFFTf(
     f1[f1Off] = 0.0;
     return;
   }
+  const roots = getComplexRoots();
   for (let i = 0; i < qn; i++) {
     const idx = fOff + (i << 1);
     const aRe = f[idx];
@@ -1388,8 +989,8 @@ function splitSelfAdjFFTf(
     f0[f0Off + i + qn] = (aIm + bIm) * 0.5;
     const dRe = aRe - bRe;
     const rIdx = (i + hn) << 1;
-    f1[f1Off + i] = COMPLEX_ROOTS[rIdx] * dRe * 0.5;
-    f1[f1Off + i + qn] = -COMPLEX_ROOTS[rIdx + 1] * dRe * 0.5;
+    f1[f1Off + i] = roots[rIdx] * dRe * 0.5;
+    f1[f1Off + i + qn] = -roots[rIdx + 1] * dRe * 0.5;
   }
 }
 
@@ -1410,14 +1011,15 @@ function mergeFFTf(
     f[fOff + 1] = f1[f1Off];
     return;
   }
+  const roots = getComplexRoots();
   for (let i = 0; i < qn; i++) {
     const aRe = f0[f0Off + i];
     const aIm = f0[f0Off + i + qn];
     const bRe = f1[f1Off + i];
     const bIm = f1[f1Off + i + qn];
     const rIdx = (i + hn) << 1;
-    const wRe = COMPLEX_ROOTS[rIdx];
-    const wIm = COMPLEX_ROOTS[rIdx + 1];
+    const wRe = roots[rIdx];
+    const wIm = roots[rIdx + 1];
     const cRe = bRe * wRe - bIm * wIm;
     const cIm = bRe * wIm + bIm * wRe;
     const idx = fOff + (i << 1);
@@ -1463,6 +1065,8 @@ function ldlFlat(
 // Precompute the flat LDL* tree T for basis B in FFT form and validate every leaf sigma'.
 function buildLDLTree(
   lognTop: number,
+  invSig: number,
+  sigMin: number,
   b00: Float64Array,
   b01: Float64Array,
   b10: Float64Array,
@@ -1475,8 +1079,6 @@ function buildLDLTree(
   const g01 = new Float64Array(nTop);
   const g11 = new Float64Array(nTop);
   const tmp = new Float64Array(nTop * 8);
-  const invSig = INV_SIGMA[lognTop];
-  const sigMin = SIGMA_MIN[lognTop];
   try {
     for (let i = 0; i < hnTop; i++) {
       const r00 = b00[i];
@@ -1536,10 +1138,7 @@ function buildLDLTree(
     tree.fill(0);
     throw e;
   } finally {
-    g00.fill(0);
-    g01.fill(0);
-    g11.fill(0);
-    tmp.fill(0);
+    cleanBytes(g00, g01, g11, tmp);
   }
 }
 
@@ -1575,6 +1174,9 @@ type FalconOpts = {
   // Maximum compressed-s payload emitted by sign(). Unpadded detached verification enforces the
   // same Round-3 ceiling before decoding.
   maxS2Len: number;
+  invSigma: number;
+  sigmaMin: number;
+  l2Bound: number;
 };
 
 type FalconRandom = (bytesLength?: number) => Uint8Array;
@@ -1676,8 +1278,15 @@ const powModF64 = (a: number, e: number, p: number): number => {
   return r;
 };
 
-const NTRU_NTT = /* @__PURE__ */ (() => {
-  const build = (p: number, g: number) => {
+type NtruNttTable = {
+  zetas: Float64Array<ArrayBuffer>;
+  izetas: Float64Array<ArrayBuffer>;
+  invN: Float64Array<ArrayBuffer>;
+};
+let _ntruNtt: { t0: NtruNttTable; t1: NtruNttTable; p0InvP1: number } | undefined;
+function getNtruNtt() {
+  if (_ntruNtt) return _ntruNtt;
+  const build = (p: number, g: number): NtruNttTable => {
     const psi = powModF64(g, (p - 1) / 2048, p);
     const invPsi = powModF64(psi, p - 2, p);
     const zetas = new Float64Array(1024);
@@ -1692,12 +1301,13 @@ const NTRU_NTT = /* @__PURE__ */ (() => {
     for (let l = 0; l <= 10; l++) invN[l] = powModF64(1 << l, p - 2, p);
     return { zetas, izetas, invN };
   };
-  return {
+  _ntruNtt = {
     t0: build(NTRU_P0, 17),
     t1: build(NTRU_P1, 3),
     p0InvP1: powModF64(NTRU_P0, NTRU_P1 - 2, NTRU_P1),
   };
-})();
+  return _ntruNtt;
+}
 
 function ntt26Fwd(a: Float64Array, n: number, p: number, invP: number, zetas: Float64Array): void {
   let k = 1;
@@ -1866,7 +1476,7 @@ function ntt26MulInv(
 const crt26 = (x0: number, x1: number): number => {
   let d = x1 - (x0 % NTRU_P1);
   if (d < 0) d += NTRU_P1;
-  let v = x0 + ntt26Mod(d * NTRU_NTT.p0InvP1, NTRU_P1, NTRU_INV_P1) * NTRU_P0;
+  let v = x0 + ntt26Mod(d * getNtruNtt().p0InvP1, NTRU_P1, NTRU_INV_P1) * NTRU_P0;
   if (v > NTRU_P01_HALF) v -= NTRU_P01;
   return v;
 };
@@ -1890,7 +1500,7 @@ function mulNegacyclicBig(n: number, logn: number, b: BPoly, c: BPoly, same = fa
   if (maxB <= MAX_SAFE_BIG && maxC <= MAX_SAFE_BIG) {
     const bound = n * Number(maxB) * Number(maxC);
     if (bound < NTRU_P01_HALF) {
-      const { t0, t1 } = NTRU_NTT;
+      const { t0, t1 } = getNtruNtt();
       const a0 = new Float64Array(n);
       ntt26Load(a0, b, n, NTRU_P0, NTRU_INV_P0, t0.zetas);
       const b0 = same ? a0 : new Float64Array(n);
@@ -1941,12 +1551,19 @@ function invertBigInt(a: bigint, m: bigint): bigint | null {
 }
 
 function genFalcon(opts: FalconOpts): Falcon {
-  const { N } = opts;
+  const { N, invSigma, sigmaMin, l2Bound } = opts;
   const logn = Math.log2(N);
-  const fMont = N === 512 ? NTT_TABLES.f512Mont : NTT_TABLES.f1024Mont;
-  const z1fMont = N === 512 ? NTT_TABLES.z1f512Mont : NTT_TABLES.z1f1024Mont;
-  const fR2Mont = N === 512 ? NTT_TABLES.f512R2Mont : NTT_TABLES.f1024R2Mont;
-  const z1fR2Mont = N === 512 ? NTT_TABLES.z1f512R2Mont : NTT_TABLES.z1f1024R2Mont;
+  const cmodQ = (x: number) => {
+    const r = ((x % Q) + Q) % Q;
+    return r > Qhalf ? r - Q : r;
+  };
+  const R = 65536 % Q;
+  const fInv = N === 512 ? 12265 : 12277; // N^-1 mod 12289
+  const z1f = (NTT_TABLES.z1 * fInv) % Q;
+  const fMont = cmodQ(fInv * R);
+  const z1fMont = cmodQ(z1f * R);
+  const fR2Mont = cmodQ(fInv * R2);
+  const z1fR2Mont = cmodQ(z1f * R2);
   // Kinda like FFT Sampler: single function, but a lot of private deps and internal rng stake
   class NTRU {
     private logn: number;
@@ -1955,7 +1572,7 @@ function genFalcon(opts: FalconOpts): Falcon {
     private rngPos = 256;
     constructor(logn: number, seed: Uint8Array) {
       this.logn = logn;
-      this.shake = new Shake256BI().update(seed);
+      this.shake = new Shake256BI(seed);
     }
     private gaussSingle(): number {
       const g = 1 << (10 - this.logn);
@@ -2136,7 +1753,7 @@ function genFalcon(opts: FalconOpts): Falcon {
       let fPack = _0n;
       let gPack = _0n;
       if (useNTT) {
-        const { t0 } = NTRU_NTT;
+        const { t0 } = getNtruNtt();
         f0 = new Float64Array(n);
         g0 = new Float64Array(n);
         k0 = new Float64Array(n);
@@ -2194,7 +1811,7 @@ function genFalcon(opts: FalconOpts): Falcon {
             this.subMulSchool(n, F, f, kNum, scaleK);
             this.subMulSchool(n, G, g, kNum, scaleK);
           } else if (useNTT && n * maxFGNum * maxK < NTRU_P01_HALF) {
-            const { t0, t1 } = NTRU_NTT;
+            const { t0, t1 } = getNtruNtt();
             const onePrime = n * maxFGNum * maxK < NTRU_P0_HALF;
             ntt26Load(k0!, kNum, n, NTRU_P0, NTRU_INV_P0, t0.zetas);
             if (onePrime) {
@@ -2594,9 +2211,7 @@ function genFalcon(opts: FalconOpts): Falcon {
       for (let i = 0; i < N; i++) res[i] = canonQ(h[i]);
       return res;
     } finally {
-      fNtt.fill(0);
-      invF.fill(0);
-      h.fill(0);
+      cleanBytes(fNtt, invF, h);
     }
   }
 
@@ -2657,10 +2272,7 @@ function genFalcon(opts: FalconOpts): Falcon {
       }
       return G;
     } finally {
-      t1.fill(0);
-      t2.fill(0);
-      tt.fill(0);
-      invF.fill(0);
+      cleanBytes(t1, t2, tt, invF);
     }
   }
   function hashToPointInto(
@@ -2671,24 +2283,28 @@ function genFalcon(opts: FalconOpts): Falcon {
     const s = new Int32Array(50);
     const t = new Int32Array(50);
     const block = new Uint8Array(136);
-    keccakAbsorbBI(s, t, block, 136, 0x1f, nonce, msg);
-    const kQ = 5 * Q;
-    let i = 0;
-    let first = true;
-    while (i < N) {
-      if (!first) keccakP1600BI(s, t);
-      first = false;
-      squeezeRate136BI(block, s);
-      for (let p = 0; p < 136 && i < N; p += 2) {
-        const w = (block[p] << 8) | block[p + 1];
-        if (w < kQ) {
-          let r = w;
-          if (r >= 24578) r -= 24578;
-          if (r >= 24578) r -= 24578;
-          if (r >= Q) r -= Q;
-          out[i++] = r;
+    try {
+      keccakAbsorbBI(s, t, block, 136, 0x1f, nonce, msg);
+      const kQ = 5 * Q;
+      let i = 0;
+      let first = true;
+      while (i < N) {
+        if (!first) keccakP1600BI(s, t);
+        first = false;
+        unpackBILanes(block, 0, s, 17);
+        for (let p = 0; p < 136 && i < N; p += 2) {
+          const w = (block[p] << 8) | block[p + 1];
+          if (w < kQ) {
+            let r = w;
+            if (r >= 24578) r -= 24578;
+            if (r >= 24578) r -= 24578;
+            if (r >= Q) r -= Q;
+            out[i++] = r;
+          }
         }
       }
+    } finally {
+      cleanBytes(s, t, block);
     }
   }
   function HashToPoint(nonce: Uint8Array, msg: Uint8Array): IPoly {
@@ -2724,10 +2340,10 @@ function genFalcon(opts: FalconOpts): Falcon {
       b11: Float64Array
     ) {
       this.logn = logn;
-      this.sigMin = SIGMA_MIN[logn];
-      this.tree = buildLDLTree(logn, b00, b01, b10, b11);
+      this.sigMin = sigmaMin;
+      this.tree = buildLDLTree(logn, invSigma, sigmaMin, b00, b01, b10, b11);
       this.scratch = new Float64Array((1 << logn) * 8);
-      this.shake = new Shake256BI().update(seed);
+      this.shake = new Shake256BI(seed);
       this.shakeBuf = new Uint8Array(56);
       this.seedWords = u32(this.shakeBuf.subarray(0, 48));
       this.ctrView = createView(this.shakeBuf.subarray(48, 56));
@@ -2737,9 +2353,7 @@ function genFalcon(opts: FalconOpts): Falcon {
     }
     destroy() {
       this.shake.destroy();
-      cleanBytes(this.shakeBuf, this.buf);
-      this.tree.fill(0);
-      this.scratch.fill(0);
+      cleanBytes(this.shakeBuf, this.buf, this.tree, this.scratch);
     }
     private refill(): void {
       const sw = this.seedWords;
@@ -3103,26 +2717,14 @@ function genFalcon(opts: FalconOpts): Falcon {
             sqn += z2 * z2;
             s2[i + hn] = z2 & 0xffff;
           }
-          if (!(sqn <= L2BOUND[logn])) continue;
+          if (!(sqn <= l2Bound)) continue;
           const out = accept(s2);
           if (out !== null) return out;
         }
         throw new Error('Falcon signing retry limit exceeded');
       } finally {
-        cleanBytes(s2);
         sampler?.destroy();
-        z0.fill(0);
-        z1.fill(0);
-        t2.fill(0);
-        t3.fill(0);
-        t0t.fill(0);
-        t0f.fill(0);
-        t1f.fill(0);
-        b00.fill(0);
-        b01.fill(0);
-        b10.fill(0);
-        b11.fill(0);
-        cleanBytes(G);
+        cleanBytes(s2, z0, z1, t2, t3, t0t, t0f, t1f, b00, b01, b10, b11, G);
       }
     } finally {
       cleanBytes(f, g, F);
@@ -3186,7 +2788,7 @@ function genFalcon(opts: FalconOpts): Falcon {
       ng |= sq;
     }
     if (ng & 0x80000000) sq = 0xffffffff;
-    return sq <= L2BOUND[logn];
+    return sq <= l2Bound;
   };
 
   const verifyRaw = (pk: Uint8Array, s2: Int16Array, nonce: Uint8Array, msg: Uint8Array) => {
@@ -3263,14 +2865,17 @@ function genFalcon(opts: FalconOpts): Falcon {
         return { nonce: DET_SALT.slice(), seed };
       };
     return (sk, msg) => {
-      const h = new Shake256BI()
-        .update(SIGN_DERIVE_LABEL)
-        .update(Uint8Array.of(logn, opts.maxS2Len >>> 8, opts.maxS2Len & 0xff))
-        .update(sk)
-        .update(Uint8Array.of(entropy === undefined ? 0 : 1));
-      if (entropy !== undefined) h.update(entropy);
-      const stream = h.update(msg).xof(NONCELEN + 48);
-      h.destroy();
+      const prefix = new Uint8Array(SIGN_DERIVE_LABEL.length + 3 + sk.length + 1);
+      prefix.set(SIGN_DERIVE_LABEL, 0);
+      prefix.set([logn, opts.maxS2Len >>> 8, opts.maxS2Len & 0xff], SIGN_DERIVE_LABEL.length);
+      prefix.set(sk, SIGN_DERIVE_LABEL.length + 3);
+      prefix[prefix.length - 1] = entropy === undefined ? 0 : 1;
+      let stream: Uint8Array;
+      try {
+        stream = shake256OneShot(NONCELEN + 48, prefix, entropy ?? null, msg);
+      } finally {
+        cleanBytes(prefix);
+      }
       const nonce = stream.slice(0, NONCELEN);
       const seed = stream.slice(NONCELEN);
       cleanBytes(stream);
@@ -3457,17 +3062,7 @@ function genFalcon(opts: FalconOpts): Falcon {
       // s2·h = s1 mod q, the relation f·h = g of the secret key.
       try {
         const seed = ownSeed
-          ? (() => {
-              const h = new Shake256BI()
-                .update(INTERNAL_SIGN_DERIVE_LABEL)
-                .update(ownedSk)
-                .update(pkBodyCoder.encode(hm));
-              try {
-                return h.xof(48);
-              } finally {
-                h.destroy();
-              }
-            })()
+          ? shake256OneShot(48, INTERNAL_SIGN_DERIVE_LABEL, ownedSk, pkBodyCoder.encode(hm))
           : internalOpts.random!(48);
         try {
           abytes(seed, 48, 'seed');
@@ -3521,6 +3116,9 @@ const falcon512opts = {
   FGBits: 8,
   // Compressed-s payload bytes only, excluding the detached header byte and 40-byte nonce.
   paddedLen: 625,
+  invSigma: /* @__PURE__ */ f64b(BigInt('4573606369665796042')),
+  sigmaMin: /* @__PURE__ */ f64b(BigInt('4608433670533905013')),
+  l2Bound: 34034726,
 };
 /**
  * Falcon-512 detached-signature API with the attached helper exposed as `.attached`.
@@ -3562,6 +3160,9 @@ const falcon1024opts = {
   FGBits: 8,
   // Compressed-s payload bytes only, excluding the detached header byte and 40-byte nonce.
   paddedLen: 1239,
+  invSigma: /* @__PURE__ */ f64b(BigInt('4573496814039276259')),
+  sigmaMin: /* @__PURE__ */ f64b(BigInt('4608525754002622308')),
+  l2Bound: 70265242,
 };
 /**
  * Falcon-1024 detached-signature API with the attached helper exposed as `.attached`.
@@ -3601,7 +3202,9 @@ export const falcon1024padded: Falcon = /* @__PURE__ */ (() =>
 export const __tests: any = /* @__PURE__ */ (() =>
   Object.freeze({
     BNORM_MAX,
-    COMPLEX_ROOTS: COMPLEX_ROOTS.slice(),
+    get COMPLEX_ROOTS() {
+      return getComplexRoots().slice();
+    },
     Float,
     INV_SIGMA,
     SIGMA_MIN,

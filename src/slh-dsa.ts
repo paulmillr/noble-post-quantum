@@ -185,23 +185,23 @@ export type Context = {
 
 // Internal zero-copy fast paths implemented by built-in SHAKE and SHA-2 contexts.
 type FastContext = Context & {
-  prfInto?: (out: Uint8Array, outOff: number, addr: ADRS) => void;
-  thash1Into?: (
+  prfInto: (out: Uint8Array, outOff: number, addr: ADRS) => void;
+  thash1Into: (
     out: Uint8Array,
     outOff: number,
     inp: Uint8Array,
     inpOff: number,
     addr: ADRS
   ) => void;
-  thash2Into?: (out: Uint8Array, outOff: number, inp: Uint8Array, addr: ADRS) => void;
-  forsLeafInto?: (
+  thash2Into: (out: Uint8Array, outOff: number, inp: Uint8Array, addr: ADRS) => void;
+  forsLeafInto: (
     out: Uint8Array,
     outOff: number,
     addr: ADRS,
     prfOut?: Uint8Array | null,
     prfOff?: number
   ) => void;
-  wotsChainGen?: (
+  wotsChainGen: (
     pkOut: Uint8Array,
     pkOff: number,
     sigOut: Uint8Array | null,
@@ -209,8 +209,8 @@ type FastContext = Context & {
     addr: ADRS,
     sigStep: number
   ) => void;
-  wotsChainSigOnly?: (sigOut: Uint8Array, sigOff: number, addr: ADRS, steps: number) => void;
-  wotsChainVer?: (
+  wotsChainSigOnly: (sigOut: Uint8Array, sigOff: number, addr: ADRS, steps: number) => void;
+  wotsChainVer: (
     pkOut: Uint8Array,
     pkOff: number,
     sigIn: Uint8Array,
@@ -299,7 +299,6 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
   const OFFSET_KP_ADDR1 = isComp ? 13 : 23;
   const OFFSET_CHAIN_ADDR = isComp ? 17 : 27;
   const OFFSET_TREE_INDEX = isComp ? 18 : 28;
-  const OFFSET_HASH_ADDR = isComp ? 21 : 31;
   const SUBTREE_LEN = OFFSET_TREE + 8;
   const WIDE_KP = TREE_HEIGHT > 8;
 
@@ -375,20 +374,11 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
     prfOff: number
   ): void => {
     const maxIdx = (1 << A) - 1;
-    const forsLeafInto = context.forsLeafInto;
-    const thash2Into = context.thash2Into;
+    const { forsLeafInto, thash2Into } = context;
     for (let idx = 0; ; idx++) {
       const addrOffset = idx + idxOffset;
       setIndex(leafAddr, addrOffset);
-      if (forsLeafInto) {
-        forsLeafInto(current, N, leafAddr, idx === leafIdx ? prfOut : null, prfOff);
-      } else {
-        leafAddr[OFFSET_TYPE] = AddressType.FORSPRF;
-        const prf = context.PRFaddr(leafAddr);
-        if (idx === leafIdx) copyN(prfOut, prfOff, prf, 0, N);
-        leafAddr[OFFSET_TYPE] = AddressType.FORSTREE;
-        copyN(current, N, context.thash1(prf, leafAddr), 0, N);
-      }
+      forsLeafInto(current, N, leafAddr, idx === leafIdx ? prfOut : null, prfOff);
       let h = 0;
       for (let i = idx, o = idxOffset, l = leafIdx; ; h++, i >>>= 1, l >>>= 1, o >>>= 1) {
         if (h === A) {
@@ -400,8 +390,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
         treeAddr[OFFSET_CHAIN_ADDR] = h + 1;
         setIndex(treeAddr, (i >> 1) + (o >> 1));
         copyN(current, 0, stack, h * N, N);
-        if (thash2Into) thash2Into(current, N, current, treeAddr);
-        else copyN(current, N, context.thashN(2, current, treeAddr), 0, N);
+        thash2Into(current, N, current, treeAddr);
       }
       copyN(stack, h * N, current, N, N);
     }
@@ -435,21 +424,19 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
     pkAddr[OFFSET_TYPE] = AddressType.WOTSPK;
 
     const maxIdx = (1 << TREE_HEIGHT) - 1;
-    const wotsChainGen = context.wotsChainGen;
-    const wotsChainSigOnly = context.wotsChainSigOnly;
-    const thash2Into = context.thash2Into;
+    const { wotsChainGen, wotsChainSigOnly, thash2Into } = context;
     for (let idx = 0; ; idx++) {
       const isTarget = idx === leafIdx && sigWotsOut !== null && wotsSteps !== null;
       setKeypair(leafAddr, idx);
       setKeypair(pkAddr, idx);
-      if (isTarget && skipRoot && wotsChainSigOnly) {
+      if (isTarget && skipRoot) {
         // Top hypertree layer: PK.root is already known, so only the WOTS signature (avg 7.5 steps)
         // is needed for the target leaf; skip the remaining chain steps and WOTS PK compression.
         for (let i = 0; i < WOTS_LEN; i++) {
           leafAddr[OFFSET_CHAIN_ADDR] = i;
           wotsChainSigOnly(sigWotsOut, sigWotsOff + i * N, leafAddr, wotsSteps[i]);
         }
-      } else if (wotsChainGen) {
+      } else {
         for (let i = 0; i < WOTS_LEN; i++) {
           leafAddr[OFFSET_CHAIN_ADDR] = i;
           wotsChainGen(
@@ -460,24 +447,6 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
             leafAddr,
             isTarget ? wotsSteps![i] : -1
           );
-        }
-        copyN(current, N, context.thashN(WOTS_LEN, wotsPk, pkAddr), 0, N);
-      } else {
-        for (let i = 0; i < WOTS_LEN; i++) {
-          const wotsK = isTarget ? wotsSteps![i] : -1;
-          const pkOff = i * N;
-          const pk = wotsPk.subarray(pkOff, pkOff + N);
-          leafAddr[OFFSET_CHAIN_ADDR] = i;
-          leafAddr[OFFSET_HASH_ADDR] = 0;
-          leafAddr[OFFSET_TYPE] = AddressType.WOTSPRF;
-          pk.set(context.PRFaddr(leafAddr));
-          leafAddr[OFFSET_TYPE] = AddressType.WOTS;
-          for (let k = 0; ; k++) {
-            if (k === wotsK) copyN(sigWotsOut!, sigWotsOff + pkOff, pk, 0, N);
-            if (k === W - 1) break;
-            leafAddr[OFFSET_HASH_ADDR] = k;
-            pk.set(context.thash1(pk, leafAddr));
-          }
         }
         copyN(current, N, context.thashN(WOTS_LEN, wotsPk, pkAddr), 0, N);
       }
@@ -493,8 +462,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
         treeAddr[OFFSET_CHAIN_ADDR] = h + 1;
         setIndex(treeAddr, i >> 1);
         copyN(current, 0, stack, h * N, N);
-        if (thash2Into) thash2Into(current, N, current, treeAddr);
-        else copyN(current, N, context.thashN(2, current, treeAddr), 0, N);
+        thash2Into(current, N, current, treeAddr);
       }
       copyN(stack, h * N, current, N, N);
     }
@@ -515,7 +483,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
     out: Uint8Array,
     outOff: number
   ): void => {
-    const thash2Into = context.thash2Into;
+    const { thash2Into } = context;
     if ((leafIdx & 1) !== 0) {
       copyN(buffer, N, leaf, leafOff, N);
       copyN(buffer, 0, authSrc, authOff, N);
@@ -530,19 +498,16 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       setIndex(addr, leafIdx + idxOffset);
       const aOff = authOff + (i + 1) * N;
       if ((leafIdx & 1) !== 0) {
-        if (thash2Into) thash2Into(buffer, N, buffer, addr);
-        else copyN(buffer, N, context.thashN(2, buffer, addr), 0, N);
+        thash2Into(buffer, N, buffer, addr);
         copyN(buffer, 0, authSrc, aOff, N);
       } else {
-        if (thash2Into) thash2Into(buffer, 0, buffer, addr);
-        else copyN(buffer, 0, context.thashN(2, buffer, addr), 0, N);
+        thash2Into(buffer, 0, buffer, addr);
         copyN(buffer, N, authSrc, aOff, N);
       }
     }
     addr[OFFSET_CHAIN_ADDR] = treeHeight;
     setIndex(addr, leafIdx + idxOffset);
-    if (thash2Into) thash2Into(out, outOff, buffer, addr);
-    else copyN(out, outOff, context.thashN(2, buffer, addr), 0, N);
+    thash2Into(out, outOff, buffer, addr);
   };
 
   const signCore = (msg: Uint8Array, sk: Uint8Array, opts: SigOpts): Uint8Array<ArrayBuffer> => {
@@ -646,23 +611,25 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       return SIG;
     } finally {
       context.clean();
-      if (R !== undefined) R.fill(0);
       if (ownRand) random.fill(0);
-      if (indices !== undefined) indices.fill(0);
-      wotsAddr.fill(0);
-      forsLeaf.fill(0);
-      forsTreeAddr.fill(0);
-      forsPkAddr.fill(0);
-      treeAddr.fill(0);
-      leafAddr.fill(0);
-      pkAddr.fill(0);
-      forsRoots.fill(0);
-      forsStack.fill(0);
-      htStack.fill(0);
-      current.fill(0);
-      wotsPk.fill(0);
-      wotsSteps.fill(0);
-      root.fill(0);
+      cleanBytes(
+        R,
+        indices,
+        wotsAddr,
+        forsLeaf,
+        forsTreeAddr,
+        forsPkAddr,
+        treeAddr,
+        leafAddr,
+        pkAddr,
+        forsRoots,
+        forsStack,
+        htStack,
+        current,
+        wotsPk,
+        wotsSteps,
+        root
+      );
     }
   };
 
@@ -721,13 +688,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
         return { publicKey, secretKey };
       } finally {
         context.clean();
-        topTreeAddr.fill(0);
-        wotsAddr.fill(0);
-        leafAddr.fill(0);
-        pkAddr.fill(0);
-        wotsPk.fill(0);
-        stack.fill(0);
-        current.fill(0);
+        cleanBytes(topTreeAddr, wotsAddr, leafAddr, pkAddr, wotsPk, stack, current);
         if (ownSeed) s.fill(0);
       }
     },
@@ -770,15 +731,13 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
         copyKeypairAddr(forsTreeAddr, wotsAddr);
         forsTreeAddr[OFFSET_TYPE] = AddressType.FORSTREE;
         const indices = messageToIndices(md);
-        const thash1Into = context.thash1Into;
+        const { thash1Into, wotsChainVer } = context;
         let sigOff = N;
         for (let i = 0; i < K; i++) {
           const idxOffset = i << A;
           forsTreeAddr[OFFSET_CHAIN_ADDR] = 0;
           setIndex(forsTreeAddr, indices[i] + idxOffset);
-          if (thash1Into) thash1Into(leafBuf, 0, sig, sigOff, forsTreeAddr);
-          else
-            copyN(leafBuf, 0, context.thash1(sig.subarray(sigOff, sigOff + N), forsTreeAddr), 0, N);
+          thash1Into(leafBuf, 0, sig, sigOff, forsTreeAddr);
           sigOff += N;
           computeRootInto(
             leafBuf,
@@ -802,7 +761,6 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
         // Hypertree WOTS+ verification
         treeAddr[OFFSET_TYPE] = AddressType.HASHTREE;
         wotsPkAddr[OFFSET_TYPE] = AddressType.WOTSPK;
-        const wotsChainVer = context.wotsChainVer;
         for (let i = 0; i < D; i++, tree >>= TREE_HEIGHT_BIG) {
           treeAddr[OFFSET_LAYER] = i;
           setTree(treeAddr, tree);
@@ -810,23 +768,9 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
           setKeypair(wotsAddr, leafIdx);
           copyKeypairAddr(wotsPkAddr, wotsAddr);
           chainLengthsInto(root, wotsSteps);
-          if (wotsChainVer) {
-            for (let j = 0; j < WOTS_LEN; j++) {
-              wotsAddr[OFFSET_CHAIN_ADDR] = j;
-              wotsChainVer(wotsPk, j * N, sig, sigOff + j * N, wotsAddr, wotsSteps[j]);
-            }
-          } else {
-            for (let j = 0; j < WOTS_LEN; j++) {
-              wotsAddr[OFFSET_CHAIN_ADDR] = j;
-              const start = wotsSteps[j];
-              const pkOff = j * N;
-              const out = wotsPk.subarray(pkOff, pkOff + N);
-              copyN(wotsPk, pkOff, sig, sigOff + pkOff, N);
-              for (let k = start; k < W - 1; k++) {
-                wotsAddr[OFFSET_HASH_ADDR] = k;
-                out.set(context.thash1(out, wotsAddr));
-              }
-            }
+          for (let j = 0; j < WOTS_LEN; j++) {
+            wotsAddr[OFFSET_CHAIN_ADDR] = j;
+            wotsChainVer(wotsPk, j * N, sig, sigOff + j * N, wotsAddr, wotsSteps[j]);
           }
           sigOff += WOTS_BYTES;
           leafBuf.set(context.thashN(WOTS_LEN, wotsPk, wotsPkAddr));
@@ -1172,14 +1116,7 @@ const genShake =
       clean: () => {
         h0.destroy();
         h0tmp.destroy();
-        s.fill(0);
-        t.fill(0);
-        tpl1.fill(0);
-        tplPrf.fill(0);
-        tpl2.fill(0);
-        chainTpl.fill(0);
-        thashOut.fill(0);
-        prfOut.fill(0);
+        cleanBytes(s, t, tpl1, tplPrf, tpl2, chainTpl, thashOut, prfOut);
       },
     };
   };
@@ -1364,11 +1301,11 @@ class FastSHA256 {
     addr[21] = 0;
     addr[9] = AddressType.WOTSPRF;
     const S = this.compressPrf(addr);
+    addr[9] = AddressType.WOTS;
     if (steps === 0) {
       writeWordsBE(sigOut, sigOff, S, this.words);
       return;
     }
-    addr[9] = AddressType.WOTS;
     this.runWotsLoop(sigOut, sigOff, null, 0, addr, 0, steps, -1, S);
   }
 
@@ -1390,10 +1327,7 @@ class FastSHA256 {
   }
 
   clean(): void {
-    this.S.fill(0);
-    this.initS.fill(0);
-    this.W.fill(0);
-    this.prfW.fill(0);
+    cleanBytes(this.S, this.initS, this.W, this.prfW);
     this.sk5Lo = 0;
   }
 }
@@ -1443,8 +1377,7 @@ class FastSHA512 extends _SHA512 {
   }
 
   clean(): void {
-    this.initS.fill(0);
-    this.blk.fill(0);
+    cleanBytes(this.initS, this.blk);
     this.roundClean();
     this.destroy();
   }
@@ -1537,9 +1470,7 @@ const genSha =
         if (fast512 !== null) fast512.clean();
         h1ps.destroy();
         h1tmp.destroy();
-        h0out.fill(0);
-        h1out.fill(0);
-        prfOut.fill(0);
+        cleanBytes(h0out, h1out, prfOut);
       },
     };
   };

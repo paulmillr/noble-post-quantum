@@ -53,6 +53,7 @@ const {
   compressPack11,
   unpackDecompress11,
   newSponge,
+  cleanSponge,
   sampleNTT,
   cbd2,
   cbd3,
@@ -404,7 +405,55 @@ describe('ML-KEM', () => {
         eql([out[N - 1], out[2 * N]], [0x5a5a5a5a, 0x5a5a5a5a], `sampleNTT ${wantTag} OOB write`);
         eql(out.subarray(N, 2 * N), refSampleNTT(rho, x, y), `sampleNTT mismatch for ${wantTag}`);
       }
-      sp.b.fill(0);
+      // Also pin the j <= 240 branchless fast-path guard (16 candidates per 3-lane group):
+      // j = 240 with all 16 accepted (writes up to off+255), j = 240 with 15 accepted + 16th
+      // rejected (overwrites off+255 on the next group), and j = 241 entering the guarded tail.
+      const groupCases: [string, number, number, number][] = [
+        ['240:all16', 339, 0, 0],
+        ['240:15rej16', 3127, 0, 0],
+        ['241:tail', 4, 0, 0],
+      ];
+      for (const [wantTag, t, x, y] of groupCases) {
+        rho.fill(0);
+        rho[0] = t & 0xff;
+        rho[1] = (t >> 8) & 0xff;
+        rho[2] = (t >> 16) & 0xff;
+        const h = shake128.create({}).update(rho).update(Uint8Array.of(x, y));
+        const blk = new Uint8Array(168);
+        let j = 0;
+        let hit = '';
+        while (j < N) {
+          h.xofInto(blk);
+          for (let g = 0; g < 7 && j < N; g++) {
+            const startJ = j;
+            let acc = 0;
+            let lastAcc = false;
+            for (let k = 0; k < 8; k++) {
+              const p = g * 24 + k * 3;
+              const d1 = blk[p] | ((blk[p + 1] & 0x0f) << 8);
+              const d2 = (blk[p + 1] >> 4) | (blk[p + 2] << 4);
+              if (d1 < Q) {
+                acc++;
+                if (j < N) j++;
+              }
+              lastAcc = d2 < Q;
+              if (d2 < Q) {
+                acc++;
+                if (j < N) j++;
+              }
+            }
+            if (startJ === 240 && acc === 16) hit = '240:all16';
+            if (startJ === 240 && acc === 15 && !lastAcc) hit = '240:15rej16';
+            if (startJ === 241) hit = '241:tail';
+          }
+        }
+        eql(hit, wantTag, `tuple ${t} did not hit expected group state ${wantTag}`);
+        out.fill(0x5a5a5a5a);
+        sampleNTT(sp, out, N, rho, x, y);
+        eql([out[N - 1], out[2 * N]], [0x5a5a5a5a, 0x5a5a5a5a], `sampleNTT ${wantTag} OOB write`);
+        eql(out.subarray(N, 2 * N), refSampleNTT(rho, x, y), `sampleNTT mismatch for ${wantTag}`);
+      }
+      cleanSponge(sp);
     });
 
     it('selectKey: exact constant-time selection for diff = 0 and all single-bit diffs', () => {

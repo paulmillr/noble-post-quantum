@@ -13,8 +13,6 @@
  *   hash families, in-place buffer aliasing, non-zero offsets with poisoned neighbors, boundary
  *   WOTS steps (`sigStep in {-1, 0, 1, 14, 15}`, `start in {0, 1, 14, 15}`), and extreme address
  *   fields (`WIDE_KP` keypair >= 256, 64-bit tree index with bit 63 set);
- * - byte-for-byte parity between the fast-path `FastContext` hooks and the generic `Context`
- *   fallback path inside `gen()`;
  * - byte-for-byte differential parity against the pre-optimization implementation kept in
  *   test/misc/reference-slhdsa.ts across keygen, getPublicKey, sign, and verify.
  */
@@ -39,15 +37,13 @@ import {
   slh_dsa_shake_192s,
   slh_dsa_shake_256f,
   slh_dsa_shake_256s,
-  type Context,
-  type SphincsOpts,
 } from '../src/slh-dsa.ts';
 import { equalBytes, randomBytes } from '../src/utils.ts';
 import * as reference from './misc/reference-slhdsa.ts';
 
 const SLOW = ['1', 'true'].includes(process.env.SLOW_TESTS);
 
-const { AddressType, SHAKE_SIMPLE, SHA256_SIMPLE, SHA512_SIMPLE, bytesToBigIntBE, gen } = __tests;
+const { AddressType, SHAKE_SIMPLE, SHA256_SIMPLE, SHA512_SIMPLE, bytesToBigIntBE } = __tests;
 
 const rngBytes = (rnd: () => number, len: number): Uint8Array =>
   Uint8Array.from({ length: len }, () => Math.floor(rnd() * 256));
@@ -291,6 +287,11 @@ describe('SLH-DSA', () => {
                 sigBuf.fill(0x5a);
                 ctx.wotsChainSigOnly(sigBuf, N, wotsAddr, sigStep);
                 eql(
+                  wotsAddr[hash.isCompressed ? 9 : 19],
+                  AddressType.WOTS,
+                  `wotsChainSigOnly addr type ${sigStep}`
+                );
+                eql(
                   [sigBuf[N - 1], sigBuf[2 * N]],
                   [0x5a, 0x5a],
                   `wotsChainSigOnly neighbours ${sigStep}`
@@ -325,7 +326,7 @@ describe('SLH-DSA', () => {
     }
   });
 
-  describe('64-bit tree decoding & generic Context fallback parity', () => {
+  describe('64-bit tree decoding', () => {
     it('bytesToBigIntBE preserves full 64-bit values (incl. bit 63 set) at non-zero offsets', () => {
       const buf = Uint8Array.of(
         0xaa,
@@ -349,46 +350,6 @@ describe('SLH-DSA', () => {
       );
       eql(bytesToBigIntBE(buf, 1, 8), 0xffffffffffffffffn);
       eql(bytesToBigIntBE(buf, 9, 8), 0x8000000000000001n);
-    });
-
-    it('generic Context fallback (without optional FastContext hooks) matches fast path byte-for-byte', () => {
-      const stripFast = (hashOpts: { isCompressed: boolean; getContext: any }) => ({
-        isCompressed: hashOpts.isCompressed,
-        getContext: (opts: SphincsOpts) => {
-          const mk = hashOpts.getContext(opts);
-          return (pubSeed: Uint8Array, skSeed?: Uint8Array): Context => {
-            const c = mk(pubSeed, skSeed);
-            return {
-              PRFaddr: c.PRFaddr,
-              PRFmsg: c.PRFmsg,
-              Hmsg: c.Hmsg,
-              thash1: c.thash1,
-              thashN: c.thashN,
-              clean: c.clean,
-            };
-          };
-        },
-      });
-      // Exercise SHAKE-128f, SHA2-128f (SHA-256), and SHA2-192f (SHA-256 + SHA-512).
-      const cases = [
-        { name: 'shake_128f', opts: PARAMS['128f'], hash: SHAKE_SIMPLE, fast: slh_dsa_shake_128f },
-        { name: 'sha2_128f', opts: PARAMS['128f'], hash: SHA256_SIMPLE, fast: slh_dsa_sha2_128f },
-        { name: 'sha2_192f', opts: PARAMS['192f'], hash: SHA512_SIMPLE, fast: slh_dsa_sha2_192f },
-      ];
-      for (const { name, opts, hash, fast } of cases) {
-        const generic = gen(opts, stripFast(hash));
-        const seed = randomBytes(fast.lengths.seed!);
-        const kFast = fast.keygen(seed);
-        const kGen = generic.keygen(seed);
-        eql(kFast.publicKey, kGen.publicKey, `${name} keygen pk`);
-        eql(kFast.secretKey, kGen.secretKey, `${name} keygen sk`);
-        const msg = randomBytes(37);
-        const sigFast = fast.sign(msg, kFast.secretKey, { extraEntropy: false });
-        const sigGen = generic.sign(msg, kGen.secretKey, { extraEntropy: false });
-        eql(sigFast, sigGen, `${name} sign`);
-        eql(fast.verify(sigFast, msg, kFast.publicKey), true, `${name} fast verify`);
-        eql(generic.verify(sigFast, msg, kGen.publicKey), true, `${name} generic verify`);
-      }
     });
   });
 
