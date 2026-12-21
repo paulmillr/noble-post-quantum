@@ -30,7 +30,7 @@
 import { hmac } from '@noble/hashes/hmac.js';
 import { _SHA512, sha256, sha512 } from '@noble/hashes/sha2.js';
 import { shake256 } from '@noble/hashes/sha3.js';
-import { concatBytes, type CHash } from '@noble/hashes/utils.js';
+import { abool, concatBytes, type CHash } from '@noble/hashes/utils.js';
 import {
   copyN,
   copyState8,
@@ -48,7 +48,9 @@ import {
 } from './_hashes.ts';
 import {
   abytes,
+  aobject,
   checkHash,
+  checkOptKeys,
   cleanBytes,
   equalBytes,
   getMask,
@@ -139,6 +141,8 @@ export type ADRS = Uint8Array;
  * `PRFaddr` reuses its own output buffer. With SHAKE, `thash1` and `thashN` share a second
  * output buffer. With SHA-2, each has its own. Copy a result before another call overwrites
  * its buffer. `clean()` wipes these buffers along with the hash states.
+ * Results are typed as plain `Uint8Array`, like the other inputs of this library: a custom
+ * context passed to {@link createSlhDsa} returns them to noble.
  */
 export type Context = {
   /**
@@ -146,7 +150,7 @@ export type Context = {
    * @param addr - Address bytes.
    * @returns PRF output bytes (scratch view; copy to retain).
    */
-  PRFaddr: (addr: ADRS) => Uint8Array<ArrayBuffer>;
+  PRFaddr: (addr: ADRS) => Uint8Array;
   /**
    * Derive the randomized message hash prefix.
    * @param skPRF - Secret PRF seed.
@@ -154,7 +158,7 @@ export type Context = {
    * @param msg - Message bytes.
    * @returns PRF output bytes.
    */
-  PRFmsg: (skPRF: Uint8Array, random: Uint8Array, msg: Uint8Array) => Uint8Array<ArrayBuffer>;
+  PRFmsg: (skPRF: Uint8Array, random: Uint8Array, msg: Uint8Array) => Uint8Array;
   /**
    * Hash one randomized message transcript.
    * @param R - Randomized message prefix.
@@ -163,14 +167,14 @@ export type Context = {
    * @param outLen - Output length in bytes.
    * @returns Transcript hash bytes.
    */
-  Hmsg: (R: Uint8Array, pk: Uint8Array, m: Uint8Array, outLen: number) => Uint8Array<ArrayBuffer>;
+  Hmsg: (R: Uint8Array, pk: Uint8Array, m: Uint8Array, outLen: number) => Uint8Array;
   /**
    * Tweakable hash over one input block.
    * @param input - Input block.
    * @param addr - Address bytes.
    * @returns Hash output bytes.
    */
-  thash1: (input: Uint8Array, addr: ADRS) => Uint8Array<ArrayBuffer>;
+  thash1: (input: Uint8Array, addr: ADRS) => Uint8Array;
   /**
    * Tweakable hash over multiple input blocks.
    * @param blocks - Number of input blocks.
@@ -178,7 +182,7 @@ export type Context = {
    * @param addr - Address bytes.
    * @returns Hash output bytes.
    */
-  thashN: (blocks: number, input: Uint8Array, addr: ADRS) => Uint8Array<ArrayBuffer>;
+  thashN: (blocks: number, input: Uint8Array, addr: ADRS) => Uint8Array;
   /** Wipe any buffered hash state for the current context. */
   clean: () => void;
 };
@@ -840,6 +844,138 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       });
     },
   });
+}
+
+// Option keys of `createSlhDsa`. A misspelled `isCompressed` must throw: read as absent, it would
+// silently select the other address layout and give other keys.
+const HASH_OPT_KEYS = /* @__PURE__ */ Object.freeze(['isCompressed', 'getContext'] as const);
+
+// Builds the fast-path hooks that `gen` requires from the six `Context` functions of a custom
+// instantiation. Each hook makes the same `PRFaddr`, `thash1` and `thashN` calls, with the same
+// addresses, as the fused hooks of the built-in contexts, and leaves `addr` with the same type.
+// Calls go through `ctx`, so a context written as a class keeps its `this`.
+const genericHooks =
+  (getContext: GetContext, isCompressed: boolean): GetContext =>
+  (opts: SphincsOpts) => {
+    const { N, W } = opts;
+    const OFFSET_TYPE = isCompressed ? 9 : 19;
+    const OFFSET_HASH_ADDR = isCompressed ? 21 : 31;
+    const getKeyContext = getContext(opts);
+    return (pubSeed: Uint8Array, skSeed?: Uint8Array): FastContext => {
+      const ctx = getKeyContext(pubSeed, skSeed);
+      // Check each output length (FIPS 205 Section 4.1: N bytes, `outLen` for Hmsg). Without the
+      // check, `copyN` pads a short output with zeros: a 20-byte hash with N = 24 gives secret
+      // values that end with 4 zero bytes, and signatures that fail to verify, with no error.
+      const PRFaddr = (addr: ADRS) => abytes(ctx.PRFaddr(addr), N, 'PRFaddr output');
+      const thash1 = (input: Uint8Array, addr: ADRS) =>
+        abytes(ctx.thash1(input, addr), N, 'thash1 output');
+      const thashN = (blocks: number, input: Uint8Array, addr: ADRS) =>
+        abytes(ctx.thashN(blocks, input, addr), N, 'thashN output');
+      // WOTS+ chain: hash `buf[off..off+N]` in place with F, for steps `start` to `end - 1`.
+      const chain = (buf: Uint8Array, off: number, addr: ADRS, start: number, end: number) => {
+        const value = buf.subarray(off, off + N);
+        for (let k = start; k < end; k++) {
+          addr[OFFSET_HASH_ADDR] = k;
+          copyN(value, 0, thash1(value, addr), 0, N);
+        }
+      };
+      // WOTS+ secret value of one chain: PRF under the WOTS_PRF address type.
+      const wotsSecret = (out: Uint8Array, off: number, addr: ADRS) => {
+        addr[OFFSET_HASH_ADDR] = 0;
+        addr[OFFSET_TYPE] = AddressType.WOTSPRF;
+        copyN(out, off, PRFaddr(addr), 0, N);
+        addr[OFFSET_TYPE] = AddressType.WOTS;
+      };
+      // A context may return its outputs in one reused buffer, as `Context` allows. So a function
+      // never gets back a buffer that the context returned: it could overwrite its own input
+      // while it builds the next one. Hence the copies of R and of the FORS secret value below.
+      return {
+        PRFaddr,
+        // `gen` passes R on to `Hmsg`.
+        PRFmsg: (skPRF, random, msg) =>
+          abytes(ctx.PRFmsg(skPRF, random, msg), N, 'PRFmsg output').slice(),
+        Hmsg: (R, pk, m, outLen) => abytes(ctx.Hmsg(R, pk, m, outLen), outLen, 'Hmsg output'),
+        thash1,
+        thashN,
+        clean: () => ctx.clean(),
+        prfInto: (out, outOff, addr) => copyN(out, outOff, PRFaddr(addr), 0, N),
+        thash1Into: (out, outOff, inp, inpOff, addr) =>
+          copyN(out, outOff, thash1(inp.subarray(inpOff, inpOff + N), addr), 0, N),
+        thash2Into: (out, outOff, inp, addr) => copyN(out, outOff, thashN(2, inp, addr), 0, N),
+        forsLeafInto: (out, outOff, addr, prfOut = null, prfOff = 0) => {
+          // The FORS secret value goes to `out` first; F then reads it from `out`.
+          addr[OFFSET_TYPE] = AddressType.FORSPRF;
+          copyN(out, outOff, PRFaddr(addr), 0, N);
+          if (prfOut !== null) copyN(prfOut, prfOff, out, outOff, N);
+          addr[OFFSET_TYPE] = AddressType.FORSTREE;
+          copyN(out, outOff, thash1(out.subarray(outOff, outOff + N), addr), 0, N);
+        },
+        wotsChainGen: (pkOut, pkOff, sigOut, sigOff, addr, sigStep) => {
+          // Hash up to the signature step, copy the value into the signature, then finish.
+          wotsSecret(pkOut, pkOff, addr);
+          const sigAt = sigOut === null ? 0 : sigStep;
+          chain(pkOut, pkOff, addr, 0, sigAt);
+          if (sigOut !== null) copyN(sigOut, sigOff, pkOut, pkOff, N);
+          chain(pkOut, pkOff, addr, sigAt, W - 1);
+        },
+        wotsChainSigOnly: (sigOut, sigOff, addr, steps) => {
+          wotsSecret(sigOut, sigOff, addr);
+          chain(sigOut, sigOff, addr, 0, steps);
+        },
+        wotsChainVer: (pkOut, pkOff, sigIn, sigOff, addr, start) => {
+          copyN(pkOut, pkOff, sigIn, sigOff, N);
+          chain(pkOut, pkOff, addr, start, W - 1);
+        },
+      };
+    };
+  };
+
+/**
+ * Builds SLH-DSA over a caller-supplied instantiation of the six FIPS 205 hash functions
+ * (Section 4.1), e.g. a hash that a constrained verifier computes cheaply.
+ * Only the built-in SHA2 and SHAKE sets follow FIPS 205. A custom instantiation is the caller's
+ * responsibility, including its strength: `securityLevel` reports the parameter set, not the hash.
+ * Use a seed with one instantiation only: FIPS 205 Section 3.1 requires fresh seeds.
+ * Each function must not change its inputs, and must return exactly N bytes (`Hmsg`: `outLen`).
+ * It may reuse its output buffer. {@link Context} may change between versions.
+ * @param opts - One of the parameter sets in {@link PARAMS}. See {@link SphincsOpts}.
+ * @param hashOpts - Hash instantiation. See {@link SphincsHashOpts}. `isCompressed` defaults to
+ * `false`.
+ * @returns SLH-DSA signer for this parameter set and hash instantiation.
+ * @throws On wrong argument types. {@link TypeError}
+ * @throws If `opts` is not one of the `PARAMS` sets. {@link Error}
+ * @example
+ * Rebuild SLH-DSA-SHAKE-128f (FIPS 205 Section 11.1) with plain `@noble/hashes`.
+ * ```ts
+ * import { shake256 } from '@noble/hashes/sha3.js';
+ * import { createSlhDsa, PARAMS, type GetContext } from '@noble/post-quantum/slh-dsa.js';
+ * const shake = (dkLen: number, ...parts: Uint8Array[]) => {
+ *   const h = shake256.create({ dkLen });
+ *   for (const part of parts) h.update(part);
+ *   return h.digest();
+ * };
+ * const getContext: GetContext = ({ N }) => (pkSeed, skSeed) => ({
+ *   PRFaddr: (adrs) => shake(N, pkSeed, adrs, skSeed!),
+ *   PRFmsg: (skPRF, random, msg) => shake(N, skPRF, random, msg),
+ *   Hmsg: (R, pk, msg, outLen) => shake(outLen, R, pk, msg),
+ *   thash1: (input, adrs) => shake(N, pkSeed, adrs, input),
+ *   thashN: (_blocks, input, adrs) => shake(N, pkSeed, adrs, input),
+ *   clean: () => {},
+ * });
+ * const slh = createSlhDsa(PARAMS['128f'], { getContext }); // same keys as slh_dsa_shake_128f
+ * const { secretKey, publicKey } = slh.keygen();
+ * ```
+ */
+export function createSlhDsa(opts: SphincsOpts, hashOpts: SphincsHashOpts): SphincsSigner {
+  // `gen` relies on the values of FIPS 205 Table 2, e.g. len2 = 3 (FIPS 205 Section 3.1).
+  if (!Object.values(PARAMS).includes(opts))
+    throw new Error('"opts" expected one of the PARAMS sets');
+  aobject(hashOpts, 'hashOpts');
+  const { isCompressed = false, getContext } = checkOptKeys(hashOpts, HASH_OPT_KEYS);
+  abool(isCompressed, 'hashOpts.isCompressed');
+  if (typeof getContext !== 'function')
+    throw new TypeError('"hashOpts.getContext" expected function, got type=' + typeof getContext);
+  return gen(opts, { isCompressed, getContext: genericHooks(getContext, isCompressed) });
 }
 
 // FIPS 205 §11.1 SHAKE instantiation keeping single-block states natively in BI+LC form.

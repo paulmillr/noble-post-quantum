@@ -157,6 +157,11 @@ Hash-based digital signature algorithm, defined in [FIPS-205](https://nvlpubs.ni
 `sign` / `verify` accept the same optional `context`, `extraEntropy` and `prehash(hash)`
 (HashSLH-DSA) parameters as ML-DSA. With `extraEntropy: false`, signing is deterministic.
 
+`createSlhDsa(PARAMS['128s'], { getContext })` builds SLH-DSA over another hash, from the six
+functions of FIPS 205 Section 4.1: for example, a hash that a verifier computes cheaply. Only the
+built-in SHA2 and SHAKE sets follow FIPS 205: a custom instantiation is the caller's
+responsibility.
+
 ### Falcon signatures
 
 ```ts
