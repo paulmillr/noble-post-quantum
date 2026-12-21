@@ -52,6 +52,7 @@ import {
   checkHash,
   checkOptKeys,
   cleanBytes,
+  copyBytes,
   equalBytes,
   getMask,
   getMessage,
@@ -891,9 +892,10 @@ const genericHooks =
       // while it builds the next one. Hence the copies of R and of the FORS secret value below.
       return {
         PRFaddr,
-        // `gen` passes R on to `Hmsg`.
+        // `gen` passes R on to `Hmsg`. Use `copyBytes`, not `slice()`: on a Node.js Buffer,
+        // `slice()` returns a view of the same memory, not a copy.
         PRFmsg: (skPRF, random, msg) =>
-          abytes(ctx.PRFmsg(skPRF, random, msg), N, 'PRFmsg output').slice(),
+          copyBytes(abytes(ctx.PRFmsg(skPRF, random, msg), N, 'PRFmsg output')),
         Hmsg: (R, pk, m, outLen) => abytes(ctx.Hmsg(R, pk, m, outLen), outLen, 'Hmsg output'),
         thash1,
         thashN,

@@ -25,6 +25,7 @@ import { bytesToHex, concatBytes } from '@noble/hashes/utils.js';
 import { makeRng } from '@paulmillr/jsbt/random.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual as eql, throws } from 'node:assert';
+import { Buffer } from 'node:buffer';
 import {
   __tests,
   createSlhDsa,
@@ -454,39 +455,49 @@ describe('SLH-DSA', () => {
 
     it('accepts a context that returns its outputs in one reused buffer', () => {
       // FIPS 205 §11.1 functions that build each input in one buffer, which also holds their
-      // output. A function that got this buffer back as input would overwrite it first.
-      const oneBuffer: GetContext = (opts) => (pkSeed, skSeed) => {
-        const { N } = opts;
-        const buf = new Uint8Array(N + 32 + N); // PK.seed || ADRS || value
-        const hash = (adrs: Uint8Array, value: Uint8Array) => {
-          buf.set(pkSeed, 0);
-          buf.set(adrs, N);
-          buf.set(value, N + 32);
-          buf.set(shake(N, buf), 0);
-          return buf.subarray(0, N);
-        };
-        return {
-          ...shakeContext(opts)(pkSeed, skSeed),
-          PRFaddr: (adrs) => hash(adrs, skSeed!),
-          PRFmsg: (skPRF, random, msg) => {
-            buf.set(shake(N, skPRF, random, msg), 0);
-            return buf.subarray(0, N);
-          },
-          Hmsg: (R, pk, msg, outLen) => {
+      // output. A function that got this buffer back as input would overwrite it first. The
+      // buffer is also a Node.js Buffer, whose `slice()` returns a view instead of a copy.
+      const oneBuffer =
+        (alloc: (len: number) => Uint8Array): GetContext =>
+        (opts) =>
+        (pkSeed, skSeed) => {
+          const { N } = opts;
+          const buf = alloc(N + 32 + N); // PK.seed || ADRS || value
+          const hash = (adrs: Uint8Array, value: Uint8Array) => {
             buf.set(pkSeed, 0);
-            return shake(outLen, R, pk, msg);
-          },
-          thash1: (input, adrs) => hash(adrs, input),
+            buf.set(adrs, N);
+            buf.set(value, N + 32);
+            buf.set(shake(N, buf), 0);
+            return buf.subarray(0, N);
+          };
+          return {
+            ...shakeContext(opts)(pkSeed, skSeed),
+            PRFaddr: (adrs) => hash(adrs, skSeed!),
+            PRFmsg: (skPRF, random, msg) => {
+              buf.set(shake(N, skPRF, random, msg), 0);
+              return buf.subarray(0, N);
+            },
+            Hmsg: (R, pk, msg, outLen) => {
+              buf.set(pkSeed, 0);
+              return shake(outLen, R, pk, msg);
+            },
+            thash1: (input, adrs) => hash(adrs, input),
+          };
         };
-      };
-      const custom = createSlhDsa(PARAMS['128f'], { getContext: oneBuffer });
       const seed = randomBytes(slh_dsa_shake_128f.lengths.seed!);
       const keys = slh_dsa_shake_128f.keygen(seed);
-      eql(custom.keygen(seed), keys);
       const msg = randomBytes(37);
       const sig = slh_dsa_shake_128f.sign(msg, keys.secretKey, { extraEntropy: false });
-      eql(custom.sign(msg, keys.secretKey, { extraEntropy: false }), sig);
-      eql(custom.verify(sig, msg, keys.publicKey), true);
+      const allocs = {
+        Uint8Array: (len: number) => new Uint8Array(len),
+        Buffer: (len: number) => Buffer.alloc(len),
+      };
+      for (const [name, alloc] of Object.entries(allocs)) {
+        const custom = createSlhDsa(PARAMS['128f'], { getContext: oneBuffer(alloc) });
+        eql(custom.keygen(seed), keys, `${name} keygen`);
+        eql(custom.sign(msg, keys.secretKey, { extraEntropy: false }), sig, `${name} sign`);
+        eql(custom.verify(sig, msg, keys.publicKey), true, `${name} verify`);
+      }
     });
   });
 
