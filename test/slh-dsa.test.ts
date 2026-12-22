@@ -454,34 +454,29 @@ describe('SLH-DSA', () => {
     });
 
     it('accepts a context that returns its outputs in one reused buffer', () => {
-      // FIPS 205 §11.1 functions that build each input in one buffer, which also holds their
-      // output. A function that got this buffer back as input would overwrite it first. The
-      // buffer is also a Node.js Buffer, whose `slice()` returns a view instead of a copy.
+      // All functions share one output buffer and overwrite it before reading their inputs, so
+      // an output passed back as an input fails. With a Node.js Buffer, `slice()` is also a view.
       const oneBuffer =
         (alloc: (len: number) => Uint8Array): GetContext =>
         (opts) =>
         (pkSeed, skSeed) => {
-          const { N } = opts;
-          const buf = alloc(N + 32 + N); // PK.seed || ADRS || value
-          const hash = (adrs: Uint8Array, value: Uint8Array) => {
-            buf.set(pkSeed, 0);
-            buf.set(adrs, N);
-            buf.set(value, N + 32);
-            buf.set(shake(N, buf), 0);
-            return buf.subarray(0, N);
-          };
+          const ctx = shakeContext(opts)(pkSeed, skSeed);
+          const buf = alloc(64);
+          const reuse =
+            <T extends unknown[]>(fn: (...args: T) => Uint8Array) =>
+            (...args: T) => {
+              buf.fill(0xaa);
+              const out = fn(...args);
+              buf.set(out);
+              return buf.subarray(0, out.length);
+            };
           return {
-            ...shakeContext(opts)(pkSeed, skSeed),
-            PRFaddr: (adrs) => hash(adrs, skSeed!),
-            PRFmsg: (skPRF, random, msg) => {
-              buf.set(shake(N, skPRF, random, msg), 0);
-              return buf.subarray(0, N);
-            },
-            Hmsg: (R, pk, msg, outLen) => {
-              buf.set(pkSeed, 0);
-              return shake(outLen, R, pk, msg);
-            },
-            thash1: (input, adrs) => hash(adrs, input),
+            PRFaddr: reuse(ctx.PRFaddr),
+            PRFmsg: reuse(ctx.PRFmsg),
+            Hmsg: reuse(ctx.Hmsg),
+            thash1: reuse(ctx.thash1),
+            thashN: reuse(ctx.thashN),
+            clean: () => buf.fill(0),
           };
         };
       const seed = randomBytes(slh_dsa_shake_128f.lengths.seed!);

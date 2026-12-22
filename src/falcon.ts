@@ -2851,7 +2851,12 @@ function genFalcon(opts: FalconOpts): Falcon {
     if (so.context !== undefined) throw new Error('context is not supported');
     if (so.random !== undefined && typeof so.random !== 'function')
       throw new TypeError('"opts.random" expected function, got type=' + typeof so.random);
-    if (so.random !== undefined) return coinsFromRandom(so.random);
+    if (so.random !== undefined) {
+      const { random } = so;
+      // The hook owns its outputs: it may reuse one buffer for both calls, and signRaw wipes the
+      // seed. Copy each output before the next call.
+      return coinsFromRandom((len) => copyBytes(random(len)));
+    }
     if (so.extraEntropy === undefined) return coinsFromRandom(randomBytes);
     const entropy = so.extraEntropy === false ? undefined : so.extraEntropy;
     if (entropy !== undefined) abytes(entropy, 48, 'opts.extraEntropy');

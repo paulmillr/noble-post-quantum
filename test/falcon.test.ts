@@ -4,6 +4,7 @@ import { shake256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual, notDeepStrictEqual, throws } from 'node:assert';
+import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { createReadStream, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -361,6 +362,25 @@ describe('Falcon', () => {
         detached.verify(padded.sign(msg, secretKey, { random: rnd }), msg, publicKey),
         false
       );
+    }
+  });
+  it('random hook owns its output buffers', () => {
+    const msg = hexToBytes('68656c6c6f00');
+    for (const f of [falcon.falcon512, falcon.falcon512padded]) {
+      const { publicKey, secretKey } = f.keygen(new Uint8Array(48).fill(1));
+      const expected = f.sign(msg, secretKey, { random: (len) => new Uint8Array(len).fill(len) });
+      deepStrictEqual(f.verify(expected, msg, publicKey), true);
+      // One buffer for both the nonce and the seed. `Buffer.slice()` would return a view of it.
+      for (const buf of [new Uint8Array(48), Buffer.alloc(48)]) {
+        const random = (len) => buf.fill(len).subarray(0, len);
+        deepStrictEqual(f.sign(msg, secretKey, { random }), expected);
+      }
+      // Signing must not wipe the caller's seed: the next signature would use zeros.
+      const seed = new Uint8Array(48).fill(48);
+      const random = (len) => (len === 48 ? seed : new Uint8Array(len).fill(len));
+      deepStrictEqual(f.sign(msg, secretKey, { random }), expected);
+      deepStrictEqual(f.sign(msg, secretKey, { random }), expected);
+      deepStrictEqual(seed, new Uint8Array(48).fill(48));
     }
   });
   it('attached/open rejects uniformly', () => {

@@ -8,6 +8,9 @@
     - ml-dsa: +15%
     - ml-kem: +16% keygen, +8% encapsulate
 - Reduce bundle size (gzip): -31% falcon, -8% ml-dsa, -2.5% ml-kem and slh-dsa
+- slh-dsa: add `createSlhDsa`, which builds SLH-DSA over custom hash functions
+- falcon: fix signing with a `random` hook that reuses its output buffer: signatures were invalid.
+  Signing also no longer wipes the bytes returned by the hook
 - Hardening
 - Upgraded noble dependencies to 2.5.1
 

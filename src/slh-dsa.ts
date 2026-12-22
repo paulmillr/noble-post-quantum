@@ -142,8 +142,6 @@ export type ADRS = Uint8Array;
  * `PRFaddr` reuses its own output buffer. With SHAKE, `thash1` and `thashN` share a second
  * output buffer. With SHA-2, each has its own. Copy a result before another call overwrites
  * its buffer. `clean()` wipes these buffers along with the hash states.
- * Results are typed as plain `Uint8Array`, like the other inputs of this library: a custom
- * context passed to {@link createSlhDsa} returns them to noble.
  */
 export type Context = {
   /**
@@ -847,14 +845,13 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
   });
 }
 
-// Option keys of `createSlhDsa`. A misspelled `isCompressed` must throw: read as absent, it would
-// silently select the other address layout and give other keys.
 const HASH_OPT_KEYS = /* @__PURE__ */ Object.freeze(['isCompressed', 'getContext'] as const);
 
-// Builds the fast-path hooks that `gen` requires from the six `Context` functions of a custom
-// instantiation. Each hook makes the same `PRFaddr`, `thash1` and `thashN` calls, with the same
-// addresses, as the fused hooks of the built-in contexts, and leaves `addr` with the same type.
-// Calls go through `ctx`, so a context written as a class keeps its `this`.
+// Builds the hooks required by `gen` from the six `Context` functions of a custom instantiation,
+// with the same calls and addresses as the fused built-in hooks.
+// - Output lengths are checked: `copyN` would silently zero-pad short ones, including secrets.
+// - A context may reuse its output buffers, so its outputs are copied before the next call and
+//   are never passed back to it as inputs.
 const genericHooks =
   (getContext: GetContext, isCompressed: boolean): GetContext =>
   (opts: SphincsOpts) => {
@@ -864,66 +861,56 @@ const genericHooks =
     const getKeyContext = getContext(opts);
     return (pubSeed: Uint8Array, skSeed?: Uint8Array): FastContext => {
       const ctx = getKeyContext(pubSeed, skSeed);
-      // Check each output length (FIPS 205 Section 4.1: N bytes, `outLen` for Hmsg). Without the
-      // check, `copyN` pads a short output with zeros: a 20-byte hash with N = 24 gives secret
-      // values that end with 4 zero bytes, and signatures that fail to verify, with no error.
-      const PRFaddr = (addr: ADRS) => abytes(ctx.PRFaddr(addr), N, 'PRFaddr output');
-      const thash1 = (input: Uint8Array, addr: ADRS) =>
+      const PRFaddr: Context['PRFaddr'] = (addr) => abytes(ctx.PRFaddr(addr), N, 'PRFaddr output');
+      const thash1: Context['thash1'] = (input, addr) =>
         abytes(ctx.thash1(input, addr), N, 'thash1 output');
-      const thashN = (blocks: number, input: Uint8Array, addr: ADRS) =>
+      const thashN: Context['thashN'] = (blocks, input, addr) =>
         abytes(ctx.thashN(blocks, input, addr), N, 'thashN output');
-      // WOTS+ chain: hash `buf[off..off+N]` in place with F, for steps `start` to `end - 1`.
+      const prfInto: FastContext['prfInto'] = (out, outOff, addr) =>
+        copyN(out, outOff, PRFaddr(addr), 0, N);
+      const thash1Into: FastContext['thash1Into'] = (out, outOff, inp, inpOff, addr) =>
+        copyN(out, outOff, thash1(inp.subarray(inpOff, inpOff + N), addr), 0, N);
+      // WOTS+ chain steps `start..end-1`, in place.
       const chain = (buf: Uint8Array, off: number, addr: ADRS, start: number, end: number) => {
-        const value = buf.subarray(off, off + N);
         for (let k = start; k < end; k++) {
           addr[OFFSET_HASH_ADDR] = k;
-          copyN(value, 0, thash1(value, addr), 0, N);
+          thash1Into(buf, off, buf, off, addr);
         }
       };
-      // WOTS+ secret value of one chain: PRF under the WOTS_PRF address type.
-      const wotsSecret = (out: Uint8Array, off: number, addr: ADRS) => {
+      // WOTS+ secret value, then the first `steps` chain steps.
+      const wotsChainSigOnly: FastContext['wotsChainSigOnly'] = (out, off, addr, steps) => {
         addr[OFFSET_HASH_ADDR] = 0;
         addr[OFFSET_TYPE] = AddressType.WOTSPRF;
-        copyN(out, off, PRFaddr(addr), 0, N);
+        prfInto(out, off, addr);
         addr[OFFSET_TYPE] = AddressType.WOTS;
+        chain(out, off, addr, 0, steps);
       };
-      // A context may return its outputs in one reused buffer, as `Context` allows. So a function
-      // never gets back a buffer that the context returned: it could overwrite its own input
-      // while it builds the next one. Hence the copies of R and of the FORS secret value below.
       return {
         PRFaddr,
-        // `gen` passes R on to `Hmsg`. Use `copyBytes`, not `slice()`: on a Node.js Buffer,
-        // `slice()` returns a view of the same memory, not a copy.
+        // `gen` keeps R across the `Hmsg` call. Not `slice()`: on a Node.js Buffer it is a view.
         PRFmsg: (skPRF, random, msg) =>
           copyBytes(abytes(ctx.PRFmsg(skPRF, random, msg), N, 'PRFmsg output')),
         Hmsg: (R, pk, m, outLen) => abytes(ctx.Hmsg(R, pk, m, outLen), outLen, 'Hmsg output'),
         thash1,
         thashN,
         clean: () => ctx.clean(),
-        prfInto: (out, outOff, addr) => copyN(out, outOff, PRFaddr(addr), 0, N),
-        thash1Into: (out, outOff, inp, inpOff, addr) =>
-          copyN(out, outOff, thash1(inp.subarray(inpOff, inpOff + N), addr), 0, N),
+        prfInto,
+        thash1Into,
         thash2Into: (out, outOff, inp, addr) => copyN(out, outOff, thashN(2, inp, addr), 0, N),
         forsLeafInto: (out, outOff, addr, prfOut = null, prfOff = 0) => {
-          // The FORS secret value goes to `out` first; F then reads it from `out`.
           addr[OFFSET_TYPE] = AddressType.FORSPRF;
-          copyN(out, outOff, PRFaddr(addr), 0, N);
+          prfInto(out, outOff, addr);
           if (prfOut !== null) copyN(prfOut, prfOff, out, outOff, N);
           addr[OFFSET_TYPE] = AddressType.FORSTREE;
-          copyN(out, outOff, thash1(out.subarray(outOff, outOff + N), addr), 0, N);
+          thash1Into(out, outOff, out, outOff, addr);
         },
         wotsChainGen: (pkOut, pkOff, sigOut, sigOff, addr, sigStep) => {
-          // Hash up to the signature step, copy the value into the signature, then finish.
-          wotsSecret(pkOut, pkOff, addr);
           const sigAt = sigOut === null ? 0 : sigStep;
-          chain(pkOut, pkOff, addr, 0, sigAt);
+          wotsChainSigOnly(pkOut, pkOff, addr, sigAt);
           if (sigOut !== null) copyN(sigOut, sigOff, pkOut, pkOff, N);
           chain(pkOut, pkOff, addr, sigAt, W - 1);
         },
-        wotsChainSigOnly: (sigOut, sigOff, addr, steps) => {
-          wotsSecret(sigOut, sigOff, addr);
-          chain(sigOut, sigOff, addr, 0, steps);
-        },
+        wotsChainSigOnly,
         wotsChainVer: (pkOut, pkOff, sigIn, sigOff, addr, start) => {
           copyN(pkOut, pkOff, sigIn, sigOff, N);
           chain(pkOut, pkOff, addr, start, W - 1);
@@ -939,7 +926,9 @@ const genericHooks =
  * responsibility, including its strength: `securityLevel` reports the parameter set, not the hash.
  * Use a seed with one instantiation only: FIPS 205 Section 3.1 requires fresh seeds.
  * Each function must not change its inputs, and must return exactly N bytes (`Hmsg`: `outLen`).
- * It may reuse its output buffer. {@link Context} may change between versions.
+ * It may reuse its output buffer. noble does not wipe outputs: `PRFaddr` returns secrets, so
+ * wiping them in `clean()` is up to the context. `getContext` is called without `this`.
+ * {@link Context} may change between versions.
  * @param opts - One of the parameter sets in {@link PARAMS}. See {@link SphincsOpts}.
  * @param hashOpts - Hash instantiation. See {@link SphincsHashOpts}. `isCompressed` defaults to
  * `false`.
