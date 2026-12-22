@@ -311,7 +311,11 @@ runs the `test/misc/unrolled-*.js` generators with `--check`, verifying that gen
 coder kernels in `src` still match their spec-derived templates.
 
 - **Reference vectors:** NIST ACVP for ML-KEM (keyGen, encapDecap), ML-DSA (keyGen, sigGen,
-  sigVer) and SLH-DSA (keyGen, sigGen, sigVer); Wycheproof `mlkem_*` (keygen_seed, encaps,
+  sigVer), SLH-DSA (keyGen, sigGen, sigVer), and X-Wing (keyGen), including the supported
+  FIPS203/204/205-tr1 cases. Draft SP 800-230 verification runs in the main suite. Key generation
+  and signing for these sets are opt-in. ACVP X-Wing encapDecap vectors with unresolved
+  interoperability mismatches are skipped; independent X-Wing KATs remain enabled.
+  Wycheproof `mlkem_*` (keygen_seed, encaps,
   decaps, semi-expanded decaps) and `mldsa_*` (verify, sign_seed, sign_noseed); Falcon
   round-3, PQClean (incl. padded) and algorand/falcon deterministic KATs; hybrid vectors for
   X-Wing, KitchenSink and ML-KEM + P-256 / P-384 / X25519 (incl. QSF)
@@ -344,8 +348,10 @@ coder kernels in `src` still match their spec-derived templates.
 
 Additional suites (`slow` also runs daily in CI):
 
-- `npm run test:slow` - all ACVP SLH-DSA test groups, exhaustive lazy-range sweeps, up to
+- `npm run test:slow` - all ACVP FIPS 205 cases, exhaustive lazy-range sweeps, up to
   100k differential iterations per parameter set against the reference implementations
+- `SP800_230_TESTS=1 node test/acvp.test.ts` - include draft SLH-DSA keyGen and sigGen
+  (first case per group). Add `SLOW_TESTS=1` for all cases. These runs can take hours.
 - `npm run test:bun` / `npm run test:deno` - main suite on Bun and Deno
 - `node test/crucible.ts` - harness for the
   [Crucible](https://github.com/symbolicsoft/crucible) ML-KEM / ML-DSA batteries
