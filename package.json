@@ -1,6 +1,6 @@
 {
   "name": "@noble/post-quantum",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Auditable & minimal JS implementation of post-quantum cryptography: FIPS 203, 204, 205, Falcon",
   "files": [
     "*.js",
@@ -17,7 +17,7 @@
     "@types/node": "26.2.0",
     "@noble/ciphers": "2.5.0",
     "prettier": "3.9.6",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "scripts": {
     "benchmark": "node benchmark/pq.ts",
