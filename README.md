@@ -8,6 +8,8 @@ Auditable & minimal JS implementation of post-quantum public-key cryptography.
 - 🔍 Reliable: acvp, cross-lib, differential tests & fuzzing ensure correctness
 - 🦾 Includes ML-KEM, ML-DSA, SLH-DSA, Falcon & hybrid algorithms
 
+We also have experimental branches implementing SHRINCS (1208-shrincs) and leanSPHINCS (1209-leansphincs).
+
 > [!NOTE]
 > NIST published final [IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf) in Oct 2026:
 > classical public-key cryptography (RSA, DSA, ECDSA, EdDSA, ECDH) is deprecated after 2030 and disallowed after 2035.
