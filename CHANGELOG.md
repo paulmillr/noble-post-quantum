@@ -1,6 +1,6 @@
 # Changelog for noble-post-quantum
 
-## 0.8.1 (unreleased)
+## 0.8.1 (2026-12-22)
 
 - Speed-up algorithms:
     - falcon: 17x keygen, 4.4x sign, 14x verify (1024-bit figures)
