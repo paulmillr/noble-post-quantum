@@ -13,7 +13,7 @@
     "./webcrypto.js": "./src/webcrypto.ts"
   },
   "imports": {
-    "@noble/curves": "jsr:@noble/curves@2.5.1",
+    "@noble/curves": "jsr:@noble/curves@2.5.2",
     "@noble/hashes": "jsr:@noble/hashes@2.5.1"
   },
   "publish": {
