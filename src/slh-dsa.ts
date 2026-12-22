@@ -231,7 +231,9 @@ export type GetContext = (
 // Local FIPS 205 Algorithm 4 `base_2^b(...)` implementation. Bits are consumed in big-endian
 // order within each input byte, and callers must provide at least `ceil(outLen * b / 8)` bytes;
 // short inputs are not rejected and would zero-extend implicitly.
+// `total` is 32 bits wide, so `bits` can reach `b + 7 <= 32`, bounding `b <= 25`.
 const base2b = (outLen: number, b: number) => {
+  if (b < 1 || b > 25) throw new Error(`base2b: expected 1 <= b <= 25, got ${b}`);
   const mask = getMask(b);
   return (bytes: Uint8Array, baseB = new Uint32Array(outLen)): Uint32Array<ArrayBuffer> => {
     for (let out = 0, pos = 0, bits = 0, total = 0; out < outLen; out++) {
@@ -278,7 +280,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
   const getContext = hashOpts.getContext(opts);
   if (W !== 16 && W !== 4 && W !== 8) throw new Error('Unsupported Winternitz parameter');
   const WOTS_LOGW = Math.log2(W);
-  const WOTS_LEN1 = (8 * N) / WOTS_LOGW; // Exact for all supported (N, W) pairs.
+  const WOTS_LEN1 = Math.ceil((8 * N) / WOTS_LOGW);
   // Number of base-W digits needed for the largest possible checksum.
   const WOTS_LEN2 = Math.ceil((32 - Math.clz32(WOTS_LEN1 * (W - 1))) / WOTS_LOGW);
   const TREE_HEIGHT = Math.floor(H / D);
@@ -1664,14 +1666,23 @@ export const slh_dsa_sha2_256f: SphincsSigner = /* @__PURE__ */ (() =>
 export const slh_dsa_sha2_256s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['256s'], SHA512_SIMPLE))();
 
-type DraftName = `slh_dsa_${'sha2' | 'shake'}_${128 | 192 | 256}_24`;
-type DraftSigner = SphincsSigner & {
+/** Parameter set names exposed under {@link experimental}. */
+export type DraftName = `slh_dsa_${'sha2' | 'shake'}_${128 | 192 | 256}_24`;
+/** SLH-DSA signer carrying a caller-enforced lifetime signature limit. */
+export type LimitedSigner = Signer & {
+  /** Lifetime limit across all copies of the key. The caller must enforce it. */
+  readonly maxSignatures: number;
+};
+/** Experimental SLH-DSA signer carrying a caller-enforced lifetime signature limit. */
+export type DraftSigner = SphincsSigner & {
+  readonly internal: LimitedSigner;
+  readonly prehash: (hash: CHash) => LimitedSigner;
   /** Lifetime limit across all copies of the key. The caller must enforce it. */
   readonly maxSignatures: number;
 };
 
 /**
- * Experimental [SP 800-230 draft](https://doi.org/10.6028/NIST.SP.800-230.ipd), Table 1.
+ * Experimental NIST SP 800-230 initial public draft (Table 1) parameter sets.
  * Callers must guarantee at most 2^24 signatures per key across all devices and signing modes.
  * Key generation and signing are synchronous and can each take minutes.
  */
@@ -1679,8 +1690,16 @@ export const experimental: Readonly<Record<DraftName, DraftSigner>> = /* @__PURE
   const p128 = { W: 4, N: 16, H: 22, D: 1, K: 6, A: 24, securityLevel: 128 };
   const p192 = { W: 8, N: 24, H: 21, D: 1, K: 9, A: 25, securityLevel: 192 };
   const p256 = { W: 4, N: 32, H: 21, D: 1, K: 12, A: 25, securityLevel: 256 };
-  const limited = (opts: SphincsOpts, hash: InternalSphincsHashOpts): DraftSigner =>
-    Object.freeze({ ...gen(opts, hash), maxSignatures: 2 ** 24 });
+  const maxSignatures = 2 ** 24;
+  const limited = (opts: SphincsOpts, hash: InternalSphincsHashOpts): DraftSigner => {
+    const base = gen(opts, hash);
+    return Object.freeze({
+      ...base,
+      maxSignatures,
+      internal: Object.freeze({ ...base.internal, maxSignatures }),
+      prehash: (h: CHash): LimitedSigner => Object.freeze({ ...base.prehash(h), maxSignatures }),
+    });
+  };
   return Object.freeze({
     slh_dsa_sha2_128_24: limited(p128, SHA256_SIMPLE),
     slh_dsa_sha2_192_24: limited(p192, SHA512_SIMPLE),
@@ -1703,4 +1722,5 @@ export const __tests: any = /* @__PURE__ */ (() =>
     FastSHA512,
     bytesToBigIntBE,
     gen,
+    genericHooks,
   }))();

@@ -68,11 +68,7 @@ const includeACVPTest = (is205, tid) => !(is205 && tid > 0 && ignoreSlowTests);
 const caseKey = (gid, tid) => `${gid}:${tid}`;
 
 function* groupTests(pTests, erTests, ipTests, is205) {
-  eql(pTests.length, erTests.length);
-  eql(pTests.length, ipTests.length);
   for (let tid = 0; tid < pTests.length; tid++) {
-    eql(pTests[tid].tcId, erTests[tid].tcId);
-    eql(pTests[tid].tcId, ipTests[tid].tcId);
     if (!includeACVPTest(is205, tid)) continue;
     yield { tid, p: pTests[tid], er: erTests[tid], ip: ipTests[tid] };
   }
@@ -104,6 +100,12 @@ async function* loadACVP(name, gzipped = true) {
       const { tests: ipTests, ...ipInfo } = internalProjection.value;
       eql(pInfo.tgId, erInfo.tgId);
       eql(pInfo.tgId, ipInfo.tgId);
+      eql(pTests.length, erTests.length);
+      eql(pTests.length, ipTests.length);
+      for (let tid = 0; tid < pTests.length; tid++) {
+        eql(pTests[tid].tcId, erTests[tid].tcId);
+        eql(pTests[tid].tcId, ipTests[tid].tcId);
+      }
       // Draft verification is cheap enough to run every case, including negative vectors.
       const draftVerify = name.startsWith('SLH-DSA-sigVer-') && pInfo.parameterSet.endsWith('-24');
       yield {
@@ -144,7 +146,6 @@ async function loadACVPCases(name, plan) {
       const key = caseKey(g.gid, t.tid);
       if (needed.has(key)) cases.set(key, { info: g.info, t });
     }
-    if (cases.size === needed.size) break;
   }
   return cases;
 }
@@ -320,18 +321,25 @@ describe('ACVP', () => {
     };
     for (const revision of ['FIPS205', 'FIPS205-tr1']) {
       describe(revision, () => {
-        it('keyGen', async () => {
-          for await (const g of loadACVP(`SLH-DSA-keyGen-${revision}`)) {
-            if (!includeGeneration(g.info.p)) continue;
-            const slhdsa = NAMES[g.info.p.parameterSet];
-            for (const t of g.tests) {
+        describe('keyGen', () => {
+          const name = `SLH-DSA-keyGen-${revision}`;
+          const plan = loadACVPPlan(name, includeGeneration);
+          let cases;
+          const getCases = () => (cases ||= loadACVPCases(name, plan));
+          for (let i = 0; i < plan.length; i++) {
+            const { gid, tid } = plan[i];
+            it(`vector ${i + 1} of ${plan.length}`, async () => {
+              const c = (await getCases()).get(caseKey(gid, tid));
+              if (!c) throw new Error(`missing ${name} vector ${gid}:${tid}`);
+              const { info, t } = c;
+              const slhdsa = NAMES[info.p.parameterSet];
               const { publicKey, secretKey } = slhdsa.keygen(
                 concatBytes(hexx(t.p.skSeed), hexx(t.p.skPrf), hexx(t.p.pkSeed))
               );
               eql(publicKey, hexx(t.er.pk));
               eql(secretKey, hexx(t.er.sk));
               eql(slhdsa.getPublicKey(secretKey), publicKey);
-            }
+            });
           }
         });
         it('sigVer', async () => {
@@ -373,7 +381,8 @@ describe('ACVP', () => {
               } catch (e) {
                 if (
                   !(e instanceof RangeError) ||
-                  t.p.signature.length === 2 * slhdsa.lengths.signature
+                  t.p.signature.length === 2 * slhdsa.lengths.signature ||
+                  !e.message.includes('"signature"')
                 )
                   throw e;
                 valid = false;

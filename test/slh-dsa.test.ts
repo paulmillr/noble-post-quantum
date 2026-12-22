@@ -51,7 +51,15 @@ import * as reference from './misc/reference-slhdsa.ts';
 
 const SLOW = ['1', 'true'].includes(process.env.SLOW_TESTS);
 
-const { AddressType, SHAKE_SIMPLE, SHA256_SIMPLE, SHA512_SIMPLE, bytesToBigIntBE } = __tests;
+const {
+  AddressType,
+  SHAKE_SIMPLE,
+  SHA256_SIMPLE,
+  SHA512_SIMPLE,
+  bytesToBigIntBE,
+  gen,
+  genericHooks,
+} = __tests;
 
 const rngBytes = (rnd: () => number, len: number): Uint8Array =>
   Uint8Array.from({ length: len }, () => Math.floor(rnd() * 256));
@@ -117,14 +125,13 @@ function makeHashOracle(
   return { h0, hN, prf, forsLeaf, wotsChainGen, wotsChainVer };
 }
 
-// Construct boundary addresses exercising layer, 64-bit tree (incl. bit 63 set), key pair,
+// Construct boundary addresses exercising layer, 64-bit tree (incl. bit 63 set), 32-bit key pair,
 // chain, and 32-bit tree index fields in both uncompressed (32B) and compressed (22B) layouts.
 function boundaryAddrs(isComp: boolean, rnd: () => number): Uint8Array[] {
   const len = isComp ? 22 : 32;
   const offLayer = isComp ? 0 : 3;
   const offTree = isComp ? 1 : 8;
-  const offKp2 = isComp ? 12 : 22;
-  const offKp1 = isComp ? 13 : 23;
+  const offKp = isComp ? 10 : 20;
   const offChain = isComp ? 17 : 27;
   const offIdx = isComp ? 18 : 28;
   const mk = (layer: number, tree: bigint, kp: number, chain: number, idx: number): Uint8Array => {
@@ -132,9 +139,10 @@ function boundaryAddrs(isComp: boolean, rnd: () => number): Uint8Array[] {
     a[offLayer] = layer;
     let t = tree;
     for (let i = 7; i >= 0; i--, t >>= 8n) a[offTree + i] = Number(t & 0xffn);
-    a[offKp2 - 1] = kp >>> 16;
-    a[offKp2] = kp >>> 8;
-    a[offKp1] = kp & 0xff;
+    a[offKp] = kp >>> 24;
+    a[offKp + 1] = kp >>> 16;
+    a[offKp + 2] = kp >>> 8;
+    a[offKp + 3] = kp;
     a[offChain] = chain;
     a[offIdx] = idx >>> 24;
     a[offIdx + 1] = idx >>> 16;
@@ -145,6 +153,7 @@ function boundaryAddrs(isComp: boolean, rnd: () => number): Uint8Array[] {
   return [
     mk(0, 0n, 0, 0, 0),
     mk(0, 0n, 0x3fffff, 132, 0),
+    mk(0, 0n, 0x803fffff, 132, 0),
     mk(21, 0xffffffffffffffffn, 511, 66, 0xffffffff),
     mk(7, 0x8000000000000001n, 256, 35, 0x80000001),
     mk(16, 0x0123456789abcdefn, 300, 14, 0x0001ffff),
@@ -203,10 +212,100 @@ describe('SLH-DSA', () => {
       ] as const) {
         const alg = experimental[`slh_dsa_${hash}_${bits}_24`];
         eql(alg.maxSignatures, 2 ** 24);
+        eql(alg.internal.maxSignatures, 2 ** 24);
+        eql(alg.prehash(sha512).maxSignatures, 2 ** 24);
         eql(alg.lengths.signature, size);
         eql(alg.lengths.publicKey, bits / 4);
       }
     }
+  });
+  it('D = 1 with W = 4 and W = 8: fast-path keygen/sign/verify match generic six-function hooks', () => {
+    // Exercise full keygen, sign (including skipRoot=true on D=1, FORS, WOTS+ W=4/8), and verify
+    // using reduced tree heights so every (hash, N, W) draft shape runs in milliseconds.
+    const sixOnly =
+      (getContext: GetContext): GetContext =>
+      (opts) => {
+        const getKeyContext = getContext(opts);
+        return (pkSeed, skSeed) => {
+          const { PRFaddr, PRFmsg, Hmsg, thash1, thashN, clean } = getKeyContext(pkSeed, skSeed);
+          return { PRFaddr, PRFmsg, Hmsg, thash1, thashN, clean };
+        };
+      };
+    const cases: { name: string; opts: SphincsOpts; hash: typeof SHAKE_SIMPLE }[] = [
+      {
+        name: 'sha2-128 W=4 D=1',
+        opts: { W: 4, N: 16, H: 4, D: 1, K: 6, A: 4, securityLevel: 128 },
+        hash: SHA256_SIMPLE,
+      },
+      {
+        name: 'sha2-192 W=8 D=1',
+        opts: { W: 8, N: 24, H: 4, D: 1, K: 9, A: 4, securityLevel: 192 },
+        hash: SHA512_SIMPLE,
+      },
+      {
+        name: 'sha2-256 W=4 D=1',
+        opts: { W: 4, N: 32, H: 4, D: 1, K: 12, A: 4, securityLevel: 256 },
+        hash: SHA512_SIMPLE,
+      },
+      {
+        name: 'shake-128 W=4 D=1',
+        opts: { W: 4, N: 16, H: 4, D: 1, K: 6, A: 4, securityLevel: 128 },
+        hash: SHAKE_SIMPLE,
+      },
+      {
+        name: 'shake-192 W=8 D=1',
+        opts: { W: 8, N: 24, H: 4, D: 1, K: 9, A: 4, securityLevel: 192 },
+        hash: SHAKE_SIMPLE,
+      },
+      {
+        name: 'shake-256 W=4 D=1',
+        opts: { W: 4, N: 32, H: 4, D: 1, K: 12, A: 4, securityLevel: 256 },
+        hash: SHAKE_SIMPLE,
+      },
+    ];
+    for (const { name, opts, hash } of cases) {
+      const fast = gen(opts, hash);
+      const ref = gen(opts, {
+        isCompressed: hash.isCompressed,
+        getContext: genericHooks(sixOnly(hash.getContext), hash.isCompressed),
+      });
+      const rnd = makeRng(`slh-dsa ${name}`);
+      const seed = rngBytes(rnd, fast.lengths.seed!);
+      const keysFast = fast.keygen(seed);
+      const keysRef = ref.keygen(seed);
+      eql(keysFast, keysRef, `${name} keygen`);
+      eql(fast.getPublicKey(keysFast.secretKey), keysFast.publicKey, `${name} getPublicKey`);
+
+      const msg = rngBytes(rnd, 37);
+      const context = Uint8Array.of(1, 2, 3);
+      for (const extraEntropy of [false as const, rngBytes(rnd, opts.N)]) {
+        const signOpts = { context, extraEntropy };
+        const sigFast = fast.sign(msg, keysFast.secretKey, signOpts);
+        const sigRef = ref.sign(msg, keysRef.secretKey, signOpts);
+        eql(sigFast, sigRef, `${name} sign`);
+        eql(fast.verify(sigFast, msg, keysFast.publicKey, { context }), true, `${name} verify`);
+        eql(ref.verify(sigFast, msg, keysRef.publicKey, { context }), true, `${name} ref verify`);
+        for (const pos of [0, opts.N, sigFast.length >> 1, sigFast.length - 1]) {
+          const bad = sigFast.slice();
+          bad[pos] ^= 1;
+          eql(
+            fast.verify(bad, msg, keysFast.publicKey, { context }),
+            false,
+            `${name} damaged at ${pos}`
+          );
+        }
+      }
+      const preFast = fast.prehash(sha512);
+      const preRef = ref.prehash(sha512);
+      const preSig = preFast.sign(msg, keysFast.secretKey, { context, extraEntropy: false });
+      eql(preSig, preRef.sign(msg, keysRef.secretKey, { context, extraEntropy: false }));
+      eql(preFast.verify(preSig, msg, keysFast.publicKey, { context }), true);
+    }
+    // base2b uses a 32-bit accumulator (`bits <= b + 7`), so b > 25 must fail fast.
+    throws(
+      () => gen({ W: 4, N: 16, H: 4, D: 1, K: 6, A: 26, securityLevel: 128 }, SHA256_SIMPLE),
+      /base2b/
+    );
   });
   describe('fast-path hash hooks vs textbook @noble/hashes', () => {
     for (const { name, family, opts, hash, len: WOTS_LEN } of CONTEXT_LANES) {
