@@ -11,8 +11,8 @@
  * These tests verify:
  * - every fast-path hook against textbook @noble/hashes across all `N in {16, 24, 32}`, both
  *   hash families, in-place buffer aliasing, non-zero offsets with poisoned neighbors, boundary
- *   WOTS steps (`sigStep in {-1, 0, 1, 14, 15}`, `start in {0, 1, 14, 15}`), and extreme address
- *   fields (`WIDE_KP` keypair >= 256, 64-bit tree index with bit 63 set);
+ *   WOTS steps for W = 4, 8, 16, and extreme address fields (22-bit keypair,
+ *   64-bit tree index with bit 63 set);
  * - `createSlhDsa` with caller-written six-function contexts: the same bytes as the built-in sets
  *   for both address layouts, even when a context reuses its output buffer, and the checks of
  *   arguments and output lengths;
@@ -29,6 +29,7 @@ import { Buffer } from 'node:buffer';
 import {
   __tests,
   createSlhDsa,
+  experimental,
   PARAMS,
   slh_dsa_sha2_128f,
   slh_dsa_sha2_128s,
@@ -43,6 +44,7 @@ import {
   slh_dsa_shake_256f,
   slh_dsa_shake_256s,
   type GetContext,
+  type SphincsOpts,
 } from '../src/slh-dsa.ts';
 import { equalBytes, randomBytes } from '../src/utils.ts';
 import * as reference from './misc/reference-slhdsa.ts';
@@ -58,6 +60,7 @@ const rngBytes = (rnd: () => number, len: number): Uint8Array =>
 function makeHashOracle(
   family: 'shake' | 'sha256' | 'sha512',
   N: number,
+  W: number,
   pubSeed: Uint8Array,
   skSeed: Uint8Array
 ) {
@@ -94,7 +97,7 @@ function makeHashOracle(
     let cur = prf(a);
     a[OFF_TYPE] = AddressType.WOTS;
     let sig: Uint8Array | null = sigStep === 0 ? cur.slice() : null;
-    for (let k = 0; k < 15; k++) {
+    for (let k = 0; k < W - 1; k++) {
       a[OFF_HASH] = k;
       cur = h0(a, cur);
       if (k + 1 === sigStep) sig = cur.slice();
@@ -104,7 +107,7 @@ function makeHashOracle(
   const wotsChainVer = (sigIn: Uint8Array, addr: Uint8Array, start: number): Uint8Array => {
     const a = addr.slice();
     let cur = sigIn.slice();
-    for (let k = start; k < 15; k++) {
+    for (let k = start; k < W - 1; k++) {
       a[OFF_HASH] = k;
       cur = h0(a, cur);
     }
@@ -114,7 +117,7 @@ function makeHashOracle(
   return { h0, hN, prf, forsLeaf, wotsChainGen, wotsChainVer };
 }
 
-// Construct boundary addresses exercising layer, 64-bit tree (incl. bit 63 set), WIDE_KP (> 255),
+// Construct boundary addresses exercising layer, 64-bit tree (incl. bit 63 set), key pair,
 // chain, and 32-bit tree index fields in both uncompressed (32B) and compressed (22B) layouts.
 function boundaryAddrs(isComp: boolean, rnd: () => number): Uint8Array[] {
   const len = isComp ? 22 : 32;
@@ -129,6 +132,7 @@ function boundaryAddrs(isComp: boolean, rnd: () => number): Uint8Array[] {
     a[offLayer] = layer;
     let t = tree;
     for (let i = 7; i >= 0; i--, t >>= 8n) a[offTree + i] = Number(t & 0xffn);
+    a[offKp2 - 1] = kp >>> 16;
     a[offKp2] = kp >>> 8;
     a[offKp1] = kp & 0xff;
     a[offChain] = chain;
@@ -140,12 +144,20 @@ function boundaryAddrs(isComp: boolean, rnd: () => number): Uint8Array[] {
   };
   return [
     mk(0, 0n, 0, 0, 0),
+    mk(0, 0n, 0x3fffff, 132, 0),
     mk(21, 0xffffffffffffffffn, 511, 66, 0xffffffff),
     mk(7, 0x8000000000000001n, 256, 35, 0x80000001),
     mk(16, 0x0123456789abcdefn, 300, 14, 0x0001ffff),
     rngBytes(rnd, len),
   ];
 }
+
+// SP 800-230 draft, Table 1. Exercise the signing hooks without building full trees.
+const DRAFT: Record<number, SphincsOpts & { len: number }> = {
+  16: { W: 4, N: 16, H: 22, D: 1, K: 6, A: 24, securityLevel: 128, len: 68 },
+  24: { W: 8, N: 24, H: 21, D: 1, K: 9, A: 25, securityLevel: 192, len: 67 },
+  32: { W: 4, N: 32, H: 21, D: 1, K: 12, A: 25, securityLevel: 256, len: 133 },
+};
 
 const CONTEXT_LANES = [
   { name: 'SHAKE-128 (N=16)', family: 'shake' as const, opts: PARAMS['128f'], hash: SHAKE_SIMPLE },
@@ -154,7 +166,14 @@ const CONTEXT_LANES = [
   { name: 'SHA2-128 (N=16)', family: 'sha256' as const, opts: PARAMS['128f'], hash: SHA256_SIMPLE },
   { name: 'SHA2-192 (N=24)', family: 'sha512' as const, opts: PARAMS['192f'], hash: SHA512_SIMPLE },
   { name: 'SHA2-256 (N=32)', family: 'sha512' as const, opts: PARAMS['256f'], hash: SHA512_SIMPLE },
-];
+].flatMap((lane) => {
+  const { N } = lane.opts;
+  const { len, ...opts } = DRAFT[N];
+  return [
+    { ...lane, len: 2 * N + 3 },
+    { ...lane, name: lane.name + ' SP 800-230', opts, len },
+  ];
+});
 
 const FAST_SETS = [
   { name: 'shake_128f', fast: slh_dsa_shake_128f, ref: reference.slh_dsa_shake_128f },
@@ -175,17 +194,31 @@ const SLOW_SETS = [
 ];
 
 describe('SLH-DSA', () => {
+  it('SP 800-230 draft lengths and lifetime limit', () => {
+    for (const hash of ['sha2', 'shake'] as const) {
+      for (const [bits, size] of [
+        [128, 3856],
+        [192, 7752],
+        [256, 14944],
+      ] as const) {
+        const alg = experimental[`slh_dsa_${hash}_${bits}_24`];
+        eql(alg.maxSignatures, 2 ** 24);
+        eql(alg.lengths.signature, size);
+        eql(alg.lengths.publicKey, bits / 4);
+      }
+    }
+  });
   describe('fast-path hash hooks vs textbook @noble/hashes', () => {
-    for (const { name, family, opts, hash } of CONTEXT_LANES) {
+    for (const { name, family, opts, hash, len: WOTS_LEN } of CONTEXT_LANES) {
       it(`${name}: prfInto, thash1Into, thash2Into (incl. aliasing), thashN, forsLeafInto, wotsChainGen/Ver`, () => {
         const rnd = makeRng(`slh-dsa ${name}`);
-        const { N, K } = opts;
-        const WOTS_LEN = 2 * N + 3;
+        const { N, K, W } = opts;
+        const steps = new Set([0, 1, (W >>> 1) - 1, W - 2, W - 1]);
         const pubSeed = rngBytes(rnd, N);
         const skSeed = rngBytes(rnd, N);
         const ctx = hash.getContext(opts)(pubSeed, skSeed);
         const ctxPubOnly = hash.getContext(opts)(pubSeed);
-        const oracle = makeHashOracle(family, N, pubSeed, skSeed);
+        const oracle = makeHashOracle(family, N, W, pubSeed, skSeed);
         const addrs = boundaryAddrs(hash.isCompressed, rnd);
 
         try {
@@ -280,7 +313,7 @@ describe('SLH-DSA', () => {
             const wotsAddr = baseAddr.slice();
             const pkBuf = new Uint8Array(3 * N);
             const sigBuf = new Uint8Array(3 * N);
-            for (const sigStep of [-1, 0, 1, 7, 14, 15]) {
+            for (const sigStep of [-1, ...steps]) {
               const want = oracle.wotsChainGen(wotsAddr, sigStep);
               pkBuf.fill(0xa5);
               sigBuf.fill(0x5a);
@@ -306,14 +339,14 @@ describe('SLH-DSA', () => {
               }
             }
 
-            // wotsChainVer across all boundary start steps (0, 1, 7, 14, 15), including 0-step start=15.
+            // wotsChainVer across boundary start steps, including zero remaining steps.
             const verAddr = baseAddr.slice();
             const offType = hash.isCompressed ? 9 : 19;
             verAddr[offType] = AddressType.WOTS;
             const sigInput = rngBytes(rnd, N);
             const sigInputPadded = new Uint8Array(3 * N).fill(0x3c);
             sigInputPadded.set(sigInput, N);
-            for (const start of [0, 1, 7, 14, 15]) {
+            for (const start of steps) {
               pkBuf.fill(0xa5);
               ctx.wotsChainVer(pkBuf, N, sigInputPadded, N, verAddr, start);
               eql([pkBuf[N - 1], pkBuf[2 * N]], [0xa5, 0xa5], `wotsChainVer ${start}`);

@@ -158,9 +158,23 @@ Hash-based digital signature algorithm, defined in [FIPS-205](https://nvlpubs.ni
 (HashSLH-DSA) parameters as ML-DSA. With `extraEntropy: false`, signing is deterministic.
 
 `createSlhDsa(PARAMS['128s'], { getContext })` builds SLH-DSA over another hash, from the six
-functions of FIPS 205 Section 4.1: for example, a hash that a verifier computes cheaply. Only the
-built-in SHA2 and SHAKE sets follow FIPS 205: a custom instantiation is the caller's
-responsibility.
+functions of FIPS 205 Section 4.1, for example a hash that a verifier computes cheaply.
+A custom hash instantiation is the caller's responsibility.
+
+The `experimental` namespace exposes the six [draft SP 800-230](https://csrc.nist.gov/pubs/sp/800/230/ipd)
+sets for applications that sign infrequently and verify often. They use SHA2 or SHAKE at
+128, 192, or 256 bits. The draft and API may change.
+
+```ts
+import { experimental } from '@noble/post-quantum/slh-dsa.js';
+const limited = experimental.slh_dsa_sha2_128_24;
+// limited.verify(signature, message, publicKey)
+```
+
+**Use these sets only if you can enforce a lifetime limit of 2²⁴ signatures per key**
+across all copies, devices, and signing modes. `limited.maxSignatures` reports the limit.
+The library does not count signatures. Key generation and signing are synchronous and can
+each take minutes.
 
 ### Falcon signatures
 

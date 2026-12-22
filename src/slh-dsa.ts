@@ -233,8 +233,7 @@ export type GetContext = (
 // short inputs are not rejected and would zero-extend implicitly.
 const base2b = (outLen: number, b: number) => {
   const mask = getMask(b);
-  return (bytes: Uint8Array): Uint32Array<ArrayBuffer> => {
-    const baseB = new Uint32Array(outLen);
+  return (bytes: Uint8Array, baseB = new Uint32Array(outLen)): Uint32Array<ArrayBuffer> => {
     for (let out = 0, pos = 0, bits = 0, total = 0; out < outLen; out++) {
       while (bits < b) {
         total = (total << 8) | bytes[pos++];
@@ -277,10 +276,11 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
   const hashOpts = hashOpts_ as InternalSphincsHashOpts;
   const { N, W, H, D, K, A, securityLevel } = opts;
   const getContext = hashOpts.getContext(opts);
-  if (W !== 16) throw new Error('Unsupported Winternitz parameter');
-  const WOTS_LOGW = 4;
-  const WOTS_LEN1 = (8 * N) / WOTS_LOGW; // 2 * N
-  const WOTS_LEN2 = 3; // For W = 16 and N in {16, 24, 32}
+  if (W !== 16 && W !== 4 && W !== 8) throw new Error('Unsupported Winternitz parameter');
+  const WOTS_LOGW = Math.log2(W);
+  const WOTS_LEN1 = (8 * N) / WOTS_LOGW; // Exact for all supported (N, W) pairs.
+  // Number of base-W digits needed for the largest possible checksum.
+  const WOTS_LEN2 = Math.ceil((32 - Math.clz32(WOTS_LEN1 * (W - 1))) / WOTS_LOGW);
   const TREE_HEIGHT = Math.floor(H / D);
   const WOTS_LEN = WOTS_LEN1 + WOTS_LEN2;
   const WOTS_BYTES = WOTS_LEN * N;
@@ -298,45 +298,33 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
   const OFFSET_LAYER = isComp ? 0 : 3;
   const OFFSET_TREE = isComp ? 1 : 8;
   const OFFSET_TYPE = isComp ? 9 : 19;
-  const OFFSET_KP_ADDR2 = isComp ? 12 : 22;
-  const OFFSET_KP_ADDR1 = isComp ? 13 : 23;
+  const OFFSET_KP = isComp ? 10 : 20;
   const OFFSET_CHAIN_ADDR = isComp ? 17 : 27;
   const OFFSET_TREE_INDEX = isComp ? 18 : 28;
   const SUBTREE_LEN = OFFSET_TREE + 8;
-  const WIDE_KP = TREE_HEIGHT > 8;
 
   const setTree = (addr: ADRS, tree: bigint): void => {
     let t = tree;
     for (let i = 7; i >= 0; i--, t >>= _8n) addr[OFFSET_TREE + i] = Number(t & _0xffn);
   };
   const setIndex = (addr: ADRS, index: number): void => writeWordBE(addr, OFFSET_TREE_INDEX, index);
-  const setKeypair = (addr: ADRS, kp: number): void => {
-    addr[OFFSET_KP_ADDR1] = kp;
-    if (WIDE_KP) addr[OFFSET_KP_ADDR2] = kp >>> 8;
-  };
+  // SP 800-230 needs up to 22 bits of the 32-bit key pair address.
+  const setKeypair = (addr: ADRS, kp: number): void => writeWordBE(addr, OFFSET_KP, kp);
   const copySubtree = (dst: ADRS, src: ADRS): void => {
     for (let i = 0; i < SUBTREE_LEN; i++) dst[i] = src[i];
   };
   const copyKeypairAddr = (dst: ADRS, src: ADRS): void => {
     copySubtree(dst, src);
-    dst[OFFSET_KP_ADDR1] = src[OFFSET_KP_ADDR1];
-    if (WIDE_KP) dst[OFFSET_KP_ADDR2] = src[OFFSET_KP_ADDR2];
+    setKeypair(dst, readWordBE(src, OFFSET_KP));
   };
 
-  // FIPS 205 WOTS+ base-16 chain lengths (W = 16, len2 = 3): directly unpack nibbles + checksum.
-  const chainLengthsInto = (msg: Uint8Array, out: Uint32Array): void => {
+  const messageDigits = base2b(WOTS_LEN1, WOTS_LOGW);
+  const chainLengthsInto = (msg: Uint8Array, out: Uint32Array<ArrayBuffer>): void => {
+    messageDigits(msg, out);
     let csum = 0;
-    for (let i = 0, p = 0; i < N; i++) {
-      const b = msg[i];
-      const hi = b >>> 4;
-      const lo = b & 0xf;
-      out[p++] = hi;
-      out[p++] = lo;
-      csum += 30 - hi - lo;
-    }
-    out[WOTS_LEN1] = (csum >>> 8) & 0xf;
-    out[WOTS_LEN1 + 1] = (csum >>> 4) & 0xf;
-    out[WOTS_LEN1 + 2] = csum & 0xf;
+    for (let i = 0; i < WOTS_LEN1; i++) csum += W - 1 - out[i];
+    // Write the checksum digits most significant first, without intermediate byte padding.
+    for (let i = WOTS_LEN - 1; i >= WOTS_LEN1; i--, csum >>>= WOTS_LOGW) out[i] = csum & (W - 1);
   };
   const messageToIndices = base2b(K, A);
 
@@ -433,7 +421,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       setKeypair(leafAddr, idx);
       setKeypair(pkAddr, idx);
       if (isTarget && skipRoot) {
-        // Top hypertree layer: PK.root is already known, so only the WOTS signature (avg 7.5 steps)
+        // Top hypertree layer: PK.root is already known, so only the WOTS signature
         // is needed for the target leaf; skip the remaining chain steps and WOTS PK compression.
         for (let i = 0; i < WOTS_LEN; i++) {
           leafAddr[OFFSET_CHAIN_ADDR] = i;
@@ -958,7 +946,7 @@ const genericHooks =
  * ```
  */
 export function createSlhDsa(opts: SphincsOpts, hashOpts: SphincsHashOpts): SphincsSigner {
-  // `gen` relies on the values of FIPS 205 Table 2, e.g. len2 = 3 (FIPS 205 Section 3.1).
+  // The custom hash API only accepts the standard FIPS 205 Table 2 profiles.
   if (!Object.values(PARAMS).includes(opts))
     throw new Error('"opts" expected one of the PARAMS sets');
   aobject(hashOpts, 'hashOpts');
@@ -976,6 +964,7 @@ const genShake =
   (opts: SphincsOpts) =>
   (pubSeed: Uint8Array, skSeed?: Uint8Array): FastContext => {
     const { N } = opts;
+    const chainEnd = opts.W - 1;
     const nLanes = N >>> 3; // 2, 3, or 4
     const nWords = N >>> 2; // 4, 6, or 8
     const inpWord = nWords + 8; // 12, 14, or 16
@@ -1063,7 +1052,7 @@ const genShake =
         c6 = 0,
         c7 = 0;
       if (sigIn !== null) {
-        if (start >= 15) {
+        if (start >= end) {
           copyN(pkOut!, pkOff, sigIn, sigInOff, N);
           return;
         }
@@ -1229,7 +1218,7 @@ const genShake =
         sigOff: number,
         addr: ADRS,
         sigStep: number
-      ): void => runWotsChainBI(pkOut, pkOff, sigOut, sigOff, addr, 0, 15, sigStep, null, 0),
+      ): void => runWotsChainBI(pkOut, pkOff, sigOut, sigOff, addr, 0, chainEnd, sigStep, null, 0),
       wotsChainSigOnly: (sigOut: Uint8Array, sigOff: number, addr: ADRS, steps: number): void =>
         runWotsChainBI(sigOut, sigOff, null, 0, addr, 0, steps, -1, null, 0),
       wotsChainVer: (
@@ -1239,7 +1228,7 @@ const genShake =
         sigOff: number,
         addr: ADRS,
         start: number
-      ): void => runWotsChainBI(pkOut, pkOff, null, 0, addr, start, 15, -1, sigIn, sigOff),
+      ): void => runWotsChainBI(pkOut, pkOff, null, 0, addr, start, chainEnd, -1, sigIn, sigOff),
       clean: () => {
         h0.destroy();
         h0tmp.destroy();
@@ -1305,8 +1294,10 @@ class FastSHA256 {
   private words: number;
   private bits1: number;
   private hasSk: boolean;
+  private readonly chainEnd: number;
 
-  constructor(pubSeed: Uint8Array, N: number, skSeed?: Uint8Array) {
+  constructor(pubSeed: Uint8Array, N: number, W: number, skSeed?: Uint8Array) {
+    this.chainEnd = W - 1;
     this.words = N >>> 2; // 4, 6, or 8
     this.bits1 = (86 + N) * 8; // (64 + 22 + N) * 8
     this.initS = sha256Midstate(pubSeed, this.words);
@@ -1354,7 +1345,7 @@ class FastSHA256 {
     writeWordsBE(out, outOff, S, this.words);
   }
 
-  // Only used for N = 16 (`sha2_128f/s`), where 22 + 32 = 54 <= 55 fits in 1 SHA-256 block.
+  // Only used for N = 16, where 22 + 32 = 54 <= 55 fits in 1 SHA-256 block.
   thash2Into16(out: Uint8Array, outOff: number, inp: Uint8Array, addr: ADRS): void {
     packAdrs22Bytes(this.W, addr, inp, 0, 8, 944); // (64 + 54) * 8
     const S = this.loadInit();
@@ -1421,7 +1412,7 @@ class FastSHA256 {
     addr[9] = AddressType.WOTSPRF;
     const S = this.compressPrf(addr);
     addr[9] = AddressType.WOTS;
-    this.runWotsLoop(pkOut, pkOff, sigOut, sigOff, addr, 0, 15, sigStep, S);
+    this.runWotsLoop(pkOut, pkOff, sigOut, sigOff, addr, 0, this.chainEnd, sigStep, S);
   }
 
   wotsChainSigOnly(sigOut: Uint8Array, sigOff: number, addr: ADRS, steps: number): void {
@@ -1445,12 +1436,12 @@ class FastSHA256 {
     start: number
   ): void {
     const { S, words } = this;
-    if (start >= 15) {
+    if (start >= this.chainEnd) {
       copyN(pkOut, pkOff, sigIn, sigOff, words << 2);
       return;
     }
     for (let i = 0; i < words; i++) S[i] = readWordBE(sigIn, sigOff + (i << 2));
-    this.runWotsLoop(pkOut, pkOff, null, 0, addr, start, 15, -1, S);
+    this.runWotsLoop(pkOut, pkOff, null, 0, addr, start, this.chainEnd, -1, S);
   }
 
   clean(): void {
@@ -1518,7 +1509,7 @@ const genSha =
   (opts) =>
   (pub_seed: Uint8Array, sk_seed?: Uint8Array): FastContext => {
     const { N } = opts;
-    const fast256 = new FastSHA256(pub_seed, N, sk_seed);
+    const fast256 = new FastSHA256(pub_seed, N, opts.W, sk_seed);
     const fast512 = mkFast512 ? mkFast512(pub_seed, N) : null;
 
     // Multi-block `thashN` (WOTS_LEN and K blocks) uses `HashMD` with pre-hashed `PK.seed || 0...`.
@@ -1672,6 +1663,33 @@ export const slh_dsa_sha2_256f: SphincsSigner = /* @__PURE__ */ (() =>
  */
 export const slh_dsa_sha2_256s: SphincsSigner = /* @__PURE__ */ (() =>
   gen(PARAMS['256s'], SHA512_SIMPLE))();
+
+type DraftName = `slh_dsa_${'sha2' | 'shake'}_${128 | 192 | 256}_24`;
+type DraftSigner = SphincsSigner & {
+  /** Lifetime limit across all copies of the key. The caller must enforce it. */
+  readonly maxSignatures: number;
+};
+
+/**
+ * Experimental [SP 800-230 draft](https://doi.org/10.6028/NIST.SP.800-230.ipd), Table 1.
+ * Callers must guarantee at most 2^24 signatures per key across all devices and signing modes.
+ * Key generation and signing are synchronous and can each take minutes.
+ */
+export const experimental: Readonly<Record<DraftName, DraftSigner>> = /* @__PURE__ */ (() => {
+  const p128 = { W: 4, N: 16, H: 22, D: 1, K: 6, A: 24, securityLevel: 128 };
+  const p192 = { W: 8, N: 24, H: 21, D: 1, K: 9, A: 25, securityLevel: 192 };
+  const p256 = { W: 4, N: 32, H: 21, D: 1, K: 12, A: 25, securityLevel: 256 };
+  const limited = (opts: SphincsOpts, hash: InternalSphincsHashOpts): DraftSigner =>
+    Object.freeze({ ...gen(opts, hash), maxSignatures: 2 ** 24 });
+  return Object.freeze({
+    slh_dsa_sha2_128_24: limited(p128, SHA256_SIMPLE),
+    slh_dsa_sha2_192_24: limited(p192, SHA512_SIMPLE),
+    slh_dsa_sha2_256_24: limited(p256, SHA512_SIMPLE),
+    slh_dsa_shake_128_24: limited(p128, SHAKE_SIMPLE),
+    slh_dsa_shake_192_24: limited(p192, SHAKE_SIMPLE),
+    slh_dsa_shake_256_24: limited(p256, SHAKE_SIMPLE),
+  });
+})();
 
 // NOTE: for tests only, don't use. Exposes the internal fast-path hash contexts and helpers so
 // test/slh-dsa.test.ts can compare them directly against plain @noble/hashes on boundary inputs.
