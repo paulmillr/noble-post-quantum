@@ -13,6 +13,9 @@
  *   hash families, in-place buffer aliasing, non-zero offsets with poisoned neighbors, boundary
  *   WOTS steps (`sigStep in {-1, 0, 1, 14, 15}`, `start in {0, 1, 14, 15}`), and extreme address
  *   fields (`WIDE_KP` keypair >= 256, 64-bit tree index with bit 63 set);
+ * - `createSlhDsa` with caller-written six-function contexts: the same bytes as the built-in sets
+ *   for both address layouts, even when a context reuses its output buffer, and the checks of
+ *   arguments and output lengths;
  * - byte-for-byte differential parity against the pre-optimization implementation kept in
  *   test/misc/reference-slhdsa.ts across keygen, getPublicKey, sign, and verify.
  */
@@ -22,8 +25,10 @@ import { bytesToHex, concatBytes } from '@noble/hashes/utils.js';
 import { makeRng } from '@paulmillr/jsbt/random.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual as eql, throws } from 'node:assert';
+import { Buffer } from 'node:buffer';
 import {
   __tests,
+  createSlhDsa,
   PARAMS,
   slh_dsa_sha2_128f,
   slh_dsa_sha2_128s,
@@ -37,6 +42,7 @@ import {
   slh_dsa_shake_192s,
   slh_dsa_shake_256f,
   slh_dsa_shake_256s,
+  type GetContext,
 } from '../src/slh-dsa.ts';
 import { equalBytes, randomBytes } from '../src/utils.ts';
 import * as reference from './misc/reference-slhdsa.ts';
@@ -350,6 +356,148 @@ describe('SLH-DSA', () => {
       );
       eql(bytesToBigIntBE(buf, 1, 8), 0xffffffffffffffffn);
       eql(bytesToBigIntBE(buf, 9, 8), 0x8000000000000001n);
+    });
+  });
+
+  describe('createSlhDsa', () => {
+    // FIPS 205 §11.1 (SHAKE) written with plain @noble/hashes: the six Context functions only.
+    const shake = (dkLen: number, ...parts: Uint8Array[]) => {
+      const h = shake256.create({ dkLen });
+      for (const part of parts) h.update(part);
+      return h.digest();
+    };
+    const shakeContext: GetContext =
+      ({ N }) =>
+      (pkSeed, skSeed) => ({
+        PRFaddr: (adrs) => shake(N, pkSeed, adrs, skSeed!),
+        PRFmsg: (skPRF, random, msg) => shake(N, skPRF, random, msg),
+        Hmsg: (R, pk, msg, outLen) => shake(outLen, R, pk, msg),
+        thash1: (input, adrs) => shake(N, pkSeed, adrs, input),
+        thashN: (_blocks, input, adrs) => shake(N, pkSeed, adrs, input),
+        clean: () => {},
+      });
+
+    it('rebuilds slh_dsa_shake_128f from a caller-written FIPS 205 §11.1 context', () => {
+      const custom = createSlhDsa(PARAMS['128f'], { getContext: shakeContext });
+      const seed = randomBytes(slh_dsa_shake_128f.lengths.seed!);
+      const keys = slh_dsa_shake_128f.keygen(seed);
+      eql(custom.keygen(seed), keys);
+      const msg = randomBytes(37);
+      const context = Uint8Array.of(1, 2, 3);
+      const sig = slh_dsa_shake_128f.sign(msg, keys.secretKey, { context, extraEntropy: false });
+      eql(custom.sign(msg, keys.secretKey, { context, extraEntropy: false }), sig);
+      eql(custom.verify(sig, msg, keys.publicKey, { context }), true);
+    });
+
+    it('built-in contexts reduced to their six Context functions match the built-in sets', () => {
+      // Drop the fast-path hooks: createSlhDsa must rebuild them from the six functions.
+      const sixOnly =
+        (getContext: GetContext): GetContext =>
+        (opts) => {
+          const getKeyContext = getContext(opts);
+          return (pkSeed, skSeed) => {
+            const { PRFaddr, PRFmsg, Hmsg, thash1, thashN, clean } = getKeyContext(pkSeed, skSeed);
+            return { PRFaddr, PRFmsg, Hmsg, thash1, thashN, clean };
+          };
+        };
+      // SHAKE uses 32-byte addresses (isCompressed: false), SHA2 uses 22-byte ones (true).
+      const cases = [
+        { name: 'shake_128f', opts: PARAMS['128f'], hash: SHAKE_SIMPLE, std: slh_dsa_shake_128f },
+        { name: 'sha2_128f', opts: PARAMS['128f'], hash: SHA256_SIMPLE, std: slh_dsa_sha2_128f },
+        { name: 'sha2_192f', opts: PARAMS['192f'], hash: SHA512_SIMPLE, std: slh_dsa_sha2_192f },
+      ];
+      for (const { name, opts, hash, std } of cases) {
+        const custom = createSlhDsa(opts, {
+          isCompressed: hash.isCompressed,
+          getContext: sixOnly(hash.getContext),
+        });
+        const seed = randomBytes(std.lengths.seed!);
+        const keys = std.keygen(seed);
+        eql(custom.keygen(seed), keys, `${name} keygen`);
+        const msg = randomBytes(37);
+        const sig = std.sign(msg, keys.secretKey, { extraEntropy: false });
+        eql(custom.sign(msg, keys.secretKey, { extraEntropy: false }), sig, `${name} sign`);
+        eql(custom.verify(sig, msg, keys.publicKey), true, `${name} verify`);
+        const bad = sig.slice();
+        bad[bad.length - 1] ^= 1;
+        eql(custom.verify(bad, msg, keys.publicKey), false, `${name} verify damaged`);
+      }
+    });
+
+    it('rejects invalid arguments', () => {
+      const getContext = shakeContext;
+      throws(() => createSlhDsa(PARAMS['128f'], undefined as any), TypeError);
+      throws(() => createSlhDsa(PARAMS['128f'], {} as any), TypeError);
+      throws(
+        () => createSlhDsa(PARAMS['128f'], { getContext, compressed: true } as any),
+        TypeError
+      );
+      throws(() => createSlhDsa(PARAMS['128f'], { getContext, isCompressed: 1 } as any), TypeError);
+      throws(() => createSlhDsa({ ...PARAMS['128f'] }, { getContext }), /PARAMS/);
+    });
+
+    it('rejects a Context output of the wrong length', () => {
+      // Without this check, a short output would be padded with zeros, so secret values would
+      // end with zero bytes.
+      const shortPrf: GetContext = (opts) => (pkSeed, skSeed) => ({
+        ...shakeContext(opts)(pkSeed, skSeed),
+        PRFaddr: (adrs) => shake(opts.N - 1, pkSeed, adrs, skSeed!),
+      });
+      const longHmsg: GetContext = (opts) => (pkSeed, skSeed) => ({
+        ...shakeContext(opts)(pkSeed, skSeed),
+        Hmsg: (R, pk, msg, outLen) => shake(outLen + 1, R, pk, msg),
+      });
+      throws(() => createSlhDsa(PARAMS['128f'], { getContext: shortPrf }).keygen(), RangeError);
+      const slh = createSlhDsa(PARAMS['128f'], { getContext: longHmsg });
+      const { secretKey } = slh.keygen();
+      throws(() => slh.sign(randomBytes(32), secretKey), RangeError);
+    });
+
+    it('accepts a context that returns its outputs in one reused buffer', () => {
+      // FIPS 205 §11.1 functions that build each input in one buffer, which also holds their
+      // output. A function that got this buffer back as input would overwrite it first. The
+      // buffer is also a Node.js Buffer, whose `slice()` returns a view instead of a copy.
+      const oneBuffer =
+        (alloc: (len: number) => Uint8Array): GetContext =>
+        (opts) =>
+        (pkSeed, skSeed) => {
+          const { N } = opts;
+          const buf = alloc(N + 32 + N); // PK.seed || ADRS || value
+          const hash = (adrs: Uint8Array, value: Uint8Array) => {
+            buf.set(pkSeed, 0);
+            buf.set(adrs, N);
+            buf.set(value, N + 32);
+            buf.set(shake(N, buf), 0);
+            return buf.subarray(0, N);
+          };
+          return {
+            ...shakeContext(opts)(pkSeed, skSeed),
+            PRFaddr: (adrs) => hash(adrs, skSeed!),
+            PRFmsg: (skPRF, random, msg) => {
+              buf.set(shake(N, skPRF, random, msg), 0);
+              return buf.subarray(0, N);
+            },
+            Hmsg: (R, pk, msg, outLen) => {
+              buf.set(pkSeed, 0);
+              return shake(outLen, R, pk, msg);
+            },
+            thash1: (input, adrs) => hash(adrs, input),
+          };
+        };
+      const seed = randomBytes(slh_dsa_shake_128f.lengths.seed!);
+      const keys = slh_dsa_shake_128f.keygen(seed);
+      const msg = randomBytes(37);
+      const sig = slh_dsa_shake_128f.sign(msg, keys.secretKey, { extraEntropy: false });
+      const allocs = {
+        Uint8Array: (len: number) => new Uint8Array(len),
+        Buffer: (len: number) => Buffer.alloc(len),
+      };
+      for (const [name, alloc] of Object.entries(allocs)) {
+        const custom = createSlhDsa(PARAMS['128f'], { getContext: oneBuffer(alloc) });
+        eql(custom.keygen(seed), keys, `${name} keygen`);
+        eql(custom.sign(msg, keys.secretKey, { extraEntropy: false }), sig, `${name} sign`);
+        eql(custom.verify(sig, msg, keys.publicKey), true, `${name} verify`);
+      }
     });
   });
 
