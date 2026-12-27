@@ -858,18 +858,19 @@ const ROUNDING_1: RoundingKernels = /* @__PURE__ */ (() => ({
     }
   },
   useHintAndPackW1(wApprox, hRow, w1Out, w1PackOff) {
+    // Branchless UseHint(h, v) = floor(((u ^ h) + 1) / 2) mod 44, where
+    // u = floor((v - 1) / GAMMA2_1) mod 88 (GAMMA2_1 = 93 * 1024).
+    // For v = 0, vm1 = -1 wraps r to Q - 1 = 88 * GAMMA2_1, so adding (vm1 >> 31) maps 88 -> 87.
     const useOne = (idx: number): number => {
       let v = wApprox[idx];
       v = (v + ((v >> 31) & Q)) | 0;
+      v = (v + ((v >> 31) & Q)) | 0;
       v = (v - (((Q - 1 - v) >> 31) & Q)) | 0;
-      let a1 = (Math.imul((v + 127) >> 7, 11275) + (1 << 23)) >> 24;
-      a1 ^= ((43 - a1) >> 31) & a1;
-      if (hRow[idx]) {
-        let a0 = (v - Math.imul(a1, ALPHA_1)) | 0;
-        a0 = (a0 - (((Q_HALF - a0) >> 31) & Q)) | 0;
-        a1 = a0 > 0 ? (a1 === 43 ? 0 : a1 + 1) : a1 === 0 ? 43 : a1 - 1;
-      }
-      return a1;
+      const vm1 = (v - 1) | 0;
+      const r = (vm1 + ((vm1 >> 31) & Q)) | 0;
+      const u = (Math.imul(r >> 10, 90201) >>> 23) + (vm1 >> 31);
+      const t = ((u ^ hRow[idx]) + 1) >> 1;
+      return t - (44 & ((43 - t) >> 31));
     };
     for (let c = 0; c < N; c += 4) {
       const a0 = useOne(c);
