@@ -92,6 +92,7 @@ import { expand, extract } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { sha3_256, shake256 } from '@noble/hashes/sha3.js';
 import { abytes, ahash, anumber, isBytes, type CHash, type CHashXOF } from '@noble/hashes/utils.js';
+import { keccakAbsorbBI, keccakSqueezeBytesBI } from './_hashes.ts';
 import { ml_kem1024, ml_kem768 } from './ml-kem.ts';
 import {
   aobject,
@@ -237,9 +238,13 @@ export function _ecdhKem(curve: CurveECDH, allowZeroKey: boolean = false): KEM {
       const seed = copyBytes(rand);
       let ek: Uint8Array | undefined = undefined;
       try {
-        ek = kg.keygen(seed).secretKey;
+        const keys = kg.keygen(seed);
+        ek = keys.secretKey;
         const sharedSecret = decapsulate(publicKey, ek);
-        const cipherText = curve.getPublicKey(ek) as Uint8Array<ArrayBuffer>;
+        const pk = keys.publicKey;
+        const cipherText = (
+          pk.buffer === seed.buffer || pk.buffer === ek.buffer ? copyBytes(pk) : pk
+        ) as Uint8Array<ArrayBuffer>;
         return { sharedSecret, cipherText };
       } finally {
         // Invalid peer public keys can make decapsulation throw; wipe both the detached seed and
@@ -838,22 +843,62 @@ export const KitchenSink_ml_kem768_x25519: KEM = /* @__PURE__ */ (() =>
     sha256
   ))();
 
+// Minimal BI+LC SHAKE256 / SHA3-256 helpers over `_hashes.ts` so built-in ML-KEM hybrid presets
+// reuse the Keccak core already bundled by `ml-kem.ts` and stream combiner inputs without
+// allocating an unwiped `concatBytes(ss0, ss1, ...)` buffer.
+function shake256BI(seed: Uint8Array, seedLen: number): Uint8Array<ArrayBuffer> {
+  const dkLen = anumber(seedLen, 'seedLen');
+  const s = new Int32Array(50);
+  const t = new Int32Array(50);
+  const buf = new Uint8Array(136);
+  const out = new Uint8Array(dkLen);
+  try {
+    keccakAbsorbBI(s, t, buf, 136, 0x1f, seed);
+    keccakSqueezeBytesBI(s, t, 17, out);
+    return out;
+  } finally {
+    cleanBytes(s, t, buf);
+  }
+}
+
+function sha3_256BI5(
+  in1: Uint8Array,
+  in2: Uint8Array,
+  in3: Uint8Array,
+  in4: Uint8Array,
+  in5: Uint8Array
+): Uint8Array<ArrayBuffer> {
+  const s = new Int32Array(50);
+  const t = new Int32Array(50);
+  const buf = new Uint8Array(136);
+  const out = new Uint8Array(32);
+  try {
+    keccakAbsorbBI(s, t, buf, 136, 0x06, in1, in2, in3, in4, in5);
+    keccakSqueezeBytesBI(s, t, 17, out);
+    return out;
+  } finally {
+    cleanBytes(s, t, buf);
+  }
+}
+
 // Always X25519 and ML-KEM - 768, no point to export
 /** X25519 + ML-KEM-768 hybrid preset.
  * Uses the hard-coded domain-separation label `\\.//^\\` and hashes only `ct1 || pk1`
  * from the X25519 side in addition to the two component shared secrets.
  */
-export const ml_kem768_x25519: KEM = /* @__PURE__ */ (() =>
-  combineKEMS(
+export const ml_kem768_x25519: KEM = /* @__PURE__ */ (() => {
+  // Awesome label, so much escaping hell in a single line.
+  const labelBytes = asciiToBytes('\\.//^\\');
+  return combineKEMS(
     32,
     32,
-    expandSeedXof(shake256),
-    // Awesome label, so much escaping hell in a single line.
+    shake256BI,
     (pk: Uint8Array[], ct: Uint8Array[], ss: Uint8Array[]) =>
-      sha3_256(concatBytes(ss[0], ss[1], ct[1], pk[1], asciiToBytes('\\.//^\\'))),
+      sha3_256BI5(ss[0], ss[1], ct[1], pk[1], labelBytes),
     ml_kem768,
     x25519kem
-  ))();
+  );
+})();
 
 /**
  * Internal SEC 1-style KEM wrapper for NIST curves.
@@ -910,10 +955,10 @@ function nistCurveKem(curve: ECDSA, scalarLen: number, elemLen: number, nseed: n
       abytes(rand, nseed, 'rand');
       let ek: Uint8Array | undefined = undefined;
       try {
-        ek = rejectionSampling(rand).secretKey;
+        const keys = rejectionSampling(rand);
+        ek = keys.secretKey;
         const sharedSecret = decapsulate(publicKey, ek);
-        const cipherText = curve.getPublicKey(ek, false) as Uint8Array<ArrayBuffer>;
-        return { sharedSecret, cipherText };
+        return { sharedSecret, cipherText: keys.publicKey };
       } finally {
         // Rejection-sampled NIST-curve ephemeral secret keys are temporary encapsulation state and
         // must be wiped even if peer-key validation or shared-secret derivation throws.
@@ -938,6 +983,7 @@ function concreteHybridKem(label: string, mlkem: KEM, curve: ECDSA, nseed: numbe
   const curveKem = nistCurveKem(curve, scalarLen, elemLen, nseed);
   const mlkemSeedLen = 64;
   const totalSeedLen = mlkemSeedLen + nseed;
+  const labelBytes = asciiToBytes(label);
 
   return combineKEMS(
     32,
@@ -948,10 +994,10 @@ function concreteHybridKem(label: string, mlkem: KEM, curve: ECDSA, nseed: numbe
       // Returned directly: the previous concatBytes of two adjacent subarrays produced an
       // identical copy while leaving this original buffer unwiped; expandDecapsulationKey
       // wipes the returned buffer after the child seeds are copied out.
-      return shake256(seed, { dkLen: totalSeedLen });
+      return shake256BI(seed, totalSeedLen);
     },
     (pk: Uint8Array[], ct: Uint8Array[], ss: Uint8Array[]) =>
-      sha3_256(concatBytes(ss[0], ss[1], ct[1], pk[1], asciiToBytes(label))),
+      sha3_256BI5(ss[0], ss[1], ct[1], pk[1], labelBytes),
     mlkem,
     curveKem
   );

@@ -29,13 +29,14 @@
 /*! noble-post-quantum - MIT License (c) 2024 Paul Miller (paulmillr.com) */
 import { hmac } from '@noble/hashes/hmac.js';
 import { _SHA512, sha256, sha512 } from '@noble/hashes/sha2.js';
-import { shake256 } from '@noble/hashes/sha3.js';
 import { abool, concatBytes, type CHash } from '@noble/hashes/utils.js';
 import {
   copyN,
   copyState8,
   initLCState,
+  keccakAbsorbBI,
   keccakP1600BI,
+  keccakSqueezeBytesBI,
   packAdrs22Bytes,
   packAdrs22Words,
   readWordBE,
@@ -47,6 +48,7 @@ import {
   xorBytesBI,
 } from './_hashes.ts';
 import {
+  EMPTY,
   abytes,
   aobject,
   checkHash,
@@ -221,6 +223,14 @@ type FastContext = Context & {
     addr: ADRS,
     start: number
   ) => void;
+  HmsgParts?: (
+    R: Uint8Array,
+    pk: Uint8Array,
+    prefix: Uint8Array,
+    ctx: Uint8Array,
+    m: Uint8Array,
+    outLen: number
+  ) => Uint8Array<ArrayBuffer>;
 };
 
 /** Factory that creates a context generator for one SLH-DSA parameter set. */
@@ -342,8 +352,20 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
 
   // `pk` is the full public key byte string `PK.seed || PK.root`; after splitting `Hmsg`,
   // mask away any spare high bits so `idx_tree` / `idx_leaf` match the spec's final mod-2^k steps.
-  const hashMessage = (R: Uint8Array, pk: Uint8Array, msg: Uint8Array, context: Context) => {
-    const digest = context.Hmsg(R, pk, msg, HASH_MSG_LEN);
+  const hashMessage = (
+    R: Uint8Array,
+    pk: Uint8Array,
+    msg: Uint8Array,
+    context: FastContext,
+    prefix: Uint8Array | null = null,
+    ctx: Uint8Array | null = null
+  ) => {
+    const digest =
+      prefix !== null
+        ? context.HmsgParts
+          ? context.HmsgParts(R, pk, prefix, ctx!, msg, HASH_MSG_LEN)
+          : context.Hmsg(R, pk, concatBytes(prefix, ctx!, msg), HASH_MSG_LEN)
+        : context.Hmsg(R, pk, msg, HASH_MSG_LEN);
     const md = digest.subarray(0, MD_BYTES);
     const tree = bytesToBigIntBE(digest, MD_BYTES, TREE_BYTES) & TREE_MASK;
     const leafIdx = Number(bytesToBigIntBE(digest, MD_BYTES + TREE_BYTES, LEAF_BYTES)) & LEAF_MASK;
@@ -505,6 +527,7 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
 
   const signCore = (msg: Uint8Array, sk: Uint8Array, opts: SigOpts): Uint8Array<ArrayBuffer> => {
     opts = validateSigOpts(opts, INTERNAL_SIG_OPT_KEYS);
+    abytes(msg, undefined, 'msg');
     abytes(sk, SK_LEN, 'secretKey');
     const skSeed = sk.subarray(0, N);
     const skPRF = sk.subarray(N, 2 * N);
@@ -695,101 +718,112 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
       // mistaking this for the public verify and passing `context`) is reported rather than
       // silently swallowed by this function's arity.
       validateVerOpts(opts, INTERNAL_VER_OPT_KEYS);
-      abytes(publicKey, PK_LEN, 'publicKey');
-      // FIPS 205 Algorithm 20 step 1 rejects wrong-length signatures. Like ml-dsa, treat that as
-      // API misuse and throw (TypeError for non-bytes, RangeError for a wrong length); only
-      // correctly-sized signatures that fail verification return false.
-      abytes(sig, SIG_LEN, 'signature');
-      const pkSeed = publicKey.subarray(0, N);
-      const pubRoot = publicKey.subarray(N, PK_LEN);
-      const context = getContext(pkSeed) as FastContext;
-      const wotsAddr = new Uint8Array(ADDR_BYTES);
-      const forsTreeAddr = new Uint8Array(ADDR_BYTES);
-      const forsPkAddr = new Uint8Array(ADDR_BYTES);
-      const treeAddr = new Uint8Array(ADDR_BYTES);
-      const wotsPkAddr = new Uint8Array(ADDR_BYTES);
-      const forsRoots = new Uint8Array(K * N);
-      const wotsPk = new Uint8Array(WOTS_BYTES);
-      const wotsSteps = new Uint32Array(WOTS_LEN);
-      const buffer = new Uint8Array(2 * N);
-      const leafBuf = new Uint8Array(N);
-      const root = new Uint8Array(N);
-      try {
-        const random = sig.subarray(0, N);
-        let { tree, leafIdx, md } = hashMessage(random, publicKey, msg, context);
-        wotsAddr[OFFSET_TYPE] = AddressType.WOTS;
-        setTree(wotsAddr, tree);
-        setKeypair(wotsAddr, leafIdx);
-        // FORS signature verification
-        copyKeypairAddr(forsTreeAddr, wotsAddr);
-        forsTreeAddr[OFFSET_TYPE] = AddressType.FORSTREE;
-        const indices = messageToIndices(md);
-        const { thash1Into, wotsChainVer } = context;
-        let sigOff = N;
-        for (let i = 0; i < K; i++) {
-          const idxOffset = i << A;
-          forsTreeAddr[OFFSET_CHAIN_ADDR] = 0;
-          setIndex(forsTreeAddr, indices[i] + idxOffset);
-          thash1Into(leafBuf, 0, sig, sigOff, forsTreeAddr);
-          sigOff += N;
-          computeRootInto(
-            leafBuf,
-            0,
-            indices[i],
-            idxOffset,
-            sig,
-            sigOff,
-            A,
-            context,
-            forsTreeAddr,
-            buffer,
-            forsRoots,
-            i * N
-          );
-          sigOff += A * N;
-        }
-        copyKeypairAddr(forsPkAddr, wotsAddr);
-        forsPkAddr[OFFSET_TYPE] = AddressType.FORSPK;
-        root.set(context.thashN(K, forsRoots, forsPkAddr));
-        // Hypertree WOTS+ verification
-        treeAddr[OFFSET_TYPE] = AddressType.HASHTREE;
-        wotsPkAddr[OFFSET_TYPE] = AddressType.WOTSPK;
-        for (let i = 0; i < D; i++, tree >>= TREE_HEIGHT_BIG) {
-          treeAddr[OFFSET_LAYER] = i;
-          setTree(treeAddr, tree);
-          copySubtree(wotsAddr, treeAddr);
-          setKeypair(wotsAddr, leafIdx);
-          copyKeypairAddr(wotsPkAddr, wotsAddr);
-          chainLengthsInto(root, wotsSteps);
-          for (let j = 0; j < WOTS_LEN; j++) {
-            wotsAddr[OFFSET_CHAIN_ADDR] = j;
-            wotsChainVer(wotsPk, j * N, sig, sigOff + j * N, wotsAddr, wotsSteps[j]);
-          }
-          sigOff += WOTS_BYTES;
-          leafBuf.set(context.thashN(WOTS_LEN, wotsPk, wotsPkAddr));
-          computeRootInto(
-            leafBuf,
-            0,
-            leafIdx,
-            0,
-            sig,
-            sigOff,
-            TREE_HEIGHT,
-            context,
-            treeAddr,
-            buffer,
-            root,
-            0
-          );
-          sigOff += AUTH_BYTES;
-          leafIdx = Number(tree & BigInt(LEAF_MASK));
-        }
-        return equalBytes(root, pubRoot);
-      } finally {
-        context.clean();
-      }
+      abytes(msg, undefined, 'msg');
+      return verifyCore(sig, msg, publicKey, null, null);
     },
   });
+
+  function verifyCore(
+    sig: Uint8Array,
+    msg: Uint8Array,
+    publicKey: Uint8Array,
+    prefix: Uint8Array | null,
+    ctx: Uint8Array | null
+  ): boolean {
+    abytes(publicKey, PK_LEN, 'publicKey');
+    // FIPS 205 Algorithm 20 step 1 rejects wrong-length signatures. Like ml-dsa, treat that as
+    // API misuse and throw (TypeError for non-bytes, RangeError for a wrong length); only
+    // correctly-sized signatures that fail verification return false.
+    abytes(sig, SIG_LEN, 'signature');
+    const pkSeed = publicKey.subarray(0, N);
+    const pubRoot = publicKey.subarray(N, PK_LEN);
+    const context = getContext(pkSeed) as FastContext;
+    const wotsAddr = new Uint8Array(ADDR_BYTES);
+    const forsTreeAddr = new Uint8Array(ADDR_BYTES);
+    const forsPkAddr = new Uint8Array(ADDR_BYTES);
+    const treeAddr = new Uint8Array(ADDR_BYTES);
+    const wotsPkAddr = new Uint8Array(ADDR_BYTES);
+    const forsRoots = new Uint8Array(K * N);
+    const wotsPk = new Uint8Array(WOTS_BYTES);
+    const wotsSteps = new Uint32Array(WOTS_LEN);
+    const buffer = new Uint8Array(2 * N);
+    const leafBuf = new Uint8Array(N);
+    const root = new Uint8Array(N);
+    try {
+      const random = sig.subarray(0, N);
+      let { tree, leafIdx, md } = hashMessage(random, publicKey, msg, context, prefix, ctx);
+      wotsAddr[OFFSET_TYPE] = AddressType.WOTS;
+      setTree(wotsAddr, tree);
+      setKeypair(wotsAddr, leafIdx);
+      // FORS signature verification
+      copyKeypairAddr(forsTreeAddr, wotsAddr);
+      forsTreeAddr[OFFSET_TYPE] = AddressType.FORSTREE;
+      const indices = messageToIndices(md);
+      const { thash1Into, wotsChainVer } = context;
+      let sigOff = N;
+      for (let i = 0; i < K; i++) {
+        const idxOffset = i << A;
+        forsTreeAddr[OFFSET_CHAIN_ADDR] = 0;
+        setIndex(forsTreeAddr, indices[i] + idxOffset);
+        thash1Into(leafBuf, 0, sig, sigOff, forsTreeAddr);
+        sigOff += N;
+        computeRootInto(
+          leafBuf,
+          0,
+          indices[i],
+          idxOffset,
+          sig,
+          sigOff,
+          A,
+          context,
+          forsTreeAddr,
+          buffer,
+          forsRoots,
+          i * N
+        );
+        sigOff += A * N;
+      }
+      copyKeypairAddr(forsPkAddr, wotsAddr);
+      forsPkAddr[OFFSET_TYPE] = AddressType.FORSPK;
+      root.set(context.thashN(K, forsRoots, forsPkAddr));
+      // Hypertree WOTS+ verification
+      treeAddr[OFFSET_TYPE] = AddressType.HASHTREE;
+      wotsPkAddr[OFFSET_TYPE] = AddressType.WOTSPK;
+      for (let i = 0; i < D; i++, tree >>= TREE_HEIGHT_BIG) {
+        treeAddr[OFFSET_LAYER] = i;
+        setTree(treeAddr, tree);
+        copySubtree(wotsAddr, treeAddr);
+        setKeypair(wotsAddr, leafIdx);
+        copyKeypairAddr(wotsPkAddr, wotsAddr);
+        chainLengthsInto(root, wotsSteps);
+        for (let j = 0; j < WOTS_LEN; j++) {
+          wotsAddr[OFFSET_CHAIN_ADDR] = j;
+          wotsChainVer(wotsPk, j * N, sig, sigOff + j * N, wotsAddr, wotsSteps[j]);
+        }
+        sigOff += WOTS_BYTES;
+        leafBuf.set(context.thashN(WOTS_LEN, wotsPk, wotsPkAddr));
+        computeRootInto(
+          leafBuf,
+          0,
+          leafIdx,
+          0,
+          sig,
+          sigOff,
+          TREE_HEIGHT,
+          context,
+          treeAddr,
+          buffer,
+          root,
+          0
+        );
+        sigOff += AUTH_BYTES;
+        leafIdx = Number(tree & BigInt(LEAF_MASK));
+      }
+      return equalBytes(root, pubRoot);
+    } finally {
+      context.clean();
+    }
+  }
   return Object.freeze({
     info: Object.freeze({ type: 'slh-dsa' }),
     internal,
@@ -808,7 +842,11 @@ function gen(opts: SphincsOpts, hashOpts_: InternalSphincsHashOpts): SphincsSign
     },
     verify: (sig: Uint8Array, msg: Uint8Array, publicKey: Uint8Array, opts: VerOpts = {}) => {
       opts = validateVerOpts(opts);
-      return internal.verify(sig, getMessage(msg, opts.context), publicKey);
+      abytes(msg, undefined, 'msg');
+      const ctx = opts.context ?? EMPTY;
+      abytes(ctx, undefined, 'ctx');
+      if (ctx.length > 255) throw new RangeError('context should be 255 bytes or less');
+      return verifyCore(sig, msg, publicKey, Uint8Array.of(0, ctx.length), ctx);
     },
     prehash: (hash: CHash): Signer => {
       checkHash(hash as CHash, securityLevel);
@@ -970,10 +1008,9 @@ const genShake =
     const nLanes = N >>> 3; // 2, 3, or 4
     const nWords = N >>> 2; // 4, 6, or 8
     const inpWord = nWords + 8; // 12, 14, or 16
-    const h0 = shake256.create({}).update(pubSeed);
-    const h0tmp = h0.clone();
     const s = new Int32Array(50);
     const t = new Int32Array(50);
+    const buf = new Uint8Array(136);
     const thashOut = new Uint8Array(N);
     const prfOut = new Uint8Array(N);
 
@@ -1029,10 +1066,9 @@ const genShake =
         writeBIState(thashOut, 0, s, nLanes);
         return thashOut;
       }
-      h0._cloneInto(h0tmp)
-        .update(addr)
-        .update(input.length === len ? input : input.subarray(0, len))
-        .xofInto(thashOut);
+      const slice = input.length === len ? input : input.subarray(0, len);
+      keccakAbsorbBI(s, t, buf, 136, 0x1f, pubSeed, addr, slice);
+      keccakSqueezeBytesBI(s, t, 17, thashOut);
       return thashOut;
     };
 
@@ -1149,16 +1185,29 @@ const genShake =
         writeBIState(out, outOff, s, nLanes);
       },
       PRFmsg: (skPRF: Uint8Array, random: Uint8Array, msg: Uint8Array): Uint8Array<ArrayBuffer> => {
-        return shake256
-          .create({})
-          .update(skPRF)
-          .update(random)
-          .update(msg)
-          .digest()
-          .subarray(0, N) as Uint8Array<ArrayBuffer>;
+        const out = new Uint8Array(N);
+        keccakAbsorbBI(s, t, buf, 136, 0x1f, skPRF, random, msg);
+        keccakSqueezeBytesBI(s, t, 17, out);
+        return out;
       },
       Hmsg: (R: Uint8Array, pk: Uint8Array, m: Uint8Array, outLen): Uint8Array<ArrayBuffer> => {
-        return shake256.create({}).update(R.subarray(0, N)).update(pk).update(m).xof(outLen);
+        const out = new Uint8Array(outLen);
+        keccakAbsorbBI(s, t, buf, 136, 0x1f, R.subarray(0, N), pk, m);
+        keccakSqueezeBytesBI(s, t, 17, out);
+        return out;
+      },
+      HmsgParts: (
+        R: Uint8Array,
+        pk: Uint8Array,
+        prefix: Uint8Array,
+        ctx: Uint8Array,
+        m: Uint8Array,
+        outLen: number
+      ): Uint8Array<ArrayBuffer> => {
+        const out = new Uint8Array(outLen);
+        keccakAbsorbBI(s, t, buf, 136, 0x1f, R.subarray(0, N), pk, prefix, ctx, m);
+        keccakSqueezeBytesBI(s, t, 17, out);
+        return out;
       },
       thash1: thash.bind(null, 1),
       thashN: thash,
@@ -1232,9 +1281,7 @@ const genShake =
         start: number
       ): void => runWotsChainBI(pkOut, pkOff, null, 0, addr, start, chainEnd, -1, sigIn, sigOff),
       clean: () => {
-        h0.destroy();
-        h0tmp.destroy();
-        cleanBytes(s, t, tpl1, tplPrf, tpl2, chainTpl, thashOut, prfOut);
+        cleanBytes(s, t, buf, tpl1, tplPrf, tpl2, chainTpl, thashOut, prfOut);
       },
     };
   };
@@ -1562,6 +1609,28 @@ const genSha =
           R.subarray(0, N),
           pk.subarray(0, N),
           h1.create().update(R.subarray(0, N)).update(pk).update(m).digest()
+        );
+        return mgf1(seed, outLen, h1);
+      },
+      HmsgParts: (
+        R: Uint8Array,
+        pk: Uint8Array,
+        prefix: Uint8Array,
+        ctx: Uint8Array,
+        m: Uint8Array,
+        outLen: number
+      ): Uint8Array<ArrayBuffer> => {
+        const seed = concatBytes(
+          R.subarray(0, N),
+          pk.subarray(0, N),
+          h1
+            .create()
+            .update(R.subarray(0, N))
+            .update(pk)
+            .update(prefix)
+            .update(ctx)
+            .update(m)
+            .digest()
         );
         return mgf1(seed, outLen, h1);
       },

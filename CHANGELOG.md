@@ -1,5 +1,12 @@
 # Changelog for noble-post-quantum
 
+## 0.8.2 (unreleased)
+
+- hybrid: speed-up `encapsulate()` by reusing derived ephemeral public keys (+23% `ml_kem768_x25519`, +14-15% `ml_kem768_p256` and `ml_kem1024_p384`)
+- hybrid: reuse internal BI+LC Keccak for `ml_kem768_x25519`, `ml_kem768_p256`, and `ml_kem1024_p384` (-13% gzip on `ml_kem768_x25519`, -7% gzip on `p256`/`p384`) and stream combiner inputs without allocating an unwiped preimage buffer
+- slh-dsa: reuse internal BI+LC Keccak in SHAKE sets (-17% gzip on `slh_dsa_shake_*`, -6.5% gzip on full `slh-dsa`) and stream `verify()` prefix/context without copying `msg`
+- ml-dsa: branchless `UseHint` for ML-DSA-44 and add ML-KEM/ML-DSA edge test vectors
+
 ## 0.8.1 (2026-12-22)
 
 - Speed-up algorithms:

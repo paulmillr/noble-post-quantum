@@ -110,7 +110,7 @@ export function unpackBILanes(dst: Uint8Array, dstOff: number, s: Int32Array, la
 }
 
 /**
- * Absorb 1..3 byte slices into a fresh BI+LC Keccak sponge, apply domain separator `ds` and final
+ * Absorb 1..5 byte slices into a fresh BI+LC Keccak sponge, apply domain separator `ds` and final
  * pad bit `0x80` at byte `rate - 1`, and permute once. Caller owns and wipes `s`, `t`, and `buf`.
  */
 export function keccakAbsorbBI(
@@ -121,7 +121,9 @@ export function keccakAbsorbBI(
   ds: number,
   in1: Uint8Array,
   in2: Uint8Array | null = null,
-  in3: Uint8Array | null = null
+  in3: Uint8Array | null = null,
+  in4: Uint8Array | null = null,
+  in5: Uint8Array | null = null
 ): void {
   const rateLanes = rate >>> 3;
   initLCState(s);
@@ -155,6 +157,8 @@ export function keccakAbsorbBI(
   absorb(in1);
   if (in2 !== null) absorb(in2);
   if (in3 !== null) absorb(in3);
+  if (in4 !== null) absorb(in4);
+  if (in5 !== null) absorb(in5);
   const tailLanes = (pos + 8) >>> 3;
   buf.fill(0, pos, tailLanes << 3);
   buf[pos] = pos === rate - 1 ? ds | 0x80 : ds;
