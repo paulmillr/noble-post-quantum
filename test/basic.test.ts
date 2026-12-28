@@ -570,6 +570,18 @@ describe('Basic', () => {
       }
     }
   });
+  it('SLH-DSA internal sign and verify require byte messages, even when empty', () => {
+    for (const { internal } of [slh_dsa_sha2_128f, slh_dsa_shake_128f]) {
+      const { publicKey, secretKey } = internal.keygen(new Uint8Array(48));
+      const empty = new Uint8Array();
+      const sig = internal.sign(empty, secretKey, { extraEntropy: false });
+      eql(internal.verify(sig, empty, publicKey), true);
+      for (const msg of [undefined, null, 'abc', [1, 2], new Uint16Array([257])]) {
+        throws(() => internal.sign(msg as any, secretKey), TypeError);
+        throws(() => internal.verify(sig, msg as any, publicKey), TypeError);
+      }
+    }
+  });
   it('SLH-DSA verify throws on wrong-length signature', () => {
     // Like ml-dsa: a wrong signature/publicKey *length* is misuse (RangeError), while a
     // correctly-sized signature that fails verification returns false.
