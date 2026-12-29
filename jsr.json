@@ -5,6 +5,7 @@
     ".": "./src/index.ts",
     "./_crystals.js": "./src/_crystals.ts",
     "./falcon.js": "./src/falcon.ts",
+    "./hqc.js": "./src/hqc.ts",
     "./hybrid.js": "./src/hybrid.ts",
     "./ml-dsa.js": "./src/ml-dsa.ts",
     "./ml-kem.js": "./src/ml-kem.ts",

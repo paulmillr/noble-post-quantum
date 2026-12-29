@@ -463,7 +463,8 @@ function combineKeys(
  * the sum of component seed lengths. Callers remain responsible for choosing a security-appropriate
  * size.
  * @param realMsgLen - Positive shared-secret length returned by `combiner`, or `undefined` to use
- * the sum of component message lengths.
+ * the sum of component shared-secret lengths. Encapsulation consumes each component's
+ * `lengths.msgRand` bytes of randomness, falling back to `lengths.msg` when omitted.
  * @param expandSeed - Seed expander used to derive per-KEM seeds.
  * @param combiner - Combines the per-KEM outputs into one shared secret.
  * @param kems - At least one KEM implementation. A construction advertised as hybrid normally
@@ -508,15 +509,23 @@ export function combineKEMS(
   const keys = combineKeys(realSeedLen, expandSeed, ...rawKems);
   const ctCoder = splitLengths(rawKems, 'cipherText');
   const pkCoder = splitLengths(rawKems, 'publicKey');
-  const msgCoder = splitLengths(rawKems, 'msg');
-  const sharedSecretLen = positiveLength(
-    realMsgLen === undefined ? msgCoder.bytesLen : realMsgLen,
-    'realMsgLen'
+  // HQC-3 and HQC-5 need more randomness than the 32-byte shared secret they return.
+  let totalSecretLen = 0;
+  const randCoder = splitCoder(
+    'msgRand',
+    ...rawKems.map(({ lengths }) => {
+      const msg = positiveLength(lengths.msg!, 'msg');
+      totalSecretLen += msg;
+      const rand = Object.hasOwn(lengths, 'msgRand') ? lengths.msgRand : undefined;
+      return positiveLength(rand ?? msg, 'msgRand');
+    })
   );
+  positiveLength(randCoder.bytesLen, 'msgRand');
+  const sharedSecretLen = positiveLength(realMsgLen ?? totalSecretLen, 'realMsgLen');
   const lengths = Object.freeze({
     ...keys.info.lengths,
     msg: sharedSecretLen,
-    msgRand: msgCoder.bytesLen,
+    msgRand: randCoder.bytesLen,
     cipherText: ctCoder.bytesLen,
   });
   const combine = (
@@ -549,12 +558,14 @@ export function combineKEMS(
     lengths,
     getPublicKey: keys.getPublicKey,
     keygen: keys.keygen,
-    encapsulate(pk: Uint8Array, randomness: Uint8Array = randomBytes(msgCoder.bytesLen)) {
+    encapsulate(pk: Uint8Array, randomness?: Uint8Array) {
       const pks = pkCoder.decode(pk);
-      const rand = msgCoder.decode(randomness);
+      const ownRand = randomness === undefined;
+      const rawRand = ownRand ? randomBytes(randCoder.bytesLen) : randomness;
       const sharedSecret: Uint8Array[] = [];
       const cipherText: Uint8Array[] = [];
       try {
+        const rand = randCoder.decode(rawRand);
         for (let i = 0; i < rawKems.length; i++) {
           const enc = rawKems[i].encapsulate(pks[i], rand[i]);
           sharedSecret.push(enc.sharedSecret);
@@ -573,6 +584,7 @@ export function combineKEMS(
         // Child encapsulation or combiner failures can happen after some components already
         // returned secret material; zeroize whatever was produced before propagating the error.
         cleanBytes(sharedSecret, cipherText);
+        if (ownRand) cleanBytes(rawRand);
       }
     },
     decapsulate(ct: Uint8Array, seed: Uint8Array) {

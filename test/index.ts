@@ -2,6 +2,7 @@ import { should } from '@paulmillr/jsbt/test.js';
 import './acvp.test.ts';
 import './basic.test.ts';
 import './falcon.test.ts';
+import './hqc.test.ts';
 import './hybrid.test.ts';
 import './ml-dsa.test.ts';
 import './ml-kem.test.ts';

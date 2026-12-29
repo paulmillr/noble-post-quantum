@@ -6,6 +6,7 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual as eql, throws } from 'node:assert';
 import { randomBytes } from 'node:crypto';
+import { hqc1, hqc3, hqc5 } from '../src/hqc.ts';
 import {
   combineKEMS,
   combineSigners,
@@ -245,9 +246,65 @@ describe('Hybrids', () => {
       const bad = { ...signer, lengths: { ...signer.lengths, [field]: 0 } };
       throws(() => combineSigners(undefined, expand, bad), new RegExp(field));
     }
-    for (const field of ['seed', 'publicKey', 'cipherText', 'msg'] as const) {
+    for (const field of ['seed', 'publicKey', 'cipherText', 'msg', 'msgRand'] as const) {
       const bad = { ...kem, lengths: { ...kem.lengths, [field]: 0 } };
       throws(() => combineKEMS(undefined, undefined, expand, combine, bad), new RegExp(field));
+    }
+  });
+  it('HQC hybrids split randomness independently of shared-secret lengths', () => {
+    const curve = _ecdhKem(x25519);
+    for (const [hqc, randLen] of [
+      [hqc1, 64],
+      [hqc3, 72],
+      [hqc5, 80],
+    ] as const) {
+      const hybrid = combineKEMS(
+        32,
+        undefined,
+        expandSeedXof(shake256),
+        (_pk, _ct, secrets) => sha3_512.create().update(secrets[0]).update(secrets[1]).digest(),
+        hqc,
+        curve
+      );
+      eql(hybrid.lengths.msg, 64);
+      eql(hybrid.lengths.msgRand, randLen);
+      const { publicKey, secretKey } = hybrid.keygen(new Uint8Array(32));
+      const rand = Uint8Array.from({ length: randLen }, (_, i) => i);
+      const enc = hybrid.encapsulate(publicKey, rand);
+      const hqcEnc = hqc.encapsulate(
+        publicKey.subarray(0, hqc.lengths.publicKey),
+        rand.subarray(0, -32)
+      );
+      eql(enc.cipherText.subarray(0, hqc.lengths.cipherText), hqcEnc.cipherText);
+      eql(hybrid.decapsulate(enc.cipherText, secretKey), enc.sharedSecret);
+      const fresh = hybrid.encapsulate(publicKey);
+      eql(hybrid.decapsulate(fresh.cipherText, secretKey), fresh.sharedSecret);
+      throws(() => hybrid.encapsulate(publicKey, rand.subarray(1)), RangeError);
+    }
+    // combineKEMS avoids RNG on invalid pk and wipes internally generated randomness.
+    const hybrid = combineKEMS(
+      32,
+      undefined,
+      expandSeedXof(shake256),
+      (_pk, _ct, secrets) => sha3_512.create().update(secrets[0]).update(secrets[1]).digest(),
+      hqc1,
+      curve
+    );
+    const { publicKey } = hybrid.keygen(new Uint8Array(32));
+    const crypto = globalThis.crypto as any;
+    const getRandomValues = crypto.getRandomValues;
+    const generated: Uint8Array[] = [];
+    crypto.getRandomValues = (buf: Uint8Array) => {
+      generated.push(buf);
+      return buf.fill(0x5a);
+    };
+    try {
+      throws(() => hybrid.encapsulate(new Uint8Array()));
+      eql(generated.length, 0);
+      hybrid.encapsulate(publicKey);
+      eql(generated[0], new Uint8Array(hybrid.lengths.msgRand!));
+    } finally {
+      crypto.getRandomValues = getRandomValues;
     }
   });
   it('combine constructors preserve unary compositions', () => {

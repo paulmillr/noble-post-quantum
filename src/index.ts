@@ -17,6 +17,7 @@ import {
 import {
   falcon512, falcon512padded, falcon1024, falcon1024padded,
 } from '@noble/post-quantum/falcon.js';
+import { hqc1, hqc3, hqc5 } from '@noble/post-quantum/hqc.js';
 import {
   ml_kem768_x25519, ml_kem768_p256, ml_kem1024_p384,
   KitchenSink_ml_kem768_x25519,

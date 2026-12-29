@@ -6,7 +6,7 @@ Auditable & minimal JS implementation of post-quantum public-key cryptography.
 - 🪶 Minimal: 7KB (gzipped) ML-KEM, unused code is excluded from your builds
 - 🏎 Fast: ML-KEM at 24000 encaps/sec, ML-DSA at 5700 sig/sec
 - 🔍 Reliable: acvp, cross-lib, differential tests & fuzzing ensure correctness
-- 🦾 Includes ML-KEM, ML-DSA, SLH-DSA, Falcon & hybrid algorithms
+- 🦾 Includes ML-KEM, ML-DSA, SLH-DSA, HQC, Falcon & hybrid algorithms
 
 > [!NOTE]
 > NIST published final [IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf) in Oct 2026:
@@ -55,6 +55,7 @@ import {
 import {
   falcon512, falcon512padded, falcon1024, falcon1024padded,
 } from '@noble/post-quantum/falcon.js';
+import { hqc1, hqc3, hqc5 } from '@noble/post-quantum/hqc.js';
 import {
   ml_kem768_x25519, ml_kem768_p256, ml_kem1024_p384,
   KitchenSink_ml_kem768_x25519, QSF_ml_kem768_p256, QSF_ml_kem1024_p384,
@@ -62,6 +63,7 @@ import {
 ```
 
 - [ML-KEM shared secrets](#ml-kem-shared-secrets)
+- [HQC shared secrets](#hqc-shared-secrets)
 - [ML-DSA signatures](#ml-dsa-signatures)
 - [SLH-DSA signatures](#slh-dsa-signatures)
 - [Falcon signatures](#falcon-signatures)
@@ -93,6 +95,25 @@ Unlike ECDH, KEM doesn't verify whether it was "Bob" who've sent the ciphertext.
 Instead of throwing an error when the ciphertext is encrypted by a different pubkey,
 `decapsulate` will simply return a different shared secret.
 ML-KEM is also probabilistic and relies on quality of CSPRNG.
+
+### HQC shared secrets
+
+```ts
+import { hqc1, hqc3, hqc5 } from '@noble/post-quantum/hqc.js';
+import { equalBytes, randomBytes } from '@noble/post-quantum/utils.js';
+const seed = randomBytes(32); // seed is optional
+const aliceKeys = hqc1.keygen(seed);
+const { cipherText, sharedSecret: bobShared } = hqc1.encapsulate(aliceKeys.publicKey);
+const aliceShared = hqc1.decapsulate(cipherText, aliceKeys.secretKey);
+console.log(equalBytes(aliceShared, bobShared)); // true
+```
+
+Code-based key encapsulation mechanism selected by NIST for standardization (upcoming FIPS 207),
+following [HQC Specifications v5.1](https://pqc-hqc.org) (reference implementation v5.1.1).
+
+- `hqc1`, `hqc3`, `hqc5`: NIST security levels 1, 3, and 5
+- Compressed 32-byte decapsulation key (`dk_kem = seed_kem`)
+- Uses concatenated shortened Reed-Solomon + duplicated `RM(1, 7)` codes and salted FO with implicit rejection
 
 ### ML-DSA signatures
 
@@ -364,15 +385,18 @@ Noble is the fastest JS implementation of post-quantum algorithms.
 
 Benchmarks on Apple M5 **(operations/sec, higher is better)**:
 
-| Primitive         | Keygen | Sign / Encaps | Verification | Pubkey size | Sig / CT size |
-| ----------------- | ------ | ------- | ------------ | -------- | ------------- |
-| ML-KEM-768        | 26465  | 24527   |              | 1184B    | 1088B         |
-| ML-KEM-1024       | 17056  | 15665   |              | 1568B    | 1568B         |
-| ML-DSA-65         | 6864   | 5703    | 7985         | 1952B    | 3309B         |
-| ML-DSA-87         | 4419   | 1754    | 4695         | 2592B    | 4627B         |
-| SLH-DSA-SHA2-192f | 1246   | 40      | 714          | 48B      | 35664B        |
-| SLH-DSA-SHA2-256f | 463    | 19      | 688          | 64B      | 49856B        |
-| Falcon1024        | 73     | 1752    | 28755        | 1793B    | 1280B         |
+| Primitive         | Keygen | Sign / Encaps | Verify / Decaps | Pubkey size | Sig / CT size |
+| ----------------- | ------ | ------------- | --------------- | ----------- | ------------- |
+| ML-KEM-768        | 26465  | 24527         |                 | 1184B       | 1088B         |
+| ML-KEM-1024       | 17056  | 15665         |                 | 1568B       | 1568B         |
+| HQC-1             | 5117   | 3255          | 1752            | 2241B       | 4433B         |
+| HQC-3             | 2351   | 1430          | 789             | 4514B       | 8978B         |
+| HQC-5             | 1206   | 722           | 397             | 7237B       | 14421B        |
+| ML-DSA-65         | 6864   | 5703          | 7985            | 1952B       | 3309B         |
+| ML-DSA-87         | 4419   | 1754          | 4695            | 2592B       | 4627B         |
+| SLH-DSA-SHA2-192f | 1246   | 40            | 714             | 48B         | 35664B        |
+| SLH-DSA-SHA2-256f | 463    | 19            | 688             | 64B         | 49856B        |
+| Falcon1024        | 73     | 1752          | 28755           | 1793B       | 1280B         |
 
 SLH-DSA, **operations/sec**:
 

@@ -14,6 +14,7 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { deepStrictEqual as eql, notDeepStrictEqual, throws } from 'node:assert';
 import { runInNewContext } from 'node:vm';
 import { falcon512 } from '../src/falcon.ts';
+import { hqc1, hqc3, hqc5 } from '../src/hqc.ts';
 import { ecSigner } from '../src/hybrid.ts';
 import { genCrystals, XOF128, XOF256 } from '../src/_crystals.ts';
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '../src/ml-dsa.ts';
@@ -191,6 +192,51 @@ describe('Basic', () => {
       const dec = ml_kem512.decapsulate(cipherText, secretKey);
       eql(cipherText, enc.cipherText);
       eql(secretKey, keys.secretKey);
+    });
+    it('HQC', () => {
+      // keygen
+      const seed = randomBytes(32);
+      const seedCopy = Uint8Array.from(seed);
+      const keys = hqc1.keygen(seed);
+      eql(seed, seedCopy);
+      const secretCopy = Uint8Array.from(keys.secretKey);
+      eql(hqc1.getPublicKey(keys.secretKey), keys.publicKey);
+      eql(keys.secretKey, secretCopy);
+
+      // encapsulate
+      const publicKey = Uint8Array.from(keys.publicKey);
+      const msg = randomBytes(hqc1.lengths.msgRand!);
+      const msgCopy = Uint8Array.from(msg);
+      const enc = hqc1.encapsulate(publicKey, msg);
+      eql(publicKey, keys.publicKey);
+      eql(msg, msgCopy);
+      // decapsulate
+      const cipherText = Uint8Array.from(enc.cipherText);
+      const secretKey = Uint8Array.from(keys.secretKey);
+      const dec = hqc1.decapsulate(cipherText, secretKey);
+      eql(cipherText, enc.cipherText);
+      eql(secretKey, keys.secretKey);
+      eql(dec, enc.sharedSecret);
+    });
+    it('HQC avoids RNG on invalid publicKey and wipes generated randomness', () => {
+      const { publicKey } = hqc1.keygen(new Uint8Array(32));
+      const crypto = globalThis.crypto as any;
+      const getRandomValues = crypto.getRandomValues;
+      let generated: Uint8Array | undefined;
+      crypto.getRandomValues = (buf: Uint8Array) => {
+        generated = buf;
+        return buf.fill(0x5a);
+      };
+      try {
+        // Invalid publicKey throws before drawing randomness or allocating scratch.
+        throws(() => hqc1.encapsulate(new Uint8Array()));
+        eql(generated, undefined);
+        // Valid encapsulation draws randomness and wipes it before returning.
+        hqc1.encapsulate(publicKey);
+        eql(generated, new Uint8Array(hqc1.lengths.msgRand!));
+      } finally {
+        crypto.getRandomValues = getRandomValues;
+      }
     });
     it('ML-KEM wipes generated randomness when encapsulation throws', () => {
       const crypto = globalThis.crypto as any;
@@ -443,6 +489,29 @@ describe('Basic', () => {
       eql(rejected, expected);
       // Implicit rejection is deterministic
       eql(kem.decapsulate(bad, secretKey), rejected);
+    }
+  });
+  it('HQC snapshots public keys, randomness and ciphertexts and returns exact-size buffers', () => {
+    for (const kem of [hqc1, hqc3, hqc5]) {
+      const { publicKey, secretKey } = kem.keygen(new Uint8Array(32));
+      const msg = new Uint8Array(kem.lengths.msgRand!);
+      const expected = kem.encapsulate(publicKey, msg);
+      const sharedKey = sharedInput(publicKey);
+      eql(kem.encapsulate(sharedKey, msg), expected);
+      eql(kem.encapsulate(publicKey, sharedInput(msg)), expected);
+      const sharedCt = sharedInput(expected.cipherText);
+      eql(kem.decapsulate(sharedCt, secretKey), expected.sharedSecret);
+      const bad = expected.cipherText.slice();
+      bad[0] ^= 1;
+      for (const secret of [
+        expected.sharedSecret,
+        kem.decapsulate(expected.cipherText, secretKey),
+        kem.decapsulate(bad, secretKey),
+      ]) {
+        eql(secret.byteLength, 32);
+        eql(secret.buffer.byteLength, 32);
+        eql(secret.byteOffset, 0);
+      }
     }
   });
   it('ML-DSA decodes an owned signature during verification', () => {

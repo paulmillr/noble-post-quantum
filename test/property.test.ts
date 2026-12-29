@@ -7,6 +7,7 @@ import { deepStrictEqual as eql, notDeepStrictEqual as notEql, ok, throws } from
 import { Buffer } from 'node:buffer';
 import * as nodeCrypto from 'node:crypto';
 import { falcon1024, falcon1024padded, falcon512, falcon512padded } from '../src/falcon.ts';
+import { hqc1, hqc3, hqc5 } from '../src/hqc.ts';
 import {
   combineSigners,
   ecSigner,
@@ -224,6 +225,51 @@ describe('property', () => {
         }
       ),
       { numRuns: 15 }
+    );
+  });
+
+  it('HQC: round-trip, implicit rejection, input immutability, and owned outputs', () => {
+    const specs = [
+      { name: 'HQC-1', impl: hqc1 },
+      { name: 'HQC-3', impl: hqc3 },
+      { name: 'HQC-5', impl: hqc5 },
+    ] as const;
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...specs),
+        fc.bytes({ minLength: 32, maxLength: 32 }),
+        fc.bytes({ minLength: 48, maxLength: 48 }),
+        fc.int({ min: 0, max: 3 }),
+        fc.constantFrom(false, true),
+        (spec, seed, coinsSrc, offset, asBuffer) => {
+          const coins = coinsSrc.subarray(0, spec.impl.lengths.msgRand!);
+          const seedW = wrapBytes(seed, offset, asBuffer);
+          const coinsW = wrapBytes(coins, (offset + 1) & 3, !asBuffer);
+          const keys = spec.impl.keygen(seedW.view);
+          assertOwnedOutput(keys.publicKey, [seedW, coinsW], `${spec.name}:pk`);
+          assertOwnedOutput(keys.secretKey, [seedW, coinsW], `${spec.name}:sk`);
+          eql(spec.impl.getPublicKey(keys.secretKey), keys.publicKey, `${spec.name}: getPublicKey`);
+
+          const enc = spec.impl.encapsulate(keys.publicKey, coinsW.view);
+          const ss = spec.impl.decapsulate(enc.cipherText, keys.secretKey);
+          eql(ss, enc.sharedSecret, `${spec.name}: round-trip`);
+          assertOwnedOutput(enc.cipherText, [seedW, coinsW], `${spec.name}:ct`);
+          assertOwnedOutput(enc.sharedSecret, [seedW, coinsW], `${spec.name}:ss`);
+          assertOwnedOutput(ss, [seedW, coinsW], `${spec.name}:dec`);
+
+          const damagedCt = enc.cipherText.slice();
+          damagedCt[coins[0] % damagedCt.length] ^= 1 << (coins[1] & 7);
+          const rej = spec.impl.decapsulate(damagedCt, keys.secretKey);
+          notEql(rej, enc.sharedSecret, `${spec.name}: implicit rejection differs`);
+          eql(spec.impl.decapsulate(damagedCt, keys.secretKey), rej, `${spec.name}: rej det`);
+          assertOwnedOutput(rej, [seedW, coinsW], `${spec.name}:rej`);
+
+          assertUnmodified(seedW, `${spec.name}:seed`);
+          assertUnmodified(coinsW, `${spec.name}:coins`);
+        }
+      ),
+      { numRuns: 9 }
     );
   });
 
