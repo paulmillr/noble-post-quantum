@@ -389,6 +389,18 @@ SLH-DSA, **operations/sec**:
 | sha2_256s  | 29     | 1.65 | 1197   |
 | shake_256s | 7.06   | 0.57 | 401    |
 
+## Contributing
+
+Install the development dependencies with `npm install`, then run the build and test checks before opening a pull request:
+
+```sh
+npm run build
+npm test
+npm run check
+```
+
+Use `npm run test:slow` when changing algorithm code or test vectors. Changes to cryptographic implementations should include focused tests and preserve the existing differential and ACVP coverage.
+
 ## License
 
 The MIT License (MIT)
